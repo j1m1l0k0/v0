@@ -200,7 +200,7 @@ const COPY_LIST_COUNT: usize = 2 * COPY_CLASSES;
 const COPY_SIGNAL_COUNT: usize = 2 * COPY_CLASSES + 1;
 
 /// What a copy on the copy queue carries (for the counts only).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum CopyClass {
     /// The fed graphics heap (`crate::heapfeed`).
@@ -219,78 +219,96 @@ const COPY_CLASSES: usize = 4;
 /// A copy the copy queue makes ([`Host::copy_send`]): `len` bytes from
 /// `offset` of upload buffer `from` to offset `at` of buffer `to` in the
 /// card's memory.
-pub(crate) struct CopyUp {
+pub(crate) struct CopyUp<R = ID3D12Resource> {
     pub(crate) class: CopyClass,
-    pub(crate) to: ID3D12Resource,
-    pub(crate) from: ID3D12Resource,
+    pub(crate) to: R,
+    pub(crate) from: R,
     pub(crate) offset: u64,
     pub(crate) at: u64,
     pub(crate) len: u64,
 }
 
-/// Disjoint ranges `[from, to)` of one buffer by their start, those that
-/// touch joined.
-#[derive(Default)]
-struct Spans(std::collections::BTreeMap<u64, u64>);
-
-impl Spans {
-    /// Whether one range holds all of `[from, to)`.
-    fn covers(&self, from: u64, to: u64) -> bool {
-        self.0.range(..=from).next_back().is_some_and(|(_, &end)| end >= to)
-    }
-
-    /// Whether a range shares a byte with `[from, to)`.
-    fn meets(&self, from: u64, to: u64) -> bool {
-        self.0.range(..to).next_back().is_some_and(|(_, &end)| end > from)
-    }
-
-    fn add(&mut self, mut from: u64, mut to: u64) {
-        if let Some((&a, &b)) = self.0.range(..=from).next_back()
-            && b >= from
-        {
-            from = a;
-            to = to.max(b);
-        }
-        let inside: Vec<u64> = self.0.range(from..=to).map(|(&a, _)| a).collect();
-        for a in inside {
-            if let Some(b) = self.0.remove(&a) {
-                to = to.max(b);
-            }
-        }
-        self.0.insert(from, to);
-    }
+/// One upload's surviving destination bytes, `[from, to)`.
+#[derive(Clone, Copy)]
+struct CopySpan {
+    copy: usize,
+    from: u64,
+    to: u64,
 }
 
-/// The copies `copies` (the buffer each writes, as its interface pointer;
-/// the offset there; bytes), in the order they were taken, as the copy
-/// queue's runs: indices into `copies`, in order. The same bytes are the
-/// same offsets of the same buffer (the destinations are buffers of their
-/// own: no two alias). A copy all of whose bytes later copies write is left
-/// out (those hold later bytes); a copy that writes a byte an earlier copy
-/// of the run writes begins the next run, which the queue runs after it.
-fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
-    let mut later: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
-    let mut kept = vec![false; copies.len()];
-    for (i, &(to, at, len)) in copies.iter().enumerate().rev() {
-        let later = later.entry(to).or_default();
-        if !later.covers(at, at + len) {
-            kept[i] = true;
-            later.add(at, at + len);
+/// Find the last upload to each destination byte. The input gives the
+/// destination buffer, offset and length in upload order. Sources are
+/// immutable staging memory and destinations are separate, non-aliasing
+/// buffers. The resulting copies write disjoint ranges in destination order.
+fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<CopySpan> {
+    let mut starts = Vec::with_capacity(places.len());
+    starts.extend(places.enumerate().filter_map(|(index, (buffer, at, len))| {
+        (len != 0).then_some((buffer, at, index, at + len))
+    }));
+    starts.sort_unstable();
+    let mut spans: Vec<CopySpan> = Vec::with_capacity(starts.len());
+    let mut active = std::collections::BinaryHeap::new();
+    for buffer in starts.chunk_by(|a, b| a.0 == b.0) {
+        let mut next = buffer.iter().peekable();
+        let mut at = buffer[0].1;
+        loop {
+            while let Some(&&(_, from, index, end)) = next.peek() {
+                if from > at {
+                    break;
+                }
+                active.push((index, end));
+                next.next();
+            }
+            while active.peek().is_some_and(|&(_, end)| end <= at) {
+                active.pop();
+            }
+            let chosen = active.peek().copied();
+            let boundary = next.peek().map(|s| s.1);
+            let Some((copy, end)) = chosen else {
+                let Some(from) = boundary else { break };
+                at = from;
+                continue;
+            };
+            let to = boundary.map_or(end, |from| from.min(end));
+            if let Some(last) = spans.last_mut()
+                && last.copy == copy && last.to == at
+            {
+                last.to = to;
+            } else {
+                spans.push(CopySpan { copy, from: at, to });
+            }
+            at = to;
         }
     }
-    let mut runs: Vec<Vec<usize>> = Vec::new();
-    let mut run: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
-    for (i, &(to, at, len)) in copies.iter().enumerate().filter(|(i, _)| kept[*i]) {
-        if runs.is_empty() || run.get(&to).is_some_and(|s| s.meets(at, at + len)) {
-            runs.push(Vec::new());
-            run.clear();
+    spans
+}
+
+#[cfg(test)]
+mod copy_span_tests {
+    use super::copy_spans;
+
+    #[test]
+    fn batches_match_uploads_applied_in_order() {
+        // Nested overwrites, a covered upload, a partial overwrite, an
+        // adjacent range, a gap and an independent destination.
+        let uploads = [(0, 0, 12), (0, 3, 2), (1, 3, 2), (0, 2, 5), (0, 9, 6), (0, 15, 1), (0, 18, 2), (1, 5, 0)];
+        let mut expected = [[None; 24]; 2];
+        for (index, &(buffer, at, len)) in uploads.iter().enumerate() {
+            for offset in 0..len {
+                expected[buffer][(at + offset) as usize] = Some((index, offset));
+            }
         }
-        run.entry(to).or_default().add(at, at + len);
-        if let Some(last) = runs.last_mut() {
-            last.push(i);
+        let mut actual = [[None; 24]; 2];
+        for span in copy_spans(uploads.into_iter()) {
+            let (buffer, at, len) = uploads[span.copy];
+            assert!(at <= span.from && span.from < span.to && span.to <= at + len);
+            for pos in span.from..span.to {
+                assert!(actual[buffer][pos as usize].replace((span.copy, pos - at)).is_none());
+            }
         }
+        assert_eq!(actual, expected);
+        assert!(copy_spans([(0, 0, 0)].into_iter()).is_empty());
     }
-    runs
 }
 
 /// The report's line of the copy queue, per frame: copies and
@@ -4761,14 +4779,17 @@ fn touches_other(
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut kept = 0;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if kept != 0 && from <= ranges[kept - 1].1 {
+            ranges[kept - 1].1 = ranges[kept - 1].1.max(to);
+        } else {
+            ranges[kept] = (from, to);
+            kept += 1;
         }
     }
-    *ranges = out;
+    ranges.truncate(kept);
 }
 
 /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
@@ -4778,14 +4799,17 @@ fn join_copy_ranges(
 ) {
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(owner, from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
-            _ => out.push((owner, from, to)),
+    let mut kept = 0;
+    for i in 0..ranges.len() {
+        let (owner, from, to) = ranges[i];
+        if kept != 0 && ranges[kept - 1].0 == owner && from <= ranges[kept - 1].2 {
+            ranges[kept - 1].2 = ranges[kept - 1].2.max(to);
+        } else {
+            ranges[kept] = (owner, from, to);
+            kept += 1;
         }
     }
-    *ranges = out;
+    ranges.truncate(kept);
 }
 
 /// Whether anything is in the air.
@@ -6032,12 +6056,12 @@ impl Host {
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         if !up.is_empty() {
-            let copies: Vec<CopyUp> = up
+            let copies: Vec<_> = up
                 .iter()
                 .map(|send| CopyUp {
                     class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: send.copy.buffer.clone(),
-                    from: send.upload.clone(),
+                    to: &send.copy.buffer,
+                    from: &send.upload,
                     offset: send.offset,
                     at: 0,
                     len: send.len,
@@ -6125,51 +6149,72 @@ impl Host {
     }
 
     /// Ahead of submission `number`'s lists, under the submission lock:
-    /// `copies` go to the copy queue in the order given, which is the order
-    /// their bytes were taken ([`copy_runs`]: a copy all of whose bytes
-    /// later ones write is left out; each run is a list of its own and an
-    /// `ExecuteCommandLists` call of its own, in order, its copies writing no
-    /// byte another copy of the run writes; a byte two runs write is written
-    /// by the later run last, the calls finishing in order on the queue).
+    /// `copies` go to the copy queue in one list. For each destination byte
+    /// only the last upload wins ([`copy_spans`]), so the list has disjoint
+    /// writes. Separate sends keep their execution boundaries and order.
     /// The copy queue's fence is signalled behind them where the next host
     /// submission's queue goes behind them ([`Host::behind_copies`]), so
     /// that one submission's sends of every class take one signal. The lists
     /// are used again once submission `number` has finished; what they read
     /// and write (the upload buffers and the destinations) is the caller's
     /// to keep until then.
-    pub(crate) fn copy_send(&self, number: u64, copies: &[CopyUp]) {
+    pub(crate) fn copy_send<R: std::borrow::Borrow<ID3D12Resource>>(&self, number: u64, copies: &[CopyUp<R>]) {
         let _zone = larp_tracy::zone!("copy_send");
         if copies.is_empty() {
             return;
         }
-        let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect();
-        for run in copy_runs(&places) {
-            let Some((lease, list)) = self.copy_list() else {
-                fail(format_args!("no list for the copy queue"));
-            };
-            // SAFETY: the list's last submission finished; live buffers (the
-            // caller keeps them until this one has).
-            let sent = unsafe {
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    for copy in run.iter().map(|&i| &copies[i]) {
-                        list.CopyBufferRegion(&copy.to, copy.at, &copy.from, copy.offset, copy.len);
-                    }
-                    list.Close()?;
-                    self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })
-            };
-            if let Err(e) = sent {
-                fail(format_args!("copies could not be sent on the copy queue ({e})"));
-            }
-            keep_copy(number, (lease, list));
-            for copy in run.iter().map(|&i| &copies[i]) {
-                COPY_COUNTS[2 * copy.class as usize].fetch_add(1, Ordering::Relaxed);
-                COPY_COUNTS[2 * copy.class as usize + 1].fetch_add(copy.len, Ordering::Relaxed);
-            }
-            COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        let spans = copy_spans(copies.iter().map(|c| (c.to.borrow().as_raw() as usize, c.at, c.len)));
+        if spans.is_empty() {
+            return;
         }
+        let Some((lease, list)) = self.copy_list() else {
+            fail(format_args!("no list for the copy queue"));
+        };
+        let mut counts = [0; 2 * COPY_CLASSES];
+        // SAFETY: the list's last submission finished; the caller keeps the
+        // source and destination buffers alive until this one finishes.
+        let sent = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<()> {
+                let mut spans = spans.into_iter().peekable();
+                while let Some(span) = spans.next() {
+                    let copy = &copies[span.copy];
+                    let (dst, src) = (copy.to.borrow(), copy.from.borrow());
+                    let offset = copy.offset + (span.from - copy.at);
+                    let mut end = span.to;
+                    while let Some(next) = spans.peek() {
+                        let other = &copies[next.copy];
+                        if next.from != end
+                            || other.class != copy.class
+                            || other.to.borrow().as_raw() != dst.as_raw()
+                            || other.from.borrow().as_raw() != src.as_raw()
+                            || other.offset + (next.from - other.at) != offset + (end - span.from)
+                        {
+                            break;
+                        }
+                        end = next.to;
+                        spans.next();
+                    }
+                    let len = end - span.from;
+                    list.CopyBufferRegion(dst, span.from, src, offset, len);
+                    counts[2 * copy.class as usize] += 1;
+                    counts[2 * copy.class as usize + 1] += len;
+                }
+                list.Close()?;
+                self.copy_queue.ExecuteCommandLists(&[Some((*list).clone())]);
+                Ok(())
+            })
+        };
+        if let Err(e) = sent {
+            fail(format_args!("copies could not be sent on the copy queue ({e})"));
+        }
+        keep_copy(number, (lease, list));
+        for (counter, count) in COPY_COUNTS.iter().zip(counts) {
+            if count != 0 {
+                counter.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+        COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -6296,28 +6341,23 @@ impl Host {
         for (handle, hosted) in drained.unbind {
             crate::texevents::linger(handle, hosted, number);
         }
-        if !drained.uploads.is_empty() {
-            // (Its textures are the title's streamed ones, named by views
-            // in heaps: not tracked per flight.)
+        // Each texture moves once to the copy state and once out of it.
+        // A texture with no host copy has no work to record.
+        let mut seen = FastSet::default();
+        let textures: Vec<_> = drained.uploads.iter()
+            .map(|u| &*u.hosted)
+            .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
+            .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
+            .collect();
+        if !textures.is_empty() {
+            // These textures may be named by views in heaps, which are
+            // not tracked per flight.
             self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
             let read = crate::texevents::shader_read();
             let Some((lease, list)) = self.small_list() else {
                 fail(format_args!("no host list for the texture events' uploads"));
             };
             crate::cardzones::layer(&list, true, "layer: texture uploads");
-            // Each texture moves once to the copy state and once out of it,
-            // however many uploads of it the drain has.
-            let mut seen = std::collections::BTreeSet::new();
-            // (Each with its texture, made here if neither the texture
-            // thread nor a slot needed it yet; one the host had no memory
-            // for has no copy and no state.)
-            let textures: Vec<(&crate::texevents::Hosted, &ID3D12Resource)> = drained
-                .uploads
-                .iter()
-                .map(|u| &*u.hosted)
-                .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
-                .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
-                .collect();
             let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
                 .iter()
                 .filter(|(h, _)| h.ready())
@@ -7932,6 +7972,9 @@ impl Host {
     /// lock of [`Host::waited`], so that whatever any thread sends to the
     /// queue after it returns is behind the wait.
     fn order(&self, queue: usize, value: u64, why: usize) -> bool {
+        if value == 0 {
+            return false;
+        }
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a plain query.
         if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
@@ -8027,9 +8070,11 @@ impl Host {
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
         for &end in ends {
-            crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            if start != end {
+                crate::cardzones::sending(self, queue);
+                // SAFETY: closed lists and our queue.
+                unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            }
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -8077,9 +8122,9 @@ impl Host {
     fn graphics_send(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
         self.sends_made.store(true, Ordering::Relaxed);
         let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
-            let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
-            let latest = live.last()?.0;
-            Some((latest, live.iter().any(|(_, t)| t.is_none_or(&touches))))
+            let live = |fence| fence > waited;
+            let latest = flights.iter().rev().find(|f| live(f.0))?.0;
+            Some((latest, flights.iter().any(|(fence, t)| live(*fence) && t.is_none_or(&touches))))
         });
         if let Some(Some((latest, named))) = decided {
             let why = if named { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
@@ -8576,28 +8621,38 @@ impl Host {
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
-        let mut firsts = Vec::with_capacity(runs.len());
+        #[cfg(feature = "diagnostics")]
+        let mut firsts = (!late && timing()).then(|| Vec::with_capacity(runs.len()));
         let mut batch = Batch::default();
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
+        // Give the copy engine the queued heap bytes while the CPU is still
+        // preparing. The heap is separate from the texture and piece sends.
+        // Keep the late drain so writes during preparation also reach this
+        // submission, with one copy-fence signal covering both drains.
+        if crate::heapfeed::queued() {
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            crate::heapfeed::send(self, this_submission);
+        }
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
         // (`crate::watch::ask_once`): per copy, the span of its refreshed
         // ranges.
         {
-            let mut spans: std::collections::HashMap<usize, (usize, usize)> = std::collections::HashMap::new();
+            let mut spans: FastMap<usize, (usize, usize)> = FastMap::default();
+            let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, a, b| {
+                if !shadow.unwatched() {
+                    let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((a, b));
+                    *span = (span.0.min(a), span.1.max(b));
+                }
+            };
             for list in runs {
                 for step in &list.deferred().copies {
-                    if let Step::Refresh(shadow, address, len, _) = step
-                        && !shadow.unwatched()
-                    {
-                        let span = spans
-                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                            .or_insert((*address, *address + *len));
-                        *span = (span.0.min(*address), span.1.max(*address + *len));
+                    if let Step::Refresh(shadow, address, len, _) = step {
+                        add(shadow, *address, *address + *len);
                     }
                 }
             }
@@ -8606,18 +8661,15 @@ impl Host {
             // flights' writes is told by this asking.
             PLANNED.with(|p| {
                 for planned in p.borrow().values() {
-                    let pieces: Vec<(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = match planned {
-                        Planned::Copy(source, _, src, len, _) => vec![(source, *src, *src + *len)],
-                        Planned::Refresh(pieces) => pieces.iter().map(|(w, a, b)| (w, *a, *b)).collect(),
-                        Planned::Fill(shadow, _, _, _, _, from, to) => vec![(shadow, *from, *to)],
-                        Planned::Wait(..) => Vec::new(),
-                    };
-                    for (shadow, a, b) in pieces {
-                        if shadow.unwatched() {
-                            continue;
+                    match planned {
+                        Planned::Copy(source, _, src, len, _) => add(source, *src, *src + *len),
+                        Planned::Refresh(pieces) => {
+                            for (shadow, a, b) in pieces {
+                                add(shadow, *a, *b);
+                            }
                         }
-                        let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((a, b));
-                        *span = (span.0.min(a), span.1.max(b));
+                        Planned::Fill(shadow, _, _, _, _, from, to) => add(shadow, *from, *to),
+                        Planned::Wait(..) => {}
                     }
                 }
             });
@@ -8656,18 +8708,21 @@ impl Host {
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
+        let fill_waits = PLANNED.with(|p| {
+            let mut waits = FastMap::<usize, Vec<_>>::default();
+            for plan in p.borrow().values() {
+                if let &Planned::Wait(list, a, b) = plan {
+                    waits.entry(list).or_default().push((a, b));
+                }
+            }
+            waits
+        });
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
-            let waits: Vec<(usize, usize)> = PLANNED.with(|p| {
-                p.borrow().values().filter_map(|v| match v {
-                    &Planned::Wait(l, a, b) if l == i => Some((a, b)),
-                    _ => None,
-                }).collect()
-            });
-            if !waits.is_empty() {
+            if let Some(waits) = fill_waits.get(&i) {
                 let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
                 if met(&line()) {
                     let waiting = std::time::Instant::now();
@@ -8683,7 +8738,10 @@ impl Host {
             }
             list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
-            firsts.push(lists.len());
+            #[cfg(feature = "diagnostics")]
+            if let Some(firsts) = &mut firsts {
+                firsts.push(lists.len());
+            }
             let repeat = list.repeat();
             if repeat.again
                 && repeat.syncs
@@ -8708,7 +8766,7 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                lists.push(list.list.cast().ok());
+                lists.push(Some((*list.list).clone()));
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
@@ -8848,29 +8906,21 @@ impl Host {
             };
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
-            let backs: Vec<(usize, usize)> = runs
-                .iter()
-                .flat_map(|l| {
-                    l.deferred()
-                        .backs
-                        .iter()
-                        .filter(|&&(_, _, [row, rows, _])| row > 0 && rows > 0)
-                        .map(|&(_, at, [row, rows, pitch])| {
-                            let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                            (at, at.saturating_add(span))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            // Each write counts from the signal behind its list's group.
-            let writes = runs
-                .iter()
-                .zip(&groups_of)
-                .flat_map(|(l, &group)| {
-                    let mark = marks.get(group).copied().unwrap_or(fence);
-                    l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)).collect::<Vec<_>>()
-                })
-                .collect();
+            let mut backs = Vec::new();
+            let mut writes = Vec::new();
+            for (list, group) in runs.iter().zip(groups_of) {
+                let deferred = list.deferred();
+                backs.extend(deferred.backs.iter().filter_map(|&(_, at, [row, rows, pitch])| {
+                    if row == 0 || rows == 0 {
+                        return None;
+                    }
+                    let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
+                    Some((at, at.saturating_add(span)))
+                }));
+                // Each write counts from the signal behind its list's group.
+                let mark = marks.get(group).copied().unwrap_or(fence);
+                writes.extend(deferred.writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
+            }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
@@ -8893,7 +8943,7 @@ impl Host {
         }
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
+        let groups: Vec<&[Option<ID3D12CommandList>]> = if let Some(firsts) = &firsts {
             firsts
                 .iter()
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
@@ -8994,7 +9044,6 @@ impl Host {
             }
             let _ = (i, started);
         }
-        let _ = &firsts;
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();

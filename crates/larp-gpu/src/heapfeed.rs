@@ -1603,32 +1603,33 @@ pub(crate) fn queued() -> bool {
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
-/// to the copy queue (`Host::copy_send`), in the order queued, the staging
-/// pieces taken by `number`. The submission's queue goes behind them where
-/// its lists are sent (`Host::behind_copies`).
+/// to the copy queue (`Host::copy_send`), with the latest queued bytes for
+/// each range, the staging pieces taken by `number`. The submission's
+/// queue goes behind them where its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
+    thread_local! {
+        static SPARE: std::cell::RefCell<Vec<Queued>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut queued = SPARE.take();
+    let buffer = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
+        std::mem::swap(&mut queued, &mut feed.queued);
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
         let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
+        heap.shadow.buffer.clone()
     };
-    if queued.is_empty() {
-        return;
-    }
-    if crate::cardzones::times() {
+    if !queued.is_empty() && crate::cardzones::times() {
         lie(&queued);
     }
-    let copies: Vec<CopyUp> = queued
+    let copies: Vec<_> = queued
         .iter()
         .map(|q| CopyUp {
             class: CopyClass::Heap,
-            to: buffer.clone(),
-            from: q.buffer.clone(),
+            to: &buffer,
+            from: &q.buffer,
             offset: q.offset,
             at: q.at,
             len: q.len,
@@ -1637,9 +1638,10 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     host.copy_send(number, &copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
-    for q in queued {
+    for q in queued.drain(..) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
     }
+    SPARE.set(queued);
 }
