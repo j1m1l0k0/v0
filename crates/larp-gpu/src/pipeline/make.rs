@@ -815,14 +815,29 @@ fn queue(p: &Arc<Pending>) {
     }
 }
 
+/// `LARP_LAZY_PIPELINES=1`: skip eager preloading of all ~93k listed/created
+/// pipelines and compile only the pipelines actually drawn or dispatched
+/// (used by automated benchmarks to iterate on compiler changes in ~1 min).
+fn lazy_pipelines() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_LAZY_PIPELINES")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
-    static LISTED: std::sync::Once = std::sync::Once::new();
-    LISTED.call_once(listed);
+    if !lazy_pipelines() {
+        static LISTED: std::sync::Once = std::sync::Once::new();
+        LISTED.call_once(listed);
+    }
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    queue(&p);
+    if !lazy_pipelines() {
+        queue(&p);
+    }
     p
 }
 
