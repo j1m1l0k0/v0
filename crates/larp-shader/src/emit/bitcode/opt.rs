@@ -326,7 +326,8 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
-        } else if passes & (INT_RANGE | FIXED | LOADS) != 0 {
+        } else if passes & (INT_RANGE | FIXED | LOADS) != 0 || (self.fast_fp && passes & FOLD != 0)
+        {
             // Folding can remove the last call to an intrinsic. Its unused
             // declaration is invalid even when instruction DCE is disabled.
             self.drop_unused_functions();
@@ -587,7 +588,23 @@ impl Module {
             {
                 12
             }
-            Op::Call(..) => self.umin_limit(op).map_or(full, |(x, k)| k.min(bound(x))),
+            Op::Call(f, ref args) => {
+                let name = self.funcs[f as usize].name.as_str();
+                if name == "dx.op.legacyF32ToF16"
+                    && args.first().and_then(|&op| self.int_value(op)) == Some(130)
+                {
+                    0xFFFF
+                } else if name == "dx.op.tertiary.i32"
+                    && args.len() == 4
+                    && self.int_value(args[0]) == Some(52)
+                    && let Some((_, w)) = self.int_k(args[1])
+                {
+                    let w = (w as u32) & 31;
+                    if w == 0 { 0 } else { (1u64 << w) - 1 }
+                } else {
+                    self.umin_limit(op).map_or(full, |(x, k)| k.min(bound(x)))
+                }
+            }
             _ => full,
         }
     }
@@ -662,6 +679,43 @@ impl Module {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
+                if self.fast_fp && matches!(self.types[ty.0 as usize], TypeDef::Float) {
+                    let fa = self.f32_value(a).filter(|x| x.is_finite());
+                    let fb = self.f32_value(b).filter(|x| x.is_finite());
+                    if let (Some(x), Some(y)) = (fa, fb) {
+                        let r = match op {
+                            Bin::Add => Some(x + y),
+                            Bin::Sub => Some(x - y),
+                            Bin::Mul => Some(x * y),
+                            Bin::SDiv if y != 0.0 => Some(x / y),
+                            _ => None,
+                        };
+                        if let Some(r) = r.filter(|r| r.is_finite()) {
+                            return Some(self.f32(r.to_bits()));
+                        }
+                    }
+                    match (op, fa, fb) {
+                        (Bin::Add, _, Some(y)) if y == 0.0 => return Some(a),
+                        (Bin::Add, Some(x), _) if x == 0.0 => return Some(b),
+                        (Bin::Sub, _, Some(y)) if y == 0.0 => return Some(a),
+                        (Bin::Sub, _, _) if a == b => return Some(self.f32(0)),
+                        (Bin::Mul, _, Some(y)) if y == 1.0 => return Some(a),
+                        (Bin::Mul, Some(x), _) if x == 1.0 => return Some(b),
+                        (Bin::Mul, _, Some(y)) if y == 0.0 => return Some(self.f32(0)),
+                        (Bin::Mul, Some(x), _) if x == 0.0 => return Some(self.f32(0)),
+                        (Bin::SDiv, _, Some(y)) if y == 1.0 => return Some(a),
+                        (Bin::SDiv, None, Some(y)) if y.is_normal() => {
+                            let inv = 1.0f32 / y;
+                            if inv.is_normal() {
+                                let inv_v = self.f32(inv.to_bits());
+                                self.insts[i as usize].op = Op::Bin(Bin::Mul, a, inv_v);
+                                *changed = true;
+                            }
+                            return None;
+                        }
+                        _ => return None,
+                    }
+                }
                 // Floats: `x + 0.0`, `x * 1.0` and the like are not `x` for
                 // every `x` (a negative zero, a signalling NaN).
                 let bits = self.int_bits(ty)?;
@@ -692,19 +746,60 @@ impl Module {
                         Bin::Add | Bin::Sub | Bin::Or | Bin::Xor | Bin::Shl | Bin::LShr | Bin::AShr,
                         _,
                         Some(0),
-                    ) => Some(a),
-                    (Bin::Add | Bin::Or | Bin::Xor, Some(0), _) => Some(b),
-                    (Bin::Mul | Bin::UDiv, _, Some(1)) => Some(a),
-                    (Bin::Mul, Some(1), _) => Some(b),
-                    (Bin::Mul | Bin::And, _, Some(0)) => Some(b),
-                    (Bin::Mul | Bin::And, Some(0), _) => Some(a),
-                    (Bin::And, _, Some(m)) if m == all => Some(a),
-                    (Bin::And, Some(m), _) if m == all => Some(b),
-                    (Bin::Or, _, Some(m)) if m == all => Some(b),
-                    (Bin::Or, Some(m), _) if m == all => Some(a),
-                    (Bin::And | Bin::Or, _, _) if a == b => Some(a),
-                    _ => None,
+                    ) => return Some(a),
+                    (Bin::Add | Bin::Or | Bin::Xor, Some(0), _) => return Some(b),
+                    (Bin::Mul | Bin::UDiv, _, Some(1)) => return Some(a),
+                    (Bin::Mul, Some(1), _) => return Some(b),
+                    (Bin::Mul | Bin::And, _, Some(0)) => return Some(b),
+                    (Bin::Mul | Bin::And, Some(0), _) => return Some(a),
+                    (Bin::And, _, Some(m)) if m == all => return Some(a),
+                    (Bin::And, Some(m), _) if m == all => return Some(b),
+                    (Bin::Or, _, Some(m)) if m == all => return Some(b),
+                    (Bin::Or, Some(m), _) if m == all => return Some(a),
+                    (Bin::And | Bin::Or, _, _) if a == b => return Some(a),
+                    (Bin::Sub | Bin::Xor, _, _) if a == b => return Some(self.k(ty, bits, 0)),
+                    _ => {}
                 }
+                // Reassociate constant pairs: `(x op k1) op k2 -> x op (k1 op k2)`.
+                if matches!(op, Bin::Add | Bin::And | Bin::Or | Bin::Xor) {
+                    let (inner_v, k2) = match (ka, kb) {
+                        (None, Some(k)) => (a, k),
+                        (Some(k), None) => (b, k),
+                        _ => return None,
+                    };
+                    if let V::Inst(j) = inner_v
+                        && let Op::Bin(op2, x, y) = self.insts[j as usize].op
+                        && op2 == op
+                    {
+                        let pair = match (self.int_k(x), self.int_k(y)) {
+                            (None, Some((_, k1))) => Some((x, k1)),
+                            (Some((_, k1)), None) => Some((y, k1)),
+                            _ => None,
+                        };
+                        if let Some((base, k1)) = pair {
+                            let combined = match op {
+                                Bin::Add => k1.wrapping_add(k2) & all,
+                                Bin::And => k1 & k2,
+                                Bin::Or => k1 | k2,
+                                Bin::Xor => k1 ^ k2,
+                                _ => unreachable!(),
+                            };
+                            if matches!(op, Bin::Add | Bin::Or | Bin::Xor) && combined == 0 {
+                                return Some(base);
+                            }
+                            if op == Bin::And && combined == all {
+                                return Some(base);
+                            }
+                            if op == Bin::And && combined == 0 {
+                                return Some(self.k(ty, bits, 0));
+                            }
+                            let kc = self.k(ty, bits, combined);
+                            self.insts[i as usize].op = Op::Bin(op, base, kc);
+                            *changed = true;
+                        }
+                    }
+                }
+                None
             }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
                 // Two float constants compare one way (`v_mul_legacy` asks
@@ -764,13 +859,28 @@ impl Module {
                 }
                 None
             }
-            Op::Select(c, mut t, mut f) => {
+            Op::Select(mut c, mut t, mut f) => {
                 if let Some((_, c)) = self.int_k(c) {
                     return Some(if c != 0 { t } else { f });
                 }
+                let mut inner = false;
+                // `select (xor c, true), t, f` -> `select c, f, t`.
+                if let V::Inst(ci) = c
+                    && let Op::Bin(Bin::Xor, x, y) = self.insts[ci as usize].op
+                {
+                    let flipped = match (self.int_k(x), self.int_k(y)) {
+                        (None, Some((1, 1))) => Some(x),
+                        (Some((1, 1)), None) => Some(y),
+                        _ => None,
+                    };
+                    if let Some(orig_c) = flipped {
+                        c = orig_c;
+                        std::mem::swap(&mut t, &mut f);
+                        inner = true;
+                    }
+                }
                 // Under the same condition an inner select is one of its
                 // operands (two guarded writes of one register in a row).
-                let mut inner = false;
                 while let V::Inst(x) = t
                     && let Op::Select(c2, t2, _) = self.insts[x as usize].op
                     && c2 == c
@@ -786,11 +896,29 @@ impl Module {
                 if t == f {
                     return Some(t);
                 }
-                if self.int_bits(ty) == Some(1)
-                    && self.int_k(t).is_some_and(|k| k.1 == 1)
-                    && self.int_k(f).is_some_and(|k| k.1 == 0)
-                {
-                    return Some(c);
+                if self.int_bits(ty) == Some(1) {
+                    let kt = self.int_k(t).map(|k| k.1);
+                    let kf = self.int_k(f).map(|k| k.1);
+                    match (kt, kf) {
+                        (Some(1), Some(0)) => return Some(c),
+                        (Some(0), Some(1)) => {
+                            let one = self.bool(true);
+                            self.insts[i as usize].op = Op::Bin(Bin::Xor, c, one);
+                            *changed = true;
+                            return None;
+                        }
+                        (_, Some(0)) => {
+                            self.insts[i as usize].op = Op::Bin(Bin::And, c, t);
+                            *changed = true;
+                            return None;
+                        }
+                        (Some(1), _) => {
+                            self.insts[i as usize].op = Op::Bin(Bin::Or, c, f);
+                            *changed = true;
+                            return None;
+                        }
+                        _ => {}
+                    }
                 }
                 if inner {
                     self.insts[i as usize].op = Op::Select(c, t, f);
@@ -846,6 +974,79 @@ impl Module {
                             && self.type_of(z) == ty
                         {
                             return Some(z);
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            Op::Call(f, ref args) if self.fast_fp => {
+                let name = self.funcs[f as usize].name.as_str();
+                match (name, args.as_slice()) {
+                    ("dx.op.tertiary.f32", &[opcode, a, b, c])
+                        if self.int_value(opcode) == Some(46) =>
+                    {
+                        let fa = self.f32_value(a).filter(|x| x.is_finite());
+                        let fb = self.f32_value(b).filter(|x| x.is_finite());
+                        let fc = self.f32_value(c).filter(|x| x.is_finite());
+                        if let (Some(x), Some(y), Some(z)) = (fa, fb, fc) {
+                            let r = x * y + z;
+                            if r.is_finite() {
+                                return Some(self.f32(r.to_bits()));
+                            }
+                        }
+                        if fa == Some(0.0) || fb == Some(0.0) {
+                            return Some(c);
+                        }
+                        if fa == Some(1.0) {
+                            self.insts[i as usize].op = Op::Bin(Bin::Add, b, c);
+                            *changed = true;
+                            return None;
+                        }
+                        if fb == Some(1.0) {
+                            self.insts[i as usize].op = Op::Bin(Bin::Add, a, c);
+                            *changed = true;
+                            return None;
+                        }
+                        if fc == Some(0.0) {
+                            self.insts[i as usize].op = Op::Bin(Bin::Mul, a, b);
+                            *changed = true;
+                            return None;
+                        }
+                        None
+                    }
+                    ("dx.op.binary.f32", &[opcode, a, b]) => {
+                        let op = self.int_value(opcode);
+                        if !matches!(op, Some(35 | 36)) {
+                            return None;
+                        }
+                        if a == b {
+                            return Some(a);
+                        }
+                        if let (Some(x), Some(y)) = (
+                            self.f32_value(a).filter(|v| v.is_finite()),
+                            self.f32_value(b).filter(|v| v.is_finite()),
+                        ) {
+                            let r = if op == Some(35) { x.max(y) } else { x.min(y) };
+                            return Some(self.f32(r.to_bits()));
+                        }
+                        None
+                    }
+                    ("dx.op.unary.f32", &[opcode, a]) => {
+                        let op = self.int_value(opcode);
+                        if op == Some(7) {
+                            if let Some(x) = self.f32_value(a).filter(|v| v.is_finite()) {
+                                return Some(self.f32(x.clamp(0.0, 1.0).to_bits()));
+                            }
+                            if let Some(&[inner_op, _]) = self.call_args(a, "dx.op.unary.f32")
+                                && self.int_value(inner_op) == Some(7)
+                            {
+                                return Some(a);
+                            }
+                        } else if op == Some(6)
+                            && let Some(x) = self.f32_value(a).filter(|v| v.is_finite())
+                        {
+                            return Some(self.f32(x.abs().to_bits()));
                         }
                         None
                     }
@@ -1058,10 +1259,10 @@ impl Module {
         Some(match &inst.op {
             Op::Bin(op, a, b) => {
                 // Integer sums, products and bit operations whichever way
-                // round; float ones as written (which NaN an operation of
-                // two NaNs gives is the hardware's choice by operand).
+                // round; float ones commute when fast_fp is enabled.
                 let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
-                    && self.int_bits(inst.ty).is_some();
+                    && (self.int_bits(inst.ty).is_some()
+                        || (self.fast_fp && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)));
                 let (a, b) = if commutes && b < a {
                     (*b, *a)
                 } else {
@@ -1073,7 +1274,26 @@ impl Module {
             Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
             Op::Extract(a, n) => Key::Extract(*a, *n),
-            Op::Call(f, args) => Key::Call(*f, args.clone()),
+            Op::Call(f, args) => {
+                let mut key_args = args.clone();
+                if self.fast_fp {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    if name == "dx.op.binary.f32"
+                        && key_args.len() == 3
+                        && matches!(self.int_value(key_args[0]), Some(35 | 36))
+                        && key_args[2] < key_args[1]
+                    {
+                        key_args.swap(1, 2);
+                    } else if name == "dx.op.tertiary.f32"
+                        && key_args.len() == 4
+                        && self.int_value(key_args[0]) == Some(46)
+                        && key_args[2] < key_args[1]
+                    {
+                        key_args.swap(1, 2);
+                    }
+                }
+                Key::Call(*f, key_args)
+            }
             Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.clone()),
             Op::Load(p) => Key::Load(*p),
             _ => return None,
@@ -2328,5 +2548,92 @@ mod tests {
         }
         let last = *m.blocks[b].body.last().unwrap();
         assert!(matches!(m.insts[last as usize].op, Op::Store(_, v) if v == x));
+    }
+
+    #[test]
+    fn fast_fp_folds_identities_fmad_and_legacy_f16_mask() {
+        let mut m = Module::default();
+        m.set_fast_fp(true);
+        let b = m.new_block();
+        let f32t = m.float();
+        let i32t = m.int(32);
+        let ptr_f = m.global("x", f32t, 3);
+        let x = m.load(b, ptr_f);
+        let zero = m.f32(0.0f32.to_bits());
+        let one = m.f32(1.0f32.to_bits());
+        let two = m.f32(2.0f32.to_bits());
+        let four = m.f32(4.0f32.to_bits());
+
+        // Identities & constant folding
+        let add0 = m.bin(b, Bin::Add, x, zero);
+        let mul1 = m.bin(b, Bin::Mul, add0, one);
+        let div4 = m.bin(b, Bin::SDiv, mul1, four);
+        let kfold = m.bin(b, Bin::Mul, two, four);
+        // FMad(x, 1.0, kfold) -> Add(x, 8.0)
+        let fmad_ty = m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+        let fmad_fn = m.function("dx.op.tertiary.f32", fmad_ty, Some(Attr::ReadNone), false);
+        let op46 = m.i32(46);
+        let fmad_id = m.call(b, fmad_fn, vec![op46, div4, one, kfold]);
+        // legacyF32ToF16(f) & 0xFFFF -> legacyF32ToF16(f)
+        let f16_ty = m.func_ty(i32t, vec![i32t, f32t]);
+        let f16_fn = m.function("dx.op.legacyF32ToF16", f16_ty, Some(Attr::ReadNone), false);
+        let op130 = m.i32(130);
+        let h = m.call(b, f16_fn, vec![op130, fmad_id]);
+        let mask16 = m.i32(0xFFFF);
+        let masked = m.bin(b, Bin::And, h, mask16);
+        let ptr_i = m.global("out", i32t, 3);
+        m.store(b, ptr_i, masked);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(DEAD | FOLD | REUSE | INT_RANGE);
+
+        // div4 became Mul(x, 0.25), fmad_id became Add(div4, 8.0), masked became h
+        assert!(matches!(
+            instruction(&m, div4),
+            Op::Bin(Bin::Mul, a, c) if *a == x && m.f32_value(*c) == Some(0.25)
+        ));
+        assert!(matches!(
+            instruction(&m, fmad_id),
+            Op::Bin(Bin::Add, a, c) if *a == div4 && m.f32_value(*c) == Some(8.0)
+        ));
+        let last = *m.blocks[b].body.last().unwrap();
+        assert!(matches!(m.insts[last as usize].op, Op::Store(_, v) if v == h));
+        assert!(m.funcs.iter().all(|f| f.name != "dx.op.tertiary.f32"));
+    }
+
+    #[test]
+    #[ignore]
+    fn validate_audit_shaders() {
+        let dir = std::env::var("LARP_AUDIT_DIR").unwrap_or_else(|_| r"F:\Temp\shader-audit".into());
+        let out_dir = std::env::var("LARP_AUDIT_OUT").ok();
+        let val_path = crate::emit::validator::Validator::default_path();
+        let mut validator =
+            crate::emit::validator::Validator::load(val_path.as_deref()).expect("load dxil.dll");
+        let mut count = 0usize;
+        for entry in std::fs::read_dir(&dir).expect("read audit dir") {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("cdxil") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let mut host = crate::emit::translate(&bytes)
+                .unwrap_or_else(|e| panic!("translate {:?}: {e}", path));
+            validator
+                .validate(&mut host.dxil)
+                .unwrap_or_else(|e| panic!("validate {:?}: {e}", path));
+            if let Some(ref out) = out_dir {
+                std::fs::create_dir_all(out).unwrap();
+                let stem = path.file_stem().unwrap().to_string_lossy();
+                std::fs::write(format!("{out}/{stem}.dxil"), &host.dxil).unwrap();
+            }
+            println!(
+                "OK {:?} ({} bytes DXIL)",
+                path.file_name().unwrap(),
+                host.dxil.len()
+            );
+            count += 1;
+        }
+        assert!(count > 0, "no .cdxil files found in {dir}");
+        println!("Validated {count} real GTA 6 shaders with dxil.dll!");
     }
 }

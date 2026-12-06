@@ -216,6 +216,7 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    fast_fp: bool,
 }
 
 impl Module {
@@ -314,6 +315,23 @@ impl Module {
             },
             _ => None,
         }
+    }
+
+    /// The value of an f32 constant; `None` for anything else.
+    pub fn f32_value(&self, v: V) -> Option<f32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(f32::from_bits(bits)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Enables LLVM/DXIL `fast` math flags on f32 binary instructions and
+    /// fast-math algebraic folding in [`Module::optimise`].
+    pub fn set_fast_fp(&mut self, on: bool) {
+        self.fast_fp = on;
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).
@@ -1004,7 +1022,17 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        if self.fast_fp
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
+                        {
+                            // LLVM 3.7 FastMathFlags: UnsafeAlgebra|NoNaNs|NoInfs|NoSignedZeros|AllowReciprocal (`fast`).
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, 0x1f]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
