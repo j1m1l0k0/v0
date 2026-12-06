@@ -1759,7 +1759,7 @@ impl SubmissionTail<'_> {
         }
     }
 
-    fn close(self, number: u64, lists: &mut Vec<Option<ID3D12CommandList>>) {
+    pub(crate) fn close(self, number: u64, lists: &mut Vec<Option<ID3D12CommandList>>) {
         match self {
             Self::Title(title) => title.finish_pending_close(),
             Self::CopyBack(owner, list) => {
@@ -3153,9 +3153,8 @@ struct Deferred {
     /// recorded behind the list's submission, counted once it has run.
     texture_backs: Vec<crate::copyback::Back>,
     /// For `crate::copyback`: the ranges of readback objects the list
-    /// declared written (copy, start, end), one entry per copy spanning
-    /// them.
-    readbacks: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// declared written, grouped by the copy for each generation.
+    readbacks: Vec<crate::copyback::readbacks::Writes>,
     /// For `crate::copyback`: the copies of readback objects recorded
     /// behind the list's submission, landed once it has run.
     readback_backs: Vec<crate::copyback::readbacks::Back>,
@@ -9040,6 +9039,9 @@ impl Host {
         // close that would send them up has not come or comes later. Its
         // bytes as they are now go up ahead of this submission, as the
         // console's GPU reads them when the list runs.
+        // Each object goes up once a submission however many of its lists used it: every
+        // upload lands ahead of all of them and reads the same title memory.
+        let mut sent_objects = std::collections::HashSet::new();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -9047,6 +9049,9 @@ impl Host {
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
             for object in used.iter().filter(|o| o.in_class()) {
+                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+                    continue;
+                }
                 crate::bufobj::lock_event(object);
                 if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
                     crate::bufobj::sent_at_submission(object.len as u64);
@@ -10596,23 +10601,27 @@ impl HostList {
 
     /// For `crate::copyback`: the list declares `[address, address + len)`
     /// of the readback object whose copy is `shadow` written (shader
-    /// writes, a copy into it): copied back behind its submission. Kept as
-    /// one span per copy.
+    /// writes, a copy into it): copied back behind its submission.
     pub(crate) fn note_readback(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address.saturating_add(len);
+        if address == end {
+            return;
+        }
         let mut d = self.deferred();
-        match d.readbacks.iter_mut().find(|(s, _, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-            Some(r) => {
-                r.1 = r.1.min(address);
-                r.2 = r.2.max(end);
+        match d.readbacks.iter_mut().find(|writes| std::sync::Arc::ptr_eq(&writes.shadow, shadow)) {
+            Some(writes) => writes.insert(address, end),
+            None => {
+                d.readbacks.push(crate::copyback::readbacks::Writes {
+                    shadow: shadow.clone(),
+                    ranges: vec![(address, end)],
+                });
             }
-            None => d.readbacks.push((shadow.clone(), address, end)),
         }
     }
 
     /// For `crate::copyback`: the readback objects' ranges the list
     /// declared written since its reset ([`HostList::note_readback`]).
-    pub(crate) fn readback_writes(&self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    pub(crate) fn readback_writes(&self) -> Vec<crate::copyback::readbacks::Writes> {
         self.deferred().readbacks.clone()
     }
 
@@ -10620,6 +10629,11 @@ impl HostList {
     /// this submission of the list, landed once it has run (`read_backs`).
     pub(crate) fn defer_readback_backs(&self, backs: Vec<crate::copyback::readbacks::Back>) {
         self.deferred().readback_backs.extend(backs);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn land_readbacks_for_test(&self) {
+        read_backs(self);
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
@@ -11000,6 +11014,11 @@ impl HostList {
         {
             deferred.kept.push(object);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept_for_test(&self, object: &impl Interface) -> bool {
+        self.deferred().kept_ids.contains(&(object.as_raw() as usize))
     }
 
     /// Whether this is the list's first sight of `id` since its reset: the
@@ -12773,6 +12792,7 @@ impl Host {
                 None => &p.copy,
             };
             copy.reset();
+            copy.note_gpu_work();
             let list = &copy.list;
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
@@ -12802,7 +12822,7 @@ impl Host {
             }
             let capture = crate::capture::wanted(frame)
                 .then(|| {
-                    if drawn {
+                    if drawn && !crate::capture::scene_only() {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                         crate::capture::read_back(&self.device, list, &back)
                     } else {
@@ -13351,6 +13371,63 @@ impl Host {
             }),
             Err(e) => {
                 tracing::warn!(error = %e, size, "host buffers: no unordered-access buffer");
+                None
+            }
+        }
+    }
+
+    /// Title memory synchronized with enhanced barriers. Creating the buffer
+    /// with an initial layout keeps copies and shader accesses in the same
+    /// barrier model, including when a copy destination becomes a source in
+    /// one ExecuteCommandLists scope.
+    pub(crate) fn owned_title_buffer(
+        &self,
+        size: u64,
+        placement: Option<(&ID3D12Heap, u64)>,
+    ) -> Option<ID3D12Resource> {
+        let device = self.device.cast::<ID3D12Device10>().ok()?;
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a plain buffer, with a live heap for a placed allocation.
+        let made = unsafe {
+            if let Some((heap, offset)) = placement {
+                device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
+            } else {
+                crate::made::at("card buffer", size);
+                MADE[4].fetch_add(1, Ordering::Relaxed);
+                MADE[5].fetch_add(size, Ordering::Relaxed);
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                device.CreateCommittedResource3(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    None,
+                    None,
+                    None,
+                    &mut buffer,
+                ).map(|()| {
+                    if let Some(buffer) = &buffer {
+                        crate::hostmem::committed(Pool::Copies, &heap, buffer);
+                        note_buffer("unordered access", buffer, size);
+                    }
+                })
+            }
+        };
+        match made {
+            Ok(()) => buffer,
+            Err(error) => {
+                tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
                 None
             }
         }
@@ -13997,3 +14074,6 @@ mod group_plan_tests {
         assert!(plan_group_actions(&[]).next().is_none());
     }
 }
+
+#[cfg(test)]
+pub(crate) mod wait_test_support;

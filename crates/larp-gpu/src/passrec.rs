@@ -1524,6 +1524,7 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
             at.push(offset);
             offset += r.1;
         }
+        s.list.note_gpu_work();
         s.list.close();
         host.execute(&[&s.list]);
         let mut data = std::ptr::null_mut();

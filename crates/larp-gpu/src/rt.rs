@@ -578,6 +578,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
         };
         l4.BuildRaytracingAccelerationStructure(&desc, None);
     }
+    list.note_gpu_work();
     list.keep(&scratch);
     list.close();
     host.execute(&[&list]);
