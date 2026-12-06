@@ -9,6 +9,9 @@ fn main() {
     cc::Build::new()
         .cpp(true)
         .std("c++17")
+        // Avoid MSVC 17.10+ constexpr std::mutex ABI break (0xc0000005 in MSVCP140.dll!_Mtx_lock
+        // on machines with Visual C++ Redistributable < 14.40).
+        .define("_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR", None)
         .include("d3d12ma")
         .file("d3d12ma/D3D12MemAlloc.cpp")
         .file("d3d12ma/shim.cpp")
