@@ -116,7 +116,7 @@ $shaderFiles = foreach ($source in $sources) {
     $output
 }
 
-$package = 'larp-60fps-win64'
+$package = 'vodka-win64'
 $zipName = "$package.zip"
 $dist = Join-Path $repo 'dist'
 $release = Join-Path $dist $package
@@ -124,7 +124,7 @@ $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 
-$rootFiles = @('larp.exe', 'larp-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
+$rootFiles = @('larp.exe', 'vodka-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
 $subfolders = @{
     'scripts' = '^get-runtimes\.ps1$'
     'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|NIS-LICENSE)\.txt$'
@@ -183,7 +183,7 @@ try {
     $launcherCandidates += (Join-Path $TargetDir 'release\larp-launcher.exe')
     foreach ($launcher in $launcherCandidates) {
         if ($launcher -and (Test-Path -LiteralPath $launcher -PathType Leaf)) {
-            Copy-Item -LiteralPath $launcher -Destination (Join-Path $payload 'larp-launcher.exe')
+            Copy-Item -LiteralPath $launcher -Destination (Join-Path $payload 'vodka-launcher.exe')
             break
         }
     }

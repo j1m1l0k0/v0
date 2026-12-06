@@ -72,7 +72,7 @@ impl Default for LaunchOptions {
             rt: "hardware".into(),
             mip_bias: None,
             subrender_workers: 8,
-            lazy_pipelines: true,
+            lazy_pipelines: false,
             perf_overlay: false,
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,

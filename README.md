@@ -1,6 +1,6 @@
-# larp 60fps
+# VODKA
 
-larp 60fps is a standalone Windows x64 build of larp, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on improving rendered frame rates at 1080p.
+VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.
 
 **This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title. The project is independent of the game's developer and publisher. The layer uses replacement HLSL written by hand or adapted from the layer's own shader translation output. See `shaders/replace/README.md` in the source tree.
 
@@ -12,11 +12,11 @@ larp 60fps is a standalone Windows x64 build of larp, an Xbox Series compatibili
 
 ## Quick start
 
-Download `larp-60fps-win64.zip` and `SHA256SUMS.txt` from the same release. Compare the listed hash with the output of `Get-FileHash -Algorithm SHA256 .\larp-60fps-win64.zip`, then extract the ZIP to a writable folder outside your game directory.
+Download `vodka-win64.zip` and `SHA256SUMS.txt` from the same release. Compare the listed hash with the output of `Get-FileHash -Algorithm SHA256 .\vodka-win64.zip`, then extract the ZIP to a writable folder outside your game directory.
 
 ### GUI launcher
 
-Keep `larp-launcher.exe` beside `larp.exe` and open it. Point it to your game folder, install the verified runtimes (including NVIDIA Streamline and built-in **MFG-Unlocker** for RTX 20/30/40 DLSS Frame Generation), adjust your quick graphics settings on the Play screen, and hit **Play**. Settings auto-save directly to `settings.ini` and the launcher config. The launcher uses Microsoft Edge WebView2.
+Keep `vodka-launcher.exe` beside `larp.exe` and open it. Point it to your game folder, install the verified runtimes (including NVIDIA Streamline and built-in **MFG-Unlocker** for RTX 20/30/40 DLSS Frame Generation), adjust your quick graphics settings on the Play screen, and hit **Play**. Settings auto-save directly to `settings.ini` and the launcher config. The launcher uses Microsoft Edge WebView2.
 
 ### Command line
 
@@ -53,7 +53,7 @@ On AMD and Intel GPUs, select **FSR** for both upscaler and frame generator (`fr
 
 Measured apples-to-apples on the deterministic **Prologue cutscene benchmark** (**RTX 3070 8 GB**, Xbox Series S preset, **1920×1080**, **DLSS Quality**, **Hardware Ray Tracing ON**, **Native / Frame Generation OFF**, 8 subrender workers, warm cache, `-NoCardTimes`, 15 s warmup + 120 s measurement):
 
-| Metric / Draw Band | Original `cnf` v2 (`ce75e9b`) | `larp 60fps` Final (`x86-64-v3`) | Gain |
+| Metric / Draw Band | Original `cnf` v2 (`ce75e9b`) | **VODKA** (`x86-64-v3`) | Gain |
 | --- | --- | --- | --- |
 | **Overall Median FPS** | `40.20 fps` (`25.60 ms`) | **`49.70 fps`** (`20.10 ms`) | **+23.6%** (`-5.50 ms`) |
 | **Overall Mean FPS** | `36.34 fps` | **`45.59 fps`** | **+25.5%** |
@@ -82,13 +82,13 @@ Install Rust via rustup, Visual Studio Build Tools with the C++ x64 workload and
 .\scripts\build-release.ps1
 ```
 
-The script builds `larp.exe` with `-C target-cpu=x86-64-v3`, compiles the replacement shaders through Cargo, and writes `dist\larp-60fps-win64`, its ZIP, and `dist\SHA256SUMS.txt`. Use `-TargetDir` to choose the Cargo output location or `-SkipBuild` to repackage an existing compatible release build. To run a source build, extract the resulting ZIP outside the checkout and follow the quick start.
+The script builds `larp.exe` with `-C target-cpu=x86-64-v3`, compiles the replacement shaders through Cargo, and writes `dist\vodka-win64`, its ZIP, and `dist\SHA256SUMS.txt`. Use `-TargetDir` to choose the Cargo output location or `-SkipBuild` to repackage an existing compatible release build. To run a source build, extract the resulting ZIP outside the checkout and follow the quick start.
 
-For a launcher build, install Node.js, pnpm, and WebView2. In `launcher\`, run `pnpm install` and `pnpm tauri build`. The packager includes `launcher\src-tauri\target\release\larp-launcher.exe` when available.
+For a launcher build, install Node.js, pnpm, and WebView2. In `launcher\`, run `pnpm install` and `pnpm tauri build`. The packager bundles the launcher as `vodka-launcher.exe` when available.
 
 ## License and credits
 
-larp 60fps is licensed under **GPL-3.0-or-later**. Third-party source retains its upstream notices. Publish each binary release alongside equivalent access to the complete corresponding source for that exact build at no additional charge, including its build scripts, shader sources, and launcher sources when applicable. See [LICENSE](LICENSE) and [GPLv3 section 6](https://www.gnu.org/licenses/gpl-3.0.html#section6).
+VODKA is licensed under **GPL-3.0-or-later**. Third-party source retains its upstream notices. Publish each binary release alongside equivalent access to the complete corresponding source for that exact build at no additional charge, including its build scripts, shader sources, and launcher sources when applicable. See [LICENSE](LICENSE) and [GPLv3 section 6](https://www.gnu.org/licenses/gpl-3.0.html#section6).
 
 - **VIctory**, by Marvisak and contributors, provides the original Xbox Series compatibility layer. [VIctory](https://github.com/Marvisak/VIctory).
 - **XCL**, by ivall and contributors, served as a reference for title behavior. The resulting fixes were written in VIctory's code. [XCL](https://github.com/ivall/xcl).

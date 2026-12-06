@@ -485,7 +485,7 @@ function getTopbarSubtitle(): string {
     case 'Play':
       return hardware?.gpu
         ? `${compactGpuName(hardware.gpu)}${hardware.vramBytes ? ' · ' + formatBytes(hardware.vramBytes) : ''}`
-        : 'LARP 60 FPS Edition'
+        : 'VODKA · by skuza'
     case 'Settings':
       return 'Changes save automatically'
     case 'Runtimes': {
@@ -2838,8 +2838,8 @@ function mountShell(): void {
       <div class="titlebar" data-tauri-drag-region>
         <div class="titlebar-brand" data-tauri-drag-region>
           <span class="titlebar-mark" aria-hidden="true">${icons.brand}</span>
-          <span class="titlebar-name" data-tauri-drag-region>LARP</span>
-          <span class="titlebar-pill" data-tauri-drag-region>60 FPS</span>
+          <span class="titlebar-name" data-tauri-drag-region>VODKA</span>
+          <span class="titlebar-pill" data-tauri-drag-region>BY SKUZA</span>
         </div>
         <div class="win-controls" aria-label="Window controls">
           <button type="button" class="win-btn" data-action="win-min" title="Minimize" aria-label="Minimize window">${icons.winMin}</button>
