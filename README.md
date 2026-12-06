@@ -49,6 +49,18 @@ reflex = on
 
 On AMD and Intel GPUs, select **FSR** for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). The benchmark figures below count native rendered frames with frame generation disabled.
 
+### Post-Processing & Screen Effects
+
+In **Settings → Graphics → Post-Processing & Screen Effects** (also in `settings.ini` and the in-game `F10` menu), you can toggle:
+
+- **Motion Blur** (`motion_blur`) — camera and object motion blur.
+- **Depth of Field** (`depth_of_field` / `LARP_DEPTH_OF_FIELD=0`) — *experimental*; disables depth-of-field blur so everything stays in focus.
+- **Vignette** (`vignette` / `LARP_VIGNETTE=0`) — *experimental*; disables final-pass corner darkening (re-translates only the ~13 composite shaders on next launch).
+- **Aim & Speed Vignette** (`aim_vignette` / `LARP_AIM_VIGNETTE=0`) — *experimental, build 1.0.2.1*; disables the extra dark vignette and exposure shift while aiming or driving fast.
+- **Dark Screen Edges** (`dark_edges` / `LARP_DARK_EDGES=0`) — *experimental, partial*; disables the dark top/bottom/side screen gradients in both the composite and local-exposure grid.
+
+All four shader/hook toggles default to **On** (leaving the title's look and full shader cache untouched until toggled off).
+
 ## Performance
 
 Measured apples-to-apples on the deterministic **Prologue cutscene benchmark** (**RTX 3070 8 GB**, Xbox Series S preset, **1920×1080**, **DLSS Quality**, **Hardware Ray Tracing ON**, **Native / Frame Generation OFF**, 8 subrender workers, warm cache, `-NoCardTimes`, 15 s warmup + 120 s measurement):
@@ -64,7 +76,7 @@ Measured apples-to-apples on the deterministic **Prologue cutscene benchmark** (
 | **Time to World Entry** | `60.5 s` | **`52.4 s`** | **-13.4%** (`-8.1 s`) |
 | **Peak VRAM** | `7511 MB` | **`7428 MB`** | **-83 MB** |
 
-Sprints 1–8 reduced D3D12 command-list submissions from **152.5 to 78 lists per frame**, deduplicated per-submission buffer uploads, eliminated read-only depth-twin synchronization, made NIS sharpening zero-copy, and trimmed VRAM reservations. Level 1–5 DXIL compiler passes removed **more than 28,000 static instructions** from the benchmark shader corpus while preserving bit-exact unfused `SV_Position` invariance across depth pre-pass and G-buffer passes. The release also includes 109 native Shader Model 6.6 HLSL replacements, offline `larp prepare-shaders` cache prewarming, and a standalone minimal monochrome desktop launcher (`larp-launcher.exe`). See the [changelog](CHANGELOG.md) for full details.
+Sprints 1–8 reduced D3D12 command-list submissions from **152.5 to 78 lists per frame**, deduplicated per-submission buffer uploads, eliminated read-only depth-twin synchronization, made NIS sharpening zero-copy, and trimmed VRAM reservations. Level 1–5 DXIL compiler passes removed **more than 28,000 static instructions** from the benchmark shader corpus while preserving bit-exact unfused `SV_Position` invariance across depth pre-pass and G-buffer passes. The release also includes 109 native Shader Model 6.6 HLSL replacements, offline `larp prepare-shaders` cache prewarming, post-processing screen-effect toggles, and a standalone desktop launcher (`vodka-launcher.exe`). See the [changelog](CHANGELOG.md) for full details.
 
 ### Offline shader prewarming
 
@@ -92,7 +104,7 @@ VODKA is licensed under **GPL-3.0-or-later**. Third-party source retains its ups
 
 - **VIctory**, by Marvisak and contributors, provides the original Xbox Series compatibility layer. [VIctory](https://github.com/Marvisak/VIctory).
 - **XCL**, by ivall and contributors, served as a reference for title behavior. The resulting fixes were written in VIctory's code. [XCL](https://github.com/ivall/xcl).
-- **Darner**, by TrustNo1 and contributors, provided mouse and keyboard bindings, 1:1 mouse look, and map and menu hooks ported from `v2026.12.04.01`. Darner also provided the benchmark baseline. [Darner](https://git.gtahub.st/TrustNo1/Darner).
+- **Darner**, by TrustNo1 and contributors, provided mouse and keyboard bindings, 1:1 mouse look, map and menu hooks, and post-processing shader/hook strips (`depth_of_field`, `vignette`, `aim_vignette`, `dark_edges`, originally by way of VIda and ZiZc3's VI-Patch) ported from `v2026.12.04.01`. Darner also provided the benchmark baseline. [Darner](https://git.gtahub.st/TrustNo1/Darner).
 - **larp (CNF build)** and its contributors provided the direct source base for this fork. [CNF-larp-GTA-6](https://github.com/roystonfernz21/CNF-larp-GTA-6).
-- **Community Enhanced larp** (`gamingwithhomie/larp`) and its contributors provided several ported correctness and stability fixes (save recovery, indirect-record validation, BC7 dictionary decoding, GPU buffer sync/readback, `Wait32BitValueX` mask, Chapter 1 hang fix, and upload deduplication). [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
+- **Community Enhanced larp** (`gamingwithhomie/larp`) and its contributors provided several ported correctness, stability, performance, and screen-effect toggles (save recovery, indirect-record validation, BC7 dictionary decoding, GPU buffer sync/readback, `Wait32BitValueX` mask, Chapter 1 hang fix, upload deduplication, VRAM/RT/query optimizations, and PR #591 screen-effect wiring). [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 - **Universal MFG-Unlocker** (`dashdogy/MFG-Unlocker`), downloaded on demand with pinned SHA-256 verification by the launcher and `scripts/get-runtimes.ps1`, unlocks native Streamline DLSS Frame Generation on RTX 20/30/40 GPUs. [dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker).

@@ -15,6 +15,7 @@ import {
   isBinarySwitchDef,
   launchFields,
   pathFields,
+  postfxFields,
   runtimeHighlights,
   segmentedTitleControls,
   settingsTabs,
@@ -1377,7 +1378,12 @@ function drawSettingsTabContent(): void {
   }
 
   if (settingsTab === 'graphics') {
-    host.innerHTML = `<div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>`
+    host.innerHTML = `
+      <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
+      <div class="adv-section">
+        <h3 class="adv-section-title">Post-Processing &amp; Screen Effects</h3>
+        <div class="flat-rows">${postfxFields.map(renderFieldByKey).join('')}</div>
+      </div>`
     return
   }
 
@@ -2423,7 +2429,7 @@ async function resetActiveSettingsTab(): Promise<void> {
   let tabLabel = ''
   if (settingsTab === 'graphics') {
     tabLabel = 'Graphics'
-    launchChanged = resetKeys(graphicsTabFields)
+    launchChanged = resetKeys([...graphicsTabFields, ...postfxFields])
   } else if (settingsTab === 'upscaling') {
     tabLabel = 'Upscaling & Frame Gen'
     launchChanged = resetKeys(upscalingTabFields)

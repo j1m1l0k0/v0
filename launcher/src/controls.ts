@@ -197,9 +197,17 @@ export const graphicsTabFields: string[] = [
   'frame_rate',
   'rt',
   'texture_detail',
-  'motion_blur',
   'gamma',
   'perfOverlay',
+]
+
+/** Post-processing & screen effect toggles shown under Graphics. */
+export const postfxFields: string[] = [
+  'motion_blur',
+  'depth_of_field',
+  'vignette',
+  'aim_vignette',
+  'dark_edges',
 ]
 
 /** Dedicated Upscaling & Frame Gen tab fields. */
@@ -247,6 +255,10 @@ export const friendlyDescriptions: Record<string, string> = {
   reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
   texture_detail: 'Lowering texture detail saves VRAM on 8 GB GPUs.',
   motion_blur: 'Camera and object motion blur.',
+  depth_of_field: 'Experimental. Off keeps distant scenes and backgrounds sharp (applies on next launch).',
+  vignette: 'Experimental. Off removes corner darkening; uses translated composite shader on next launch.',
+  aim_vignette: 'Experimental (build 1.0.2.1). Off removes extra dark vignette when aiming or driving fast.',
+  dark_edges: 'Experimental (partial). Off removes dark top/bottom/side screen gradients; re-enable if blocky artifacts appear.',
   gamma: 'Display brightness curve. Auto matches the console default (2.40).',
 }
 

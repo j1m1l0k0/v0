@@ -1209,6 +1209,8 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    /// The aim and speed vignette's two blocks (`apps/larp` `hooks.rs` `aim_vignette`).
+    pub aim_vignette: Option<AimVignette>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -1881,9 +1883,61 @@ const HOOKS: &[Hooks] = &[Hooks {
         prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
     }),
+    aim_vignette: Some(AimVignette {
+        guards: [
+            // cmp byte [rip+7700FF6h], 1; jne +27h: SPOTMETER_aiming's block.
+            (0x49_6aaf, &[0x80, 0x3d, 0xf6, 0x0f, 0x70, 0x07, 0x01, 0x75, 0x27]),
+            // test al, 40h; sete cl; or cl, bl; test cl, 1; jne +43h: SPOTMETER_fast's block.
+            (0x49_6b47, &[0xa8, 0x40, 0x0f, 0x94, 0xc1, 0x08, 0xd9, 0xf6, 0xc1, 0x01, 0x75, 0x43]),
+        ],
+    }),
 }];
+
+/// The darker vignette when aiming or moving fast (the `aim_vignette` option, `apps/larp`
+/// `hooks.rs` `aim_vignette`). title+0x49_6970 applies the exposure spot meter's modifiers by
+/// the camera's state: `SPOTMETER_aiming` when aiming and `SPOTMETER_fast` (or
+/// `_vignettefix`) when moving fast. Each brings a black vignette and moves the spot the
+/// exposure is metered on. With the option off both blocks are skipped: the `jne rel8` ahead
+/// of each becomes a `jmp rel8` with the same displacement.
+///
+/// From Darner's vi_patch (crates/darner-loader/src/vi_patch.rs, GPL-3.0, TrustNo1,
+/// git.gtahub.st/trustno1/Darner, release v2026.12.04.01), one of ZiZc3's VI-Patch effects
+/// for the PS5 build (github.com/ZiZc3/VI-Patch), by way of VIda, per Darner's notes.
+#[derive(Debug, Clone, Copy)]
+pub struct AimVignette {
+    /// Offsets in the image of the two blocks' guards, with their bytes, each ending in the
+    /// `jne rel8` (`75 xx`) that skips its block when not taken.
+    pub guards: [(usize, &'static [u8]); 2],
+}
+
+impl AimVignette {
+    /// Offsets in the image of the two guards' `jne rel8`.
+    pub const fn jumps(&self) -> [usize; 2] {
+        let [(aim, a), (fast, f)] = self.guards;
+        [aim + a.len() - 2, fast + f.len() - 2]
+    }
+}
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each aim vignette guard ends in the short `jne` that becomes a `jmp`.
+    #[test]
+    fn the_aim_vignette_guards_end_in_a_short_jne() {
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.aim_vignette)
+            .expect("the build's entry");
+        assert_eq!(p.jumps(), [0x49_6ab6, 0x49_6b51]);
+        for ((rva, bytes), jump) in p.guards.into_iter().zip(p.jumps()) {
+            assert_eq!(bytes[bytes.len() - 2], 0x75, "a jne rel8");
+            assert!(bytes[bytes.len() - 1] < 0x80, "a jump forward, over the block");
+            assert_eq!(rva + bytes.len() - 2, jump);
+        }
+    }
 }

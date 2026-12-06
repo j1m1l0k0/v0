@@ -400,3 +400,21 @@ fn show(s: &State) {
         rows,
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The screen effects' help texts carry their warnings: each is shown whole in the
+    /// panel's rows for it, and each label fits before the value's column.
+    #[test]
+    fn the_screen_effects_help_fits_the_panel() {
+        for key in ["depth_of_field", "vignette", "aim_vignette", "dark_edges"] {
+            let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == key).expect(key);
+            let about = wrap(def.about, (COLUMNS - 2) as usize);
+            assert!(about.len() <= ABOUT_ROWS, "{key}: {about:?}");
+            assert!(def.about.starts_with("Experimental"), "{key}");
+            assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
+        }
+    }
+}
