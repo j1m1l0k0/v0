@@ -477,10 +477,14 @@ fn retire(ended: Ended) {
 
 /// [`retire`] of each of `ended`, under one lock.
 fn retire_all(ended: impl IntoIterator<Item = Ended>) {
+    let mut iter = ended.into_iter().peekable();
+    if iter.peek().is_none() {
+        return;
+    }
     let ready = {
         let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
         let stamp = order.serial;
-        for ended in ended {
+        for ended in iter {
             count(match ended {
                 Ended::Kept(_) => N::EndedViews,
                 Ended::Set(_) => N::EndedSets,
@@ -804,19 +808,40 @@ struct Entry {
 const PAGE: usize = 1 << 12;
 const PAGES: usize = 1 << 10;
 
+/// One page of [`Table`] entries, plus a live count of entries holding a kept
+/// view so [`sweep`] skips completely empty pages in a single atomic load.
+struct Page {
+    live: AtomicU32,
+    entries: Box<[Entry]>,
+}
+
 /// Entries by index, in pages made at their first use.
-struct Table([OnceLock<Box<[Entry]>>; PAGES]);
+struct Table([OnceLock<Page>; PAGES]);
 
 impl Table {
+    /// Entry `i` and its page, made now if it is not yet; none past the table.
+    fn entry_with_page(&self, i: u32) -> Option<(&Page, &Entry)> {
+        let page = self.0.get(i as usize / PAGE)?.get_or_init(|| Page {
+            live: AtomicU32::new(0),
+            entries: (0..PAGE).map(|_| Entry::default()).collect(),
+        });
+        Some((page, page.entries.get(i as usize % PAGE)?))
+    }
+
     /// Entry `i`, its page made now if it is not yet; none past the table.
     fn entry(&self, i: u32) -> Option<&Entry> {
-        let page = self.0.get(i as usize / PAGE)?.get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
-        page.get(i as usize % PAGE)
+        Some(self.entry_with_page(i)?.1)
+    }
+
+    /// Entry `i` and its page, if its page is made.
+    fn made_with_page(&self, i: u32) -> Option<(&Page, &Entry)> {
+        let page = self.0.get(i as usize / PAGE)?.get()?;
+        Some((page, page.entries.get(i as usize % PAGE)?))
     }
 
     /// Entry `i`, if its page is made.
     fn made(&self, i: u32) -> Option<&Entry> {
-        self.0.get(i as usize / PAGE)?.get()?.get(i as usize % PAGE)
+        Some(self.made_with_page(i)?.1)
     }
 }
 
@@ -828,12 +853,6 @@ static PLACED_TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
 /// The flag of [`Entry::key`] in the generation's kind bits (0 for a
 /// table entry): the view is of a texture.
 const TEXTURE: u32 = 1 << 31;
-
-/// The table's entry `i`, its page made now if it is not yet; none past the
-/// table.
-fn entry(i: u32) -> Option<&'static Entry> {
-    TABLE.entry(i)
-}
 
 /// The table's entry `i`, if its page is made.
 fn entry_made(i: u32) -> Option<&'static Entry> {
@@ -1435,8 +1454,11 @@ fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> O
 /// key `new`: its place first, then the key, so a bind that reads the key
 /// finds the place. The view it replaces, if any: it answers no more once
 /// this returns, and the caller retires it ([`retire`]).
-fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
+fn put_kept(page: &Page, e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
     let old = held.replace(kept.clone());
+    if old.is_none() {
+        page.live.fetch_add(1, AcqRel);
+    }
     e.view.store(Arc::as_ptr(kept).cast_mut(), Release);
     e.used.store(now, Relaxed);
     let was = e.key.swap(new, AcqRel);
@@ -1449,7 +1471,7 @@ fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64,
 /// The kept view of table entry `i` at `generation`, found or made now.
 fn take_kept(i: u32, generation: u32) -> Got {
     let now = now();
-    let Some(e) = entry(i) else {
+    let Some((page, e)) = TABLE.entry_with_page(i) else {
         // Past the table: made at a single slot of the list's.
         return match view_at(i, generation) {
             Some(view) if is_other(&view) => Got::Other(view),
@@ -1505,7 +1527,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(e, &mut held, &kept, new, now)
+        put_kept(page, e, &mut held, &kept, new, now)
     };
     drop(held);
     if let Some(old) = old {
@@ -1528,7 +1550,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
     let Some((i, generation)) = carried_entry(r) else {
         return take_placed(r.i, r.generation, make);
     };
-    let Some(e) = PLACED_TABLE.made(i) else {
+    let Some((page, e)) = PLACED_TABLE.made_with_page(i) else {
         return take_placed(r.i, r.generation, make);
     };
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
@@ -1585,7 +1607,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(e, &mut held, &kept, new, now)
+        put_kept(page, e, &mut held, &kept, new, now)
     };
     drop(held);
     if let Some(old) = old {
@@ -1727,23 +1749,27 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         crate::nullviews::clear();
         crate::nullviews::path(crate::nullviews::PATH_LIST);
     }
+    let range = range(&view);
+    let placed = matches!(view, View::Placed(..));
+    let buffer = range.is_some() && !matches!(&view, View::Placed(false, resource, _) if resource[0] != BUFFER);
     // With the bytes its raw view begins early by, for the slot's entry in
-    // the heap's table of shifts.
-    let resource = match super::host::make(&view, at) {
-        Some((resource, shift)) => {
+    // the heap's table of shifts, and for buffer views the already-resolved
+    // host copy (avoids a duplicate `shadow::found` table lookup).
+    let (resource, resolved) = match super::host::make_resolved(&view, at, if buffer { range } else { None }) {
+        Some((resource, shift, resolved)) => {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
             #[cfg(feature = "diagnostics")]
             if let Some(resource) = &resource {
                 crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
             }
-            resource
+            (resource, resolved)
         }
         // The title's own null view: the host's null view of its kind,
         // staged like any other.
         None if null => {
             super::host::null_for(&view, at);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
-            None
+            (None, None)
         }
         None => {
             with_mine(|m| m.slots.push(slot));
@@ -1751,9 +1777,6 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
             return Err(Got::Refused(view));
         }
     };
-    let range = range(&view);
-    let placed = matches!(view, View::Placed(..));
-    let buffer = range.is_some() && !matches!(&view, View::Placed(false, resource, _) if resource[0] != BUFFER);
     if null {
         count(N::Nulls);
     } else {
@@ -1769,23 +1792,12 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         count(N::PlacedClass + class);
     }
     // The bind path's finds (`drawstat::FINDS`): a buffer view's making
-    // finds its copy, and resolving it below again.
+    // finds its copy once and reuses it as `resolved`.
     #[cfg(feature = "diagnostics")]
     if buffer {
         use super::host::drawstat;
         drawstat::add(drawstat::FINDS + drawstat::FIND_KINDS - 1, 1);
     }
-    // The copy the view reads, as `readable` would resolve it now (after
-    // `stamp`: a change it does not see comes after), if the memory it was
-    // found by lies in `range`, whose changes make the view again (not so
-    // for a view that begins past its buffer's end, found by its own
-    // range).
-    let resolved = match range {
-        Some((start, end)) if buffer => super::host::buffer_copy_by(&view)
-            .filter(|(_, (at, len))| *at >= start && at.saturating_add((*len).max(1)) <= end)
-            .map(|((copy, at, len), _)| (copy.shared(), at, len)),
-        _ => None,
-    };
     // Of a texture view, what a use of it finds it to be, as `readable`
     // would find it now (after `stamp`, and after its host view made its
     // host copy): kept if it holds no host resource but the one the view's
@@ -1974,7 +1986,7 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let Some((resource, shift)) = super::host::make(&view, cpu(heap, slot)) else {
+        let Some((resource, shift, resolved)) = super::host::make_resolved(&view, cpu(heap, slot), Some(range)) else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
@@ -1989,10 +2001,6 @@ impl Mine {
             use super::host::drawstat;
             drawstat::add(drawstat::FINDS + drawstat::FIND_KINDS - 1, 1);
         }
-        // As for a kept view ([`make_kept`]).
-        let resolved = super::host::buffer_copy_by(&view)
-            .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
-            .map(|((copy, at, len), _)| (copy.shared(), at, len));
         let framed = Framed {
             view,
             slot,
@@ -2119,10 +2127,14 @@ pub(crate) fn sweep() {
         return;
     }
     let now = frame + 1;
+    let mut ended: Vec<Ended> = Vec::new();
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
         for (p, page) in table.0.iter().enumerate() {
             let Some(page) = page.get() else { continue };
-            for (n, e) in page.iter().enumerate() {
+            if page.live.load(Acquire) == 0 {
+                continue;
+            }
+            for (n, e) in page.entries.iter().enumerate() {
                 let used = e.used.load(Relaxed);
                 if used == 0 {
                     continue;
@@ -2143,12 +2155,18 @@ pub(crate) fn sweep() {
                 // Its key cleared, then its place: it answers no more, and
                 // ends.
                 e.view.store(std::ptr::null_mut(), Release);
+                let mut had_range = false;
                 if let Some(kept) = held.take() {
+                    page.live.fetch_sub(1, AcqRel);
+                    had_range = kept.range.is_some();
                     count(let_go);
-                    retire(Ended::Kept(kept));
+                    ended.push(Ended::Kept(kept));
                 }
                 // Under the entry's lock: a making of it inserts its range so.
-                if let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                // Entries whose kept view had no range are not in `ranged`.
+                if had_range
+                    && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                {
                     ranged.remove((p * PAGE + n) as u32);
                 }
             }
@@ -2158,24 +2176,29 @@ pub(crate) fn sweep() {
         // (Retired and let go after the locks.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
-        if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            && !shared.is_empty()
+        {
             let idle: Vec<u64> = shared
                 .iter()
                 .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
                 .map(|(key, _)| *key)
                 .collect();
-            gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
-            if gone.iter().any(|view| view.range.is_some())
-                && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-            {
-                unindexed.extend(gone.iter().filter(|view| view.range.is_some()).filter_map(|view| ranged.remove(view.key)));
+            if !idle.is_empty() {
+                gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
+                if gone.iter().any(|view| view.range.is_some())
+                    && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                {
+                    unindexed.extend(gone.iter().filter(|view| view.range.is_some()).filter_map(|view| ranged.remove(view.key)));
+                }
+                count_n(N::LetGoPlaced, gone.len() as u64);
             }
-            count_n(N::LetGoPlaced, gone.len() as u64);
         }
-        // Out of their map and its index, they end.
-        retire_all(gone.into_iter().map(Ended::Kept));
+        // Out of their map and its index, they end (batched into one `ORDER` lock below).
+        ended.extend(gone.into_iter().map(Ended::Kept));
         drop(unindexed);
     }
+    retire_all(ended);
     // Threads that make views of per-frame memory no more: their sets end.
     let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for mine in mines {
@@ -2395,11 +2418,11 @@ pub(crate) fn line(frames: f64) {
     let changes = changes - SEEN.swap(changes, Relaxed);
     let mut kept = 0;
     for page in TABLE.0.iter().filter_map(OnceLock::get) {
-        kept += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
+        kept += page.entries.iter().filter(|e| e.key.load(Relaxed) != 0).count();
     }
     let mut kept_named = 0;
     for page in PLACED_TABLE.0.iter().filter_map(OnceLock::get) {
-        kept_named += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
+        kept_named += page.entries.iter().filter(|e| e.key.load(Relaxed) != 0).count();
     }
     let named = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.by_record.len());
     tracing::debug!(

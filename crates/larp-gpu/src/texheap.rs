@@ -65,6 +65,26 @@ unsafe extern "C" {
 /// such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
 
+/// Smaller pool heap size used on tight-VRAM GPUs (< 10 GiB budget, e.g. 8 GB
+/// cards): halves partially-filled pool slack and `PAST_TARGET` overshoot while
+/// still comfortably housing 4K BC7 streamed textures (~21 MiB with mips).
+const BLOCK_COMPACT: u64 = 32 << 20;
+
+/// The pool block size chosen when the allocator was created (0: not yet).
+static CHOSEN_BLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The block size in bytes of the streamed textures' pool heaps.
+pub(crate) fn block_size() -> u64 {
+    let chosen = CHOSEN_BLOCK.load(std::sync::atomic::Ordering::Relaxed);
+    if chosen != 0 {
+        chosen
+    } else if crate::cardmem::tight_budget() {
+        BLOCK_COMPACT
+    } else {
+        BLOCK
+    }
+}
+
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
 // SAFETY: D3D12 Memory Allocator's allocator is made for use from any
@@ -76,6 +96,12 @@ unsafe impl Sync for Allocator {}
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+    if let Some(a) = ALLOCATOR.get() {
+        return a.as_ref();
+    }
+    // Query budget before entering `OnceLock::get_or_init` to avoid any re-entrancy
+    // through `cardmem::look() -> texheap::bytes()`.
+    let block = if crate::cardmem::tight_budget() { BLOCK_COMPACT } else { BLOCK };
     ALLOCATOR
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
@@ -85,16 +111,17 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
             match made {
                 Ok(allocator) => {
+                    CHOSEN_BLOCK.store(block, std::sync::atomic::Ordering::Relaxed);
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        block >> 20
                     );
                     Some(allocator)
                 }
@@ -120,7 +147,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(block_size());
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {

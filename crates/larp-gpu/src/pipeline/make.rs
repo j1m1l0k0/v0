@@ -313,6 +313,18 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if let Some(made) = p.made.get() {
+        if p.asked.load(Ordering::Relaxed) == u64::MAX {
+            let frame = crate::frame::current();
+            if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+                && let Some(base) = &p.base
+            {
+                // The next start makes the variant with its pipeline ([`listed`]).
+                super::created::note_quad(&base.key);
+            }
+        }
+        return made.as_ref();
+    }
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
@@ -321,15 +333,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // The next start makes the variant with its pipeline ([`listed`]).
         super::created::note_quad(&base.key);
     }
-    if p.made.get().is_none() {
-        start(p, REQUESTED);
-        if waits_for_all() {
-            wait_for(p, frame);
-        } else {
-            wait(p, frame);
-            if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                wait_lasting(p, frame);
-            }
+    start(p, REQUESTED);
+    if waits_for_all() {
+        wait_for(p, frame);
+    } else {
+        wait(p, frame);
+        if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+            wait_lasting(p, frame);
         }
     }
     p.made.get()?.as_ref()
