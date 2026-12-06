@@ -417,11 +417,28 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     let hwnd = unsafe { wm::GetForegroundWindow() };
     let mut pid = 0;
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
+/// Opt-in unattended benchmark helper (`LARP_BENCH_AUTO_ENTER=1`): pulses virtual
+/// Xbox `A` for 150 ms every 2.5 s during startup menus (15..55 s) so automated
+/// benchmarks load into the saved world without stealing desktop focus.
+fn bench_auto_enter_buttons() -> u32 {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let on = *ENABLED.get_or_init(|| {
+        std::env::var("LARP_BENCH_AUTO_ENTER")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    });
+    if !on {
+        return 0;
+    }
+    static START: OnceLock<Instant> = OnceLock::new();
+    let ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    if (15_000..=55_000).contains(&ms) && (ms % 2_500) < 150 { A } else { 0 }
+}
+
     if MENU_OPEN.load(Relaxed) || hwnd.is_null() || pid != std::process::id() {
         crate::mouselook::set_captured(hwnd, false);
         *m = Mouse::default();
         *wheel() = Wheel::default();
-        return Some(PadState::default());
+        return Some(PadState { buttons: bench_auto_enter_buttons(), ..PadState::default() });
     }
     if m.window != hwnd as usize {
         *m = Mouse { window: hwnd as usize, ..Default::default() };
@@ -483,7 +500,8 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     let sprint_buttons = lock_sprint().step(sprint_wanted, now, b.sprint_mode);
     Some(PadState {
         buttons: b.buttons.iter().filter(|(vk, _)| held(*vk)).fold(ui_pad.buttons, |v, (_, bit)| v | bit)
-            | sprint_buttons,
+            | sprint_buttons
+            | bench_auto_enter_buttons(),
         left_trigger: axes[0].max(ui_pad.left_trigger),
         right_trigger: axes[1].max(ui_pad.right_trigger),
         left_x: axes[3] - axes[2],
