@@ -3109,12 +3109,13 @@ impl Module {
             .map(|(i, f)| (f.name.clone(), i as u32))
             .collect();
         // Instructions that left their block keep a stale number: nothing
-        // reads them again.
-        for inst in &mut self.insts {
-            if let Op::Call(f, _) = &mut inst.op
-                && used[*f as usize]
-            {
-                *f = new[*f as usize];
+        // reads them again; only remap calls still live in blocks so a later
+        // drop pass never indexes past the shortened `used` vector.
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                if let Op::Call(f, _) = &mut self.insts[i as usize].op {
+                    *f = new[*f as usize];
+                }
             }
         }
         for md in &mut self.mds {
