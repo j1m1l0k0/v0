@@ -441,8 +441,7 @@ pub(crate) struct Dispatched {
 struct InputCopies {
     depth: ID3D12Resource,
     vectors: ID3D12Resource,
-    /// Width, height and format of the title's two textures.
-    made_for: [(u64, u32, i32); 2],
+    made_for: [D3D12_RESOURCE_DESC; 2],
 }
 
 /// A frame's inputs, from its dispatch to its present.
@@ -462,11 +461,33 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+/// A slot with no references outside the pool is safe to write again.
+const COPY_SLOTS: usize = 6;
+static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
 
-/// Inputs by the title list their dispatch was recorded into, until that
-/// list is submitted; and whether there are any.
-static PENDING: Mutex<Vec<(usize, Inputs)>> = Mutex::new(Vec::new());
+#[derive(Debug, PartialEq, Eq)]
+enum CopySlot {
+    Reuse(usize),
+    Replace(usize),
+    New,
+}
+
+fn copy_slot<T>(pool: &[Arc<T>], fits: impl Fn(&T) -> bool) -> Option<CopySlot> {
+    let mut idle = None;
+    for (index, copies) in pool.iter().enumerate() {
+        if Arc::strong_count(copies) == 1 {
+            if fits(copies) {
+                return Some(CopySlot::Reuse(index));
+            }
+            idle = Some(index);
+        }
+    }
+    idle.map(CopySlot::Replace).or_else(|| (pool.len() < COPY_SLOTS).then_some(CopySlot::New))
+}
+
+/// Inputs by title list until submission, or `None` for a dispatch whose
+/// inputs could not be copied.
+static PENDING: Mutex<Vec<(usize, Option<Inputs>)>> = Mutex::new(Vec::new());
 static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 
 /// The inputs of the dispatch last submitted, until a present takes them.
@@ -521,15 +542,11 @@ fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<I
     }
 }
 
-/// Our copies for a depth and a motion vector texture of the title: the
-/// ones there are if they fit, else new ones.
+/// Reuses idle copies of the same shape, or makes a pair in a free slot.
+/// If all six are held by lists or presents, this frame skips generation.
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
-    }
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
     let like = |mut desc: D3D12_RESOURCE_DESC| {
@@ -537,10 +554,17 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         desc
     };
+    let made_for = [like(depth_desc), like(vectors_desc)];
+    let mut pool = held(&COPIES);
+    let replace = match copy_slot(&pool, |copies| copies.made_for == made_for)? {
+        CopySlot::Reuse(index) => return Some(pool[index].clone()),
+        CopySlot::Replace(index) => Some(index),
+        CopySlot::New => None,
+    };
     let made = Arc::new(InputCopies {
-        depth: texture(&like(depth_desc), INPUT_REST)?,
-        vectors: texture(&like(vectors_desc), INPUT_REST)?,
-        made_for: [depth_key, vectors_key],
+        depth: texture(&made_for[0], INPUT_REST)?,
+        vectors: texture(&made_for[1], INPUT_REST)?,
+        made_for,
     });
     COPIES_MADE.fetch_add(1, Relaxed);
     tracing::debug!(
@@ -548,7 +572,11 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
+    if let Some(index) = replace {
+        pool[index] = made.clone();
+    } else {
+        pool.push(made.clone());
+    }
     Some(made)
 }
 
@@ -561,9 +589,13 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
+        pending_input(title_list, None);
         return;
     };
-    let Some(copies) = input_copies(depth, vectors) else { return };
+    let Some(copies) = input_copies(depth, vectors) else {
+        pending_input(title_list, None);
+        return;
+    };
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
@@ -599,6 +631,10 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
     };
+    pending_input(title_list, Some(inputs));
+}
+
+fn pending_input(title_list: This, inputs: Option<Inputs>) {
     let key = title_list as usize;
     let mut pending = held(&PENDING);
     // A list recorded again without having been submitted, and lists the
@@ -625,8 +661,10 @@ pub(crate) fn submitted(lists: &[This]) {
             let (_, mut inputs) = pending.remove(i);
             let mut submitted = held(&SUBMITTED);
             // A dispatch no present took: its reset still counts.
-            inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
-            *submitted = Some(inputs);
+            if let Some(inputs) = &mut inputs {
+                inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
+            }
+            *submitted = inputs;
         }
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
@@ -844,14 +882,19 @@ impl Presenting {
         })
     }
 
+    fn reap(&mut self) -> u64 {
+        // SAFETY: our fence.
+        let finished = unsafe { self.fence.GetCompletedValue() };
+        self.retiring.retain(|(value, _)| *value > finished);
+        finished
+    }
+
     /// Records with `record` into a list of ours whose last run has
     /// finished (a new one if none has), runs it on the graphics queue and
     /// signals our fence behind it. False if there was no list or it did
     /// not run.
     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
-        // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
+        let finished = self.reap();
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
@@ -878,28 +921,27 @@ impl Presenting {
             }
         };
         let own = &mut self.lists[index];
-        // SAFETY: the list's last run has finished; `record` records into
-        // an open list; the list is closed before it runs.
-        let ran = unsafe {
+        // SAFETY: the list's last run has finished and `record` records into an open list.
+        let recorded = unsafe {
             (|| -> windows::core::Result<()> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
                 record(&own.list);
-                own.list.Close()?;
-                host.run_own(&own.list, &self.fence, self.sent + 1)
+                own.list.Close()
             })()
         };
-        match ran {
-            Ok(()) => {
-                self.sent += 1;
-                own.sent = self.sent;
-                true
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "frame generation: a list of ours did not run");
-                false
-            }
+        if let Err(error) = recorded {
+            tracing::warn!(%error, "frame generation: a list of ours did not record");
+            return false;
         }
+        // The queue may have accepted the list before signaling failed.
+        // Its resources cannot be reclaimed without a completion fence.
+        if let Err(error) = host.run_own(&own.list, &self.fence, self.sent + 1) {
+            crate::host::fail(format_args!("frame generation: a submitted list could not be tracked ({error})"));
+        }
+        self.sent += 1;
+        own.sent = self.sent;
+        true
     }
 
     /// Keeps `thing` until the list of ours run last has finished.
@@ -1102,10 +1144,20 @@ fn give_up(generator: Generator, why: std::fmt::Arguments) {
 
 /// Inputs gathered so far are let go: no present takes them.
 fn forget_inputs() {
-    held(&PENDING).clear();
-    PENDING_ANY.store(false, Relaxed);
-    *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    {
+        let mut pending = held(&PENDING);
+        pending.clear();
+        PENDING_ANY.store(false, Relaxed);
+        *held(&SUBMITTED) = None;
+    }
+    held(&COPIES).retain(|copies| Arc::strong_count(copies) > 1);
+}
+
+/// Releases stopped FSR state only after its last submitted list finishes.
+fn drop_finished(presenting: &mut Option<Presenting>) {
+    if presenting.as_mut().is_some_and(|p| p.reap() >= p.sent) {
+        *presenting = None;
+    }
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -1123,12 +1175,11 @@ fn switch(
         return current;
     }
     if wanted == 0 {
-        if let Some(mut p) = presenting.take() {
-            // The last frame's own picture before the caller presents this
-            // one; then nothing of ours runs when all of it is released.
+        if let Some(p) = presenting.as_mut() {
+            // Show the last frame's own picture before the caller presents this one.
             p.catch_up(host);
-            p.wait();
         }
+        drop_finished(presenting);
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
@@ -1188,8 +1239,10 @@ pub(crate) fn present(
         {
             // The layer's own generation (FSR's) goes off first.
             let mut presenting = held(&PRESENTING);
-            if presenting.is_some() {
+            if running() == Some(Generator::Fsr) {
                 switch(&mut presenting, host, swap_chain, (window, format), (Generator::Fsr, 0));
+            } else {
+                drop_finished(&mut presenting);
             }
         }
         return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
@@ -1197,12 +1250,14 @@ pub(crate) fn present(
     // FSR, shown by the layer; Streamline's goes off first.
     if SL_EACH.load(Relaxed) != 0 {
         streamline_off();
-    }
-    if target.1 == 0 && generated_each() == 0 {
-        // Off, and nothing of ours is left.
-        return false;
+    } else if crate::streamline::active() && let Some(side) = held(&SL_SIDE).as_mut() {
+        side.reap();
     }
     let mut presenting = held(&PRESENTING);
+    if target.1 == 0 && generated_each() == 0 {
+        drop_finished(&mut presenting);
+        return false;
+    }
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
@@ -1215,6 +1270,8 @@ pub(crate) fn present(
     }
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
+    // Even a present with no captured inputs must free finished slots.
+    p.reap();
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
@@ -1426,6 +1483,9 @@ fn streamline_off() {
     SL_EACH.store(0, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
     RUNNING.store(0, Relaxed);
+    if let Some(side) = held(&SL_SIDE).as_mut() {
+        side.reap();
+    }
     forget_inputs();
     *held(&SL_EARLIER) = None;
     tracing::info!("DLSS frame generation: off; the title's frames are presented as they are");
@@ -1503,6 +1563,10 @@ fn streamline_frame(
     let inputs = held(&SUBMITTED).take();
     let frame = crate::reflex::presenting_frame();
     let mut earlier = held(&SL_EARLIER);
+    let mut side = held(&SL_SIDE);
+    if let Some(p) = side.as_mut() {
+        p.reap();
+    }
     let off = |earlier: &mut Option<View>, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
         *earlier = None;
@@ -1558,7 +1622,6 @@ fn streamline_frame(
     if !crate::streamline::set_constants(frame, &constants) {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
-    let mut side = held(&SL_SIDE);
     if side.is_none() {
         *side = Presenting::new(host, swap_chain, (window, format));
     }
@@ -1771,4 +1834,22 @@ pub(crate) fn report(frames: f64) {
         FEATURES.load(Relaxed),
         COPIES_MADE.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arc, COPY_SLOTS, CopySlot, copy_slot};
+
+    #[test]
+    fn input_copy_pool_uses_only_idle_slots() {
+        let pool: Vec<_> = (0..COPY_SLOTS).map(Arc::new).collect();
+        let mut in_flight = pool.clone();
+        assert_eq!(copy_slot(&pool[..COPY_SLOTS - 1], |_| true), Some(CopySlot::New));
+        assert_eq!(copy_slot(&pool, |_| true), None);
+
+        let last = COPY_SLOTS - 1;
+        in_flight.pop();
+        assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
+        assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
 }

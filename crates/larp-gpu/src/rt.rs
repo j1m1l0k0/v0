@@ -113,6 +113,9 @@ use crate::sparse::{Class, Span, Sparse};
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
 fn pool_bytes() -> u64 {
+    if off() {
+        return 1 << 20;
+    }
     let mb = std::env::var("LARP_RT_POSITIONS_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -191,6 +194,29 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
+/// `LARP_RT=off` keeps the DXR bindings valid with an empty TLAS.
+fn off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let value = std::env::var("LARP_RT").unwrap_or_default();
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" => {
+                tracing::info!("host ray tracing: LARP_RT=off, rays trace against an empty TLAS");
+                true
+            }
+            "" | "hardware" => false,
+            value => {
+                tracing::warn!(value, "host ray tracing: invalid LARP_RT, using hardware");
+                false
+            }
+        }
+    })
+}
+
+/// Minimum aligned size for the title's bookkeeping while BVH builds are off.
+const OFF_SIZE: u64 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64;
+static OFF_SLOTS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
 /// `None` without the builder's hooks or below ray-tracing tier 1.1.
@@ -247,7 +273,9 @@ fn make_ready() -> Option<Ready> {
         );
         return None;
     };
-    tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
+    if !off() {
+        tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
+    }
     let dwords = COUNTS_DWORDS;
     let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
     crate::host::name(&counts, || "host ray tracing counts".into());
@@ -277,7 +305,11 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
-    let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
+    let sparse = if off() {
+        None
+    } else {
+        Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions)
+    };
     let pool = match &sparse {
         Some(s) => {
             crate::host::note_buffer(WHAT, s.resource(), size);
@@ -915,6 +947,11 @@ static SLOTS: Mutex<BTreeMap<u64, (Arc<PostBuild>, usize)>> = Mutex::new(BTreeMa
 pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> bool {
     if len != 8 {
         return false;
+    }
+    if off() && OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(from as u64)) {
+        l.defer_write(to as *mut u8, crate::queue::Written::Value(OFF_SIZE), 8);
+        C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
+        return true;
     }
     let Some((post, at)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&(from as u64)).cloned() else {
         return false;
@@ -2006,9 +2043,14 @@ struct Job {
 /// where no lock of the layer is held: the arena's entries take a lock of the title's), with
 /// the scratch the title gave it ([`title_scratch`]).
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
+    let count = u64::from(count.min(4096));
+    if off() {
+        ready();
+        answer_off(list, count, descs as u64);
+        return;
+    }
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
-    let count = u64::from(count.min(4096));
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
@@ -2119,10 +2161,45 @@ fn post_asks(d: u64) -> Vec<u64> {
     asks
 }
 
+/// Answers compacted-size requests on the same submission without recording a BVH build.
+fn answer_off(list: usize, count: u64, descs: u64) {
+    let asks: Vec<_> = (0..count)
+        .map(|i| descs + i * 80)
+        .filter(|&d| read::<u64>(d).is_some_and(|dest| dest != 0))
+        .flat_map(post_asks)
+        .collect();
+    if asks.is_empty() {
+        return;
+    }
+    let done = crate::list::with_recording(list as crate::object::This, |l, _| {
+        for dest in asks {
+            if crate::pieces::holds(dest, 8) {
+                crate::pieces::refused(crate::pieces::Refused::PostBuild, dest, 8);
+                continue;
+            }
+            if !crate::regions::owned(dest as usize, 8) {
+                C[C_POST_NO_COPY].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            crate::bufobj::destination(dest as usize, 8);
+            l.defer_write(dest as *mut u8, crate::queue::Written::Value(OFF_SIZE), 8);
+            OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(dest);
+            C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    if done.is_none() {
+        C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// In place of the DLL's `RehydrateRaytracingAccelerationStructureBatched2X(list, count, descs,
 /// cpu)`: full builds from the descriptions' inputs. Diagnostics builds also count the opaque
 /// bits of the dehydrated leaves against the geometries' flags ([`leaf_flags`]).
 pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
+    if off() {
+        ready();
+        return;
+    }
     let Some(ready) = ready() else { return };
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
     #[cfg(not(feature = "diagnostics"))]
@@ -2159,10 +2236,19 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
 /// copy is a clone, counted by why. The copy is made at its destination, in its block, when
 /// its size fits the range the title gave it ([`placed`]).
 pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
+    if off() {
+        ready();
+        return;
+    }
     let Some(ready) = ready() else { return };
     const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
+    const CLONE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE.0 as u32;
     C[C_CALL_COPIES].fetch_add(1, Ordering::Relaxed);
-    if mode != COMPACT && mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE.0 as u32 {
+    // A self-clone leaves the structure in place. DXR copies require disjoint ranges.
+    if mode == CLONE && dest == source {
+        return;
+    }
+    if mode != COMPACT && mode != CLONE {
         C[C_COPY_OTHER_MODE].fetch_add(1, Ordering::Relaxed);
         static SAID: Mutex<Vec<u32>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -2602,6 +2688,12 @@ fn host_inputs(
 /// description (the console's, of a dehydrated structure) is null at every call the title
 /// makes; one that is not is said once, counted and not read.
 pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
+    if off() {
+        // Make the empty TLAS before the title creates views. The guest still
+        // needs a nonzero size for its result and both scratch allocations.
+        ready();
+        return Some(if inputs == 0 { [0; 3] } else { [OFF_SIZE; 3] });
+    }
     let Some(ready) = ready() else {
         C[C_PREBUILD_CONSOLE].fetch_add(1, Ordering::Relaxed);
         return None;

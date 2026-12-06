@@ -337,6 +337,7 @@ pub fn status() -> Option<String> {
 /// Sets Streamline up for `device`: right after the host device is made,
 /// before any swap chain.
 pub(crate) fn init(device: &ID3D12Device) {
+    load_mfg_unlocker();
     let found = API.get_or_init(|| load(device));
     match found {
         Ok(_) => tracing::info!(
@@ -347,6 +348,32 @@ pub(crate) fn init(device: &ID3D12Device) {
              the system's"
         ),
     }
+}
+
+/// Loads the DLL requested by the user for the life of the process. Title
+/// startup calls this before creating the host device; `init` also calls it
+/// before `slInit` for callers that create the host directly.
+pub(crate) fn load_mfg_unlocker() {
+    static LOAD: std::sync::Once = std::sync::Once::new();
+    LOAD.call_once(|| {
+        let Some(path) = std::env::var_os("LARP_MFG_UNLOCKER").filter(|p| !p.is_empty()) else { return };
+        let path = match std::path::absolute(&path) {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::warn!(?path, %error, "MFG Unlocker: could not resolve LARP_MFG_UNLOCKER");
+                return;
+            }
+        };
+        let name = wide(path.as_os_str());
+        // SAFETY: a terminated absolute DLL path explicitly provided by the user.
+        let module = unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(name.as_ptr()) };
+        if module.is_null() {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(path = %path.display(), %error, "MFG Unlocker: could not load the DLL");
+        } else {
+            tracing::info!(path = %path.display(), "MFG Unlocker: DLL loaded");
+        }
+    });
 }
 
 /// The folder of Streamline's files.

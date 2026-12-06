@@ -86,20 +86,13 @@ pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
     if !hooked() {
         return None;
     }
-    let crate::descriptor::View::Shader(_, Some(d)) = view else {
-        return None;
-    };
-    if d[1] != 11 {
-        return None;
-    }
-    let at = u64::from(d[4]) | u64::from(d[5]) << 32;
-    (at != 0).then_some(at)
+    crate::descriptor::structure_address(view).filter(|&at| at != 0)
 }
 
 /// In place of `XboxBvhBuilder::GetRaytracingAccelerationStructurePrebuildInfo(inputs,
 /// stream, info)`: `info` (result, scratch and update scratch sizes, 24 bytes) is the host's
-/// answer for the D3D12 inputs at `inputs` (`crate::rt`), or without host ray tracing the
-/// DLL's own.
+/// answer for the D3D12 inputs at `inputs` (`crate::rt`). With `LARP_RT=off` the inputs
+/// get minimal bookkeeping sizes. If hardware mode is unavailable the DLL answers.
 pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u8, info: *mut u8) {
     let _zone = larp_tracy::zone!("ray tracing: the title asks a structure's sizes");
     match crate::rt::prebuild(inputs as u64, stream as u64) {
