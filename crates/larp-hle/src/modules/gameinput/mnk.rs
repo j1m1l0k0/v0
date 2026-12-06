@@ -431,7 +431,9 @@ fn bench_auto_enter_buttons() -> u32 {
     }
     static START: OnceLock<Instant> = OnceLock::new();
     let ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
-    if (15_000..=55_000).contains(&ms) && (ms % 2_500) < 150 { A } else { 0 }
+    let in_menu = (15_000..=55_000).contains(&ms)
+        || (ms > 55_000 && ms <= 360_000 && crate::mouselook::menu_or_paused().is_some());
+    if in_menu && (ms % 2_500) < 150 { A } else { 0 }
 }
 
     if MENU_OPEN.load(Relaxed) || hwnd.is_null() || pid != std::process::id() {
