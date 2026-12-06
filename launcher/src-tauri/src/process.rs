@@ -1,0 +1,534 @@
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter};
+
+use crate::{
+    config::{self, Config, GAME_EXE},
+    settings::{self, DEFAULT, SETTINGS, Values},
+};
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Kind {
+    Play,
+    Shaders,
+    Profile,
+}
+
+impl Kind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Play => "Play",
+            Self::Shaders => "Prepare Shaders",
+            Self::Profile => "NVIDIA Shader Profile",
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Status {
+    kind: Kind,
+    active: bool,
+    message: String,
+    done: Option<u64>,
+    total: Option<u64>,
+    failed: bool,
+}
+
+#[derive(Serialize, Clone)]
+pub struct Line {
+    pub source: &'static str,
+    pub text: String,
+}
+
+#[derive(Default)]
+struct Active {
+    kind: Option<Kind>,
+    child: Option<Child>,
+    cancelled: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct Runner {
+    active: Arc<Mutex<Active>>,
+}
+
+pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    command
+}
+
+pub fn runtime_dir(exe: &Path) -> Result<PathBuf> {
+    config::validate_path("larpExe", exe)?;
+    Ok(exe
+        .parent()
+        .context("The LARP executable needs a parent directory")?
+        .to_owned())
+}
+
+fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
+    let paths = &config.paths;
+    let mut child = command(&paths.larp_exe);
+    child.current_dir(root);
+    child
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if name.starts_with("LARP_") {
+            child.env_remove(key);
+        }
+    }
+    child.env("LARP_LOG", "info").env("NO_COLOR", "1");
+    if kind == Kind::Profile {
+        return Ok(child);
+    }
+
+    config::validate_path("gameDir", &paths.game_dir)?;
+    config::validate_path("cacheDir", &paths.cache_dir)?;
+    config::validate_path("shaderReplace", &paths.shader_replace)?;
+
+    fs::create_dir_all(&paths.cache_dir).context("Creating the shader cache directory")?;
+    child
+        .env("LARP_GAME_DIR", &paths.game_dir)
+        .env("LARP_CACHE_DIR", &paths.cache_dir);
+    let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
+        Some(paths.shader_replace.clone())
+    } else {
+        [root.join("shader-replace"), source_shaders]
+            .into_iter()
+            .find(|path| path.is_dir())
+    };
+    if let Some(dir) = shader_replace {
+        child.env("LARP_SHADER_REPLACE", dir);
+    }
+    if kind == Kind::Shaders {
+        return Ok(child);
+    }
+
+    config::validate_path("bindings", &paths.bindings)?;
+    let data = config::data_dir(&paths.data_dir)?;
+    child.env("LARP_DATA_DIR", data);
+    child
+        .env("LARP_DLSS_PATH", root.join("dlss"))
+        .env("LARP_FSR_PATH", root.join("fsr"));
+    if !paths.bindings.as_os_str().is_empty() {
+        child.env("LARP_MNK_BINDINGS", &paths.bindings);
+    }
+
+    let launch = &config.launch;
+    config::validate_path("mfgUnlocker", &launch.mfg_unlocker)?;
+    if !launch.mfg_unlocker.as_os_str().is_empty() {
+        child.env("LARP_MFG_UNLOCKER", &launch.mfg_unlocker);
+    }
+    if launch.resolution != DEFAULT {
+        let resolution = SETTINGS.iter().find(|def| def.key == "resolution").unwrap();
+        child.env(resolution.env.unwrap(), &launch.resolution);
+    }
+    if launch.dlss_preset != DEFAULT {
+        child.env("LARP_DLSS_PRESET", &launch.dlss_preset);
+    }
+    let owned = [
+        (launch.ultimate_edition, "9PN4LLBR8RCH"),
+        (launch.vice_city_pack, "9PLVSSH8849X"),
+    ]
+    .into_iter()
+    .filter_map(|(owned, id)| owned.then_some(id))
+    .collect::<Vec<_>>();
+    if !owned.is_empty() {
+        child.env("LARP_OWNED", owned.join(","));
+    }
+
+    child
+        .env("LARP_RT", &launch.rt)
+        .env(
+            "LARP_SUBRENDER_WORKERS",
+            launch.subrender_workers.to_string(),
+        )
+        .env(
+            "LARP_LAZY_PIPELINES",
+            if launch.lazy_pipelines { "1" } else { "0" },
+        )
+        .env(
+            "LARP_PERF_OVERLAY",
+            if launch.perf_overlay { "1" } else { "0" },
+        );
+    if let Some(bias) = launch.mip_bias {
+        child.env("LARP_MIP_BIAS", bias.to_string());
+    }
+    if let Some(cap) = launch.dstorage_cache_gb {
+        child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
+    }
+
+    child
+        .arg("run")
+        .arg(paths.game_dir.join(GAME_EXE))
+        .arg("--execute")
+        .args(["--console", &launch.console]);
+    for (flag, value) in [
+        ("--stream-budget", launch.stream_budget),
+        ("--card-budget", launch.card_budget),
+    ] {
+        if let Some(value) = value {
+            child.arg(flag).arg(value.to_string());
+        }
+    }
+    child.arg("--");
+    if launch.skip_intro {
+        child.arg("-skipToIIS");
+    }
+    Ok(child)
+}
+
+fn progress(text: &str) -> Option<(u64, u64)> {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix("PROGRESS ") {
+        let (done, total) = rest.split_whitespace().next()?.split_once('/')?;
+        let (done, total): (u64, u64) = (done.parse().ok()?, total.parse().ok()?);
+        return (total > 0).then_some((done.min(total), total));
+    }
+    if let Some(rest) = text.strip_prefix("programs ") {
+        let (done, total) = rest.trim().split_once(" translated of ")?;
+        let (done, total): (u64, u64) = (
+            done.parse().ok()?,
+            total.split_whitespace().next()?.parse().ok()?,
+        );
+        return (total > 0).then_some((done.min(total), total));
+    }
+    None
+}
+
+fn read_lines(stream: impl Read, source: &'static str, output: mpsc::Sender<Line>) {
+    let mut reader = BufReader::new(stream);
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        match reader.read_until(b'\n', &mut bytes) {
+            Ok(0) => break,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&bytes)
+                    .trim_end_matches(['\n', '\r'])
+                    .to_owned();
+                if output.send(Line { source, text }).is_err() {
+                    break;
+                }
+            }
+            Err(error) => {
+                let _ = output.send(Line {
+                    source,
+                    text: format!("Reading process output: {error}"),
+                });
+                break;
+            }
+        }
+    }
+}
+
+struct RunReport {
+    exit: ExitStatus,
+    unknown_prepare: bool,
+    compatibility_mode: bool,
+}
+
+struct Output {
+    app: AppHandle,
+    log: File,
+    status: Status,
+}
+
+impl Output {
+    fn message(&mut self, message: impl Into<String>) {
+        self.status.message = message.into();
+        let _ = self.app.emit("process-status", &self.status);
+    }
+
+    fn lines(&mut self, lines: &[Line]) {
+        for line in lines {
+            let _ = writeln!(self.log, "[{}] {}", line.source, line.text);
+        }
+        let _ = self.app.emit("process-log", lines);
+    }
+
+    fn note(&mut self, text: impl Into<String>) {
+        self.lines(&[Line {
+            source: "launcher",
+            text: text.into(),
+        }]);
+    }
+}
+
+impl Runner {
+    pub fn busy(&self) -> bool {
+        self.active.lock().unwrap().kind.is_some()
+    }
+
+    pub fn stop(&self) -> Result<()> {
+        let mut active = self.active.lock().unwrap();
+        if active.kind.is_some() {
+            active.cancelled = true;
+            if let Some(child) = active.child.as_mut()
+                && child.try_wait()?.is_none()
+            {
+                child.kill().context("Stopping larp.exe")?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn start(
+        &self,
+        app: AppHandle,
+        base: &Path,
+        config: Config,
+        kind: Kind,
+        changes: Values,
+    ) -> Result<()> {
+        let mut active = self.active.lock().unwrap();
+        ensure!(active.kind.is_none(), "An operation is already running");
+        config.validate()?;
+        let root = runtime_dir(&config.paths.larp_exe)?;
+        let first = prepare_command(&config, &root, kind)?;
+        if kind == Kind::Play {
+            settings::save(&config.paths.data_dir, &changes)?;
+        }
+        let logs = base.join("logs");
+        fs::create_dir_all(&logs)?;
+        let log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(logs.join("launcher.log"))?;
+        let mut output = Output {
+            app,
+            log,
+            status: Status {
+                kind,
+                active: true,
+                message: String::new(),
+                done: None,
+                total: None,
+                failed: false,
+            },
+        };
+        *active = Active {
+            kind: Some(kind),
+            child: None,
+            cancelled: false,
+        };
+        drop(active);
+        let runner = self.clone();
+        output.message(format!("Starting {}", kind.label()));
+        thread::spawn(move || {
+            output.note(format!(
+                "{} • {}",
+                kind.label(),
+                config.paths.larp_exe.display()
+            ));
+            let result = runner.run(first, &config, &root, &mut output);
+            let mut active = runner.active.lock().unwrap();
+            output.status.active = false;
+            let message = if active.cancelled {
+                if kind == Kind::Play {
+                    "Game stopped".into()
+                } else {
+                    "Operation canceled".into()
+                }
+            } else {
+                match result {
+                    Ok(report) if report.exit.success() && report.compatibility_mode => {
+                        "Shader translation finished in compatibility mode".into()
+                    }
+                    Ok(report) if report.exit.success() => format!("{} finished", kind.label()),
+                    Ok(report) if kind == Kind::Profile && report.exit.code() == Some(3) => {
+                        "NVIDIA shader profile needs no changes".into()
+                    }
+                    Ok(report) => {
+                        output.status.failed = true;
+                        if kind == Kind::Profile && report.exit.code() == Some(2) {
+                            "NVIDIA shader profile requires administrator rights".into()
+                        } else {
+                            format!("{} ended with {}", kind.label(), report.exit)
+                        }
+                    }
+                    Err(error) => {
+                        output.status.failed = true;
+                        format!("{error:#}")
+                    }
+                }
+            };
+            output.note(&message);
+            output.message(message);
+            *active = Active::default();
+        });
+        Ok(())
+    }
+
+    fn run(
+        &self,
+        mut first: Command,
+        config: &Config,
+        root: &Path,
+        output: &mut Output,
+    ) -> Result<RunReport> {
+        let kind = output.status.kind;
+        match kind {
+            Kind::Play => {}
+            Kind::Shaders => {
+                first
+                    .arg("prepare-shaders")
+                    .arg(&config.paths.game_dir)
+                    .arg("--pipelines");
+            }
+            Kind::Profile => {
+                first.arg("nvprofile");
+            }
+        };
+        let report = self.execute(first, output)?;
+        if kind == Kind::Shaders
+            && !report.exit.success()
+            && report.unknown_prepare
+            && !self.active.lock().unwrap().cancelled
+        {
+            output.status.done = None;
+            output.status.total = None;
+            output.message("Translating shaders in compatibility mode");
+            output.note("This LARP build uses translate --pipelines. Compatibility mode reports shader and pipeline results, and may leave the gameplay cache unchanged.");
+            let mut fallback = prepare_command(config, root, kind)?;
+            fallback
+                .arg("translate")
+                .arg(&config.paths.game_dir)
+                .arg("--pipelines");
+            let mut report = self.execute(fallback, output)?;
+            report.compatibility_mode = true;
+            return Ok(report);
+        }
+        Ok(report)
+    }
+
+    fn execute(&self, mut command: Command, output: &mut Output) -> Result<RunReport> {
+        let mut active = self.active.lock().unwrap();
+        ensure!(!active.cancelled, "Operation canceled");
+        let mut child = command.spawn().context("Starting larp.exe")?;
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        active.child = Some(child);
+        drop(active);
+
+        if output.status.kind == Kind::Play {
+            output.message("Game running");
+        } else if output.status.kind == Kind::Profile {
+            output.message("Applying NVIDIA shader profile");
+        } else if !output.status.message.starts_with("Translating") {
+            output.message("Preparing shaders");
+        }
+        let (send, receive) = mpsc::channel();
+        let error_send = send.clone();
+        thread::spawn(move || read_lines(stdout, "stdout", send));
+        thread::spawn(move || read_lines(stderr, "stderr", error_send));
+        let mut unknown_prepare = false;
+        let mut exit = None;
+        let mut disconnected = false;
+        let mut exited_at = None;
+        while exit.is_none() || !disconnected {
+            let mut lines = Vec::new();
+            match receive.recv_timeout(Duration::from_millis(60)) {
+                Ok(line) => lines.push(line),
+                Err(mpsc::RecvTimeoutError::Disconnected) => disconnected = true,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            for _ in 0..255 {
+                match receive.try_recv() {
+                    Ok(line) => lines.push(line),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+            let mut update = None;
+            for line in &lines {
+                let lower = line.text.to_ascii_lowercase();
+                unknown_prepare |= lower.contains("prepare-shaders")
+                    && (lower.contains("unrecognized subcommand")
+                        || lower.contains("unknown command")
+                        || lower.contains("unexpected argument")
+                        || lower.contains("unknown subcommand"));
+                if output.status.kind == Kind::Shaders {
+                    if let Some((done, total)) = progress(&line.text) {
+                        output.status.done = Some(done);
+                        output.status.total = Some(total);
+                        update = Some(line.text.clone());
+                    } else if lower.starts_with("containers ") || lower.starts_with("programs ") {
+                        update = Some(line.text.clone());
+                    }
+                }
+            }
+            if !lines.is_empty() {
+                output.lines(&lines);
+            }
+            if let Some(message) = update {
+                output.message(message);
+            }
+            if exit.is_none() {
+                exit = self
+                    .active
+                    .lock()
+                    .unwrap()
+                    .child
+                    .as_mut()
+                    .unwrap()
+                    .try_wait()?;
+                if exit.is_some() {
+                    exited_at = Some(Instant::now());
+                }
+            }
+            if exited_at.is_some_and(|time| time.elapsed() > Duration::from_secs(1)) {
+                break;
+            }
+            if disconnected && exit.is_none() {
+                thread::sleep(Duration::from_millis(60));
+            }
+        }
+        self.active.lock().unwrap().child = None;
+        Ok(RunReport {
+            exit: exit.unwrap(),
+            unknown_prepare,
+            compatibility_mode: false,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shader_progress_accepts_both_cli_formats() {
+        assert_eq!(progress("PROGRESS 4/12 compiling"), Some((4, 12)));
+        assert_eq!(
+            progress("programs     59 translated of 60 (600 IR instructions)"),
+            Some((59, 60))
+        );
+        assert_eq!(progress("PROGRESS 0/0"), None);
+        assert_eq!(progress("containers   10 (1 duplicates skipped)"), None);
+    }
+}

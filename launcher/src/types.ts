@@ -1,0 +1,130 @@
+export type Values = Record<string, string>
+export type Tab = 'Play' | 'Settings' | 'Runtimes' | 'Console'
+export type ProcessKind = 'play' | 'shaders' | 'profile'
+export type SettingsCategory =
+  | 'all'
+  | 'display'
+  | 'upscaling'
+  | 'performance'
+  | 'picture'
+  | 'advanced'
+export type LogFilter = 'all' | 'game' | 'shaders'
+export type PresetId = 'obsidian' | 'paper' | 'zinc' | 'chalk' | 'ink'
+export type BackendPresetId = 'obsidian' | 'paper' | 'zinc' | 'chalk'
+
+export interface Paths {
+  gameDir: string
+  larpExe: string
+  dataDir: string
+  cacheDir: string
+  bindings: string
+  shaderReplace: string
+}
+
+export interface LaunchOptions {
+  console: string
+  resolution: string
+  skipIntro: boolean
+  streamBudget: number | null
+  cardBudget: number | null
+  ultimateEdition: boolean
+  viceCityPack: boolean
+  dlssPreset: string
+  rt: string
+  mipBias: number | null
+  subrenderWorkers: number
+  lazyPipelines: boolean
+  perfOverlay: boolean
+  dstorageCacheGb: number | null
+  mfgUnlocker: string
+}
+
+export interface Theme {
+  preset: string
+  colors: Values
+}
+
+export interface Config {
+  paths: Paths
+  launch: LaunchOptions
+  theme: Theme
+}
+
+export interface Definition {
+  key: string
+  label: string
+  description: string
+  choices: string[]
+  defaultDetail: string | null
+  advanced: boolean
+  launchOnly: boolean
+}
+
+export interface Bootstrap {
+  config: Config
+  configPath: string
+  defaultLaunch: LaunchOptions
+  definitions: Definition[]
+  notice: string | null
+}
+
+export interface Hardware {
+  gpu: string | null
+  vramBytes: number | null
+  logicalCores: number
+  os: string
+}
+
+export interface ProcessStatus {
+  kind: ProcessKind
+  active: boolean
+  message: string
+  done: number | null
+  total: number | null
+  failed: boolean
+}
+
+export interface LogLine {
+  source: string
+  text: string
+}
+
+export interface StoredLogLine extends LogLine {
+  category: 'game' | 'shaders'
+  timestamp: string
+}
+
+export interface Package {
+  id: string
+  title: string
+  detail: string
+  folder: string
+  status: 'Verified' | 'Installed' | 'Missing'
+  missing: string[]
+  mismatched: string[]
+}
+
+export interface RuntimeProgress {
+  id: string
+  message: string
+  bytes: number
+  total: number | null
+}
+
+export interface PathCheckState {
+  state: 'ok' | 'missing' | 'optional' | 'error'
+  detail: string
+}
+
+export interface ShaderStats {
+  translated: number | null
+  total: number | null
+  cached: number | null
+  pipelines: number | null
+}
+
+export interface LiveTelemetry {
+  startedAt: number | null
+  fps: number | null
+  frameMs: number | null
+}
