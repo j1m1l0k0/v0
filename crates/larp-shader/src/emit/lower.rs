@@ -10230,23 +10230,18 @@ impl<'a> Lower<'a> {
                 };
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
+                    // Keep `v_mac_f32` / `v_mac_legacy_f32` unfused (`fmul` + `fadd`),
+                    // matching RDNA2 hardware semantics. Turning unfused MAC into DXIL
+                    // `FMad` breaks 1-ULP `SV_Position` invariance between depth prepass
+                    // and G-buffer passes (causing `DepthFunc = EQUAL` Z-fighting spots
+                    // on skinned characters below the neck).
                     "v_mac_f32" => {
-                        if self.fast_fp() {
-                            self.fmad(a, bb, acc)
-                        } else {
-                            let m = self.s.m.bin(c, Bin::Mul, a, bb);
-                            self.s.m.bin(c, Bin::Add, m, acc)
-                        }
+                        let m = self.s.m.bin(c, Bin::Mul, a, bb);
+                        self.s.m.bin(c, Bin::Add, m, acc)
                     }
                     _ => {
-                        if self.fast_fp()
-                            && super::shader_opt() & super::FAST_MUL_LEGACY != 0
-                        {
-                            self.fmad(a, bb, acc)
-                        } else {
-                            let m = self.legacy_mul(inst, a, bb);
-                            self.s.m.bin(c, Bin::Add, m, acc)
-                        }
+                        let m = self.legacy_mul(inst, a, bb);
+                        self.s.m.bin(c, Bin::Add, m, acc)
                     }
                 };
                 float(self, r)
@@ -10254,18 +10249,14 @@ impl<'a> Lower<'a> {
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let legacy = name == "v_mad_legacy_f32";
-                let r = if self.fast_fp()
-                    && (!legacy || super::shader_opt() & super::FAST_MUL_LEGACY != 0)
-                {
-                    self.fmad(a, bb, cc)
+                // Keep unfused RDNA2 `v_mad_*` as separate `fmul` + `fadd` to preserve
+                // bit-exact `SV_Position` invariance across depth prepass / G-buffer passes.
+                let m = if legacy {
+                    self.legacy_mul(inst, a, bb)
                 } else {
-                    let m = if legacy {
-                        self.legacy_mul(inst, a, bb)
-                    } else {
-                        self.s.m.bin(c, Bin::Mul, a, bb)
-                    };
-                    self.s.m.bin(c, Bin::Add, m, cc)
+                    self.s.m.bin(c, Bin::Mul, a, bb)
                 };
+                let r = self.s.m.bin(c, Bin::Add, m, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {

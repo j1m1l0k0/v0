@@ -161,16 +161,26 @@ float3 decode_skin_pos_24_24_16(uint2 w)
     uint ux = w.x >> 8u;
     uint uy = (w.x & 255u) | ((w.y & 65535u) << 8u);
     uint uz = w.y >> 16u;
-    return float3(
-        mad(3.57627897e-07f, float(ux), -3.0f),
-        mad(3.57627897e-07f, float(uy), -3.0f),
-        mad(9.15541314e-05f, float(uz), -3.0f));
+    // Match the depth-prepass shader's exact unfused `v_mad_f32` rounding
+    // so `SV_Position` stays bit-invariant across `DepthFunc = EQUAL` passes.
+    precise float px = 3.57627897e-07f * float(ux);
+    precise float py = 3.57627897e-07f * float(uy);
+    precise float pz = 9.15541314e-05f * float(uz);
+    precise float rx = px + (-3.0f);
+    precise float ry = py + (-3.0f);
+    precise float rz = pz + (-3.0f);
+    return float3(rx, ry, rz);
 }
 
 float3 decode_skin_pos_10_10_10(uint w)
 {
     float3 u = float3(float(w & 1023u), float((w >> 10u) & 1023u), float((w >> 20u) & 1023u));
-    return mad(0.00586510263f, u, -3.0f);
+    // Match exact unfused sequence: t = (1/1023)*u; t2 = t + t; pos = 3*t2 - 3.
+    precise float3 t  = (1.0f / 1023.0f) * u;
+    precise float3 t2 = t + t;
+    precise float3 p  = 3.0f * t2;
+    precise float3 r  = p + (-3.0f);
+    return r;
 }
 
 float2 apply_decal_xform(ByteAddressBuffer decalBuf, uint decalBase, uint entryOff, float2 srcUV)
@@ -447,6 +457,17 @@ void main(
     float3 prevM2 = xformBuf.Load<float3>(xformBase +  96u);
     float3 prevM3 = xformBuf.Load<float3>(xformBase + 112u);
 
+    // Exact bit-invariant `SV_Position` path matching the depth-prepass mesh shader:
+    // unfused `precise` multiply-adds in the exact console summation order
+    // (svWorldPos: ((curM3 + curM2*z) + curM1*y) + curM0*x;
+    //  clipPos:    vp3 + (vp2*z + (vp1*y + vp0*x))).
+    precise float3 sw0 = curM0 * curPos.x;
+    precise float3 sw1 = curM1 * curPos.y;
+    precise float3 sw2 = curM2 * curPos.z;
+    precise float3 swA = curM3 + sw2;
+    precise float3 swB = sw1 + swA;
+    precise float3 svWorldPos = sw0 + swB;
+
     float3 worldPos     = mad(curM2,  curPos.z,  mad(curM1,  curPos.y,  mad(curM0,  curPos.x,  curM3)));
     float3 prevWorldPos = mad(prevM2, prevPos.z, mad(prevM1, prevPos.y, mad(prevM0, prevPos.x, prevM3)));
     float3 worldN       = mad(curM2,  skinN.z,   mad(curM1,  skinN.y,   curM0 * skinN.x));
@@ -472,7 +493,12 @@ void main(
     float4 pvp2 = camBuf.Load<float4>(camBase + 448u);
     float4 pvp3 = camBuf.Load<float4>(camBase + 464u);
 
-    float4 clipPos     = mad(vp2,      worldPos.z,     mad(vp1,      worldPos.y,     mad(vp0,      worldPos.x,     vp3)));
+    precise float4 cp0 = vp0 * svWorldPos.x;
+    precise float4 cp1 = vp1 * svWorldPos.y;
+    precise float4 cp2 = vp2 * svWorldPos.z;
+    precise float4 cpA = cp1 + cp0;
+    precise float4 cpB = cp2 + cpA;
+    precise float4 clipPos = vp3 + cpB;
     float3 prevClipXYW = mad(pvp2.xyw, prevWorldPos.z, mad(pvp1.xyw, prevWorldPos.y, mad(pvp0.xyw, prevWorldPos.x, pvp3.xyw)));
 
     uint velBase;

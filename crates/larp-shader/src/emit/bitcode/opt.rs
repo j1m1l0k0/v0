@@ -360,9 +360,10 @@ impl Module {
                 self.fold_quad_derivatives();
             }
         }
-        if self.fast_fp && passes & (FOLD | DEAD) == (FOLD | DEAD) {
-            self.contract_float_mads();
-        }
+        // Do not contract `fmul` + `fadd` into `dx.op.tertiary.f32(FMad)`:
+        // contracting only single-use products breaks 1-ULP `SV_Position`
+        // invariance between depth-prepass (1 use) and G-buffer (>1 uses)
+        // mesh shaders, causing `DepthFunc = EQUAL` Z-fighting blotches.
         if passes & (FOLD | DEAD) == (FOLD | DEAD) {
             self.merge_linear_blocks();
         }
@@ -1834,57 +1835,6 @@ impl Module {
             return None;
         };
         (self.int_value(code) == Some(opcode)).then_some(x)
-    }
-
-    /// Contract a locally consumed product. Products needed elsewhere stay
-    /// separate, preserving sharing and avoiding longer cross-block live ranges.
-    fn contract_float_mads(&mut self) {
-        let mut uses = vec![0u8; self.insts.len()];
-        let mut products = vec![usize::MAX; self.insts.len()];
-        let mut mads = Vec::new();
-        for (b, block) in self.blocks.iter().enumerate() {
-            for &i in block.phis.iter().chain(&block.body) {
-                let inst = &self.insts[i as usize];
-                for_each_operand(&inst.op, |v| {
-                    if let V::Inst(x) = v {
-                        uses[x as usize] = uses[x as usize].saturating_add(1);
-                    }
-                });
-                if self.types[inst.ty.0 as usize] == TypeDef::Float {
-                    match inst.op {
-                        Op::Bin(Bin::Mul, ..) => products[i as usize] = b,
-                        Op::Bin(Bin::Add, a, c) => mads.push((i, b, a, c)),
-                        _ => {}
-                    }
-                }
-            }
-        }
-        let mut intrinsic = None;
-        for (i, b, a, c) in mads {
-            for (product, addend) in [(a, c), (c, a)] {
-                let V::Inst(p) = product else { continue };
-                if products[p as usize] != b || uses[p as usize] != 1 {
-                    continue;
-                }
-                let Op::Bin(Bin::Mul, x, y) = self.insts[p as usize].op else {
-                    unreachable!()
-                };
-                let (f, opcode) = *intrinsic.get_or_insert_with(|| {
-                    let f32t = self.insts[i as usize].ty;
-                    let i32t = self.int(32);
-                    let ty = self.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
-                    self.ptr(ty);
-                    let V::Func(f) =
-                        self.function("dx.op.tertiary.f32", ty, Some(Attr::ReadNone), false)
-                    else {
-                        unreachable!()
-                    };
-                    (f, self.i32(46))
-                });
-                self.insts[i as usize].op = Op::Call(f, vec![opcode, x, y, addend]);
-                break;
-            }
-        }
     }
 
     /// What kind of instruction `i` is for merging.
@@ -4779,7 +4729,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_mad_contracts_a_single_local_use() {
+    fn fast_fp_preserves_unfused_mul_add_for_depth_invariance() {
         for fast in [false, true] {
             let mut m = Module::default();
             let b = m.new_block();
@@ -4803,18 +4753,12 @@ mod tests {
 
             m.optimise(FOLD | DEAD);
 
-            if fast {
-                let &[opcode, a, b, c] = m.call_args(sum, "dx.op.tertiary.f32").unwrap() else {
-                    unreachable!()
-                };
-                assert_eq!(m.int_value(opcode), Some(46));
-                assert_eq!((a, b, c), (x, y, z));
-            } else {
-                assert!(matches!(instruction(&m, sum), Op::Bin(Bin::Add, ..)));
-            }
-            for v in [shared_sum, across_sum] {
+            // Never contract `fmul` + `fadd` into `FMad`, even under `fast_fp`, so
+            // single-use depth pre-pass products match multi-use G-buffer products bit-for-bit.
+            for v in [sum, shared_sum, across_sum] {
                 assert!(matches!(instruction(&m, v), Op::Bin(Bin::Add, ..)));
             }
+            assert!(m.funcs.iter().all(|f| f.name != "dx.op.tertiary.f32"));
         }
     }
 

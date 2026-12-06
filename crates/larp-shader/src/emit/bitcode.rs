@@ -1029,15 +1029,11 @@ impl Module {
                 };
                 match &inst.op {
                     Op::Bin(op, a, b) => {
-                        if self.fast_fp
-                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
-                            && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
-                        {
-                            // LLVM 3.7 FastMathFlags: UnsafeAlgebra|NoNaNs|NoInfs|NoSignedZeros|AllowReciprocal (`fast`).
-                            w.record(2, &[rel(*a), rel(*b), *op as u64, 0x1f]);
-                        } else {
-                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
-                        }
+                        // Do not emit LLVM `fast` (`UnsafeAlgebra`) flags on f32 ops:
+                        // allowing driver FMA contraction/reassociation breaks 1-ULP
+                        // `SV_Position` invariance between depth prepass and G-buffer
+                        // passes (causing `DepthFunc = EQUAL` Z-fighting blotches).
+                        w.record(2, &[rel(*a), rel(*b), *op as u64]);
                     }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),

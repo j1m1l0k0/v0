@@ -113,7 +113,7 @@
 // - The LDS words where thread (0, 0) is not a lane of a copy: by_hash's values (above), not what the unpatched
 //   console code reads.
 
-#define P
+#define P precise
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 

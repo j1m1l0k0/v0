@@ -100,7 +100,7 @@
 // - The order of the wave sums: the console adds by DPP rows, here each host wave adds its 32 lanes and
 //   then the two are added (the translation's order).
 
-#define P
+#define P precise
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 
