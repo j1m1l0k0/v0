@@ -25,15 +25,16 @@
 //!   gives that one's result while no store, atomic, barrier or other call
 //!   with an effect stands between them (another thread's unsynchronised
 //!   store may fall between any two reads or before both: the title's code
-//!   cannot tell which).
+//!   cannot tell which). Adjacent raw dword reads can share one masked load
+//!   when their byte addresses are provably consecutive.
 //! - [`FIXED`]: a read of a buffer the program cannot change gives the
 //!   result of the same read in a block above it (one every path to it has
 //!   run), as a value without an effect does: in a program that stores to
 //!   no buffer, every buffer read; in any program, the reads of the host's
 //!   own tables (the lists of view slots, the views' shifts and strides).
 //!   The handles and bounds made from a slot so read are then one value
-//!   for [`REUSE`]. A read whose first place is inside a branch or a loop
-//!   stays there. Not by the view's kind alone: a program can hold a
+//!   for [`REUSE`]. Draw-invariant table reads and heap handles can also
+//!   come from a common dominator outside the loop. A program can hold a
 //!   writable view of memory its read-only views lie in (one of the whole
 //!   graphics heap, where its constants are).
 //! - [`INT_RANGE`]: redundant unsigned address clamps and masks are removed
@@ -48,7 +49,10 @@ use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
     successors,
 };
-use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+use crate::emit::shader::{
+    CONSTANTS_REACH, ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES,
+    USER_DATA_SPACE,
+};
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -58,10 +62,9 @@ pub const FOLD: u32 = 2;
 pub const REUSE: u32 = 4;
 /// What a branch taken says about its condition.
 pub const FACTS: u32 = 8;
-/// One read for one place within a block, while nothing is stored.
+/// Reuse and coalesce reads within a block, while nothing is stored.
 pub const LOADS: u32 = 16;
-/// One read for one place of a buffer the program cannot change, over the
-/// blocks above it.
+/// Reuse immutable reads and place draw-invariant descriptor computations.
 pub const FIXED: u32 = 64;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
@@ -113,6 +116,74 @@ struct Tree {
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+    idom: Vec<usize>,
+    depth: Vec<usize>,
+}
+
+impl Tree {
+    fn common(&self, mut a: usize, mut b: usize) -> usize {
+        while a != b {
+            if self.depth[a] >= self.depth[b] {
+                a = self.idom[a];
+            } else {
+                b = self.idom[b];
+            }
+        }
+        a
+    }
+
+    /// The block dominating a natural loop from outside, for each member
+    /// of that loop. If loops nest, use the outermost one.
+    fn loop_preheaders(&self) -> Vec<Option<usize>> {
+        let mut headers = vec![None::<usize>; self.preds.len()];
+        let mut seen = vec![usize::MAX; self.preds.len()];
+        for &header in &self.order[1..] {
+            let mut stack = Vec::new();
+            for &tail in &self.preds[header] {
+                if self.common(header, tail) == header {
+                    stack.push(tail);
+                }
+            }
+            if stack.is_empty() {
+                continue;
+            }
+            stack.push(header);
+            while let Some(b) = stack.pop() {
+                if seen[b] == header {
+                    continue;
+                }
+                seen[b] = header;
+                if headers[b].is_none_or(|old| self.depth[header] < self.depth[old]) {
+                    headers[b] = Some(header);
+                }
+                if b != header {
+                    stack.extend(&self.preds[b]);
+                }
+            }
+        }
+        headers
+            .into_iter()
+            .map(|h| h.map(|h| self.idom[h]))
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScalarRead {
+    inst: u32,
+    func: u32,
+    handle: V,
+    align: V,
+    base: Option<V>,
+    offset: u32,
+}
+
+/// A value number for a draw-invariant expression.
+struct DescriptorValue {
+    inst: u32,
+    common: usize,
+    move_to: Option<usize>,
+    across_blocks: bool,
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -247,9 +318,15 @@ impl Module {
                 }
             }
         }
+        if passes & FIXED != 0 && !self.blocks.is_empty() {
+            self.place_descriptors();
+        }
+        if passes & LOADS != 0 {
+            self.coalesce_raw_reads();
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
-        } else if passes & INT_RANGE != 0 {
+        } else if passes & (INT_RANGE | FIXED | LOADS) != 0 {
             // Folding can remove the last call to an intrinsic. Its unused
             // declaration is invalid even when instruction DCE is disabled.
             self.drop_unused_functions();
@@ -349,13 +426,17 @@ impl Module {
             }
         }
         let mut children = vec![Vec::new(); n];
+        let mut depth = vec![0; n];
         for &b in &order[1..] {
             children[idom[b]].push(b);
+            depth[b] = depth[idom[b]] + 1;
         }
         Tree {
             order,
             children,
             preds,
+            idom,
+            depth,
         }
     }
 
@@ -485,14 +566,28 @@ impl Module {
                 } else if max <= full >> n {
                     max << n
                 } else {
-                    full
+                    full & (full << n)
                 }
             }
             Op::Cast(Cast::ZExt, x) => {
                 let from = self.int_bits(self.type_of(x)).expect("integer extension");
                 self.unsigned_max(x, from, depth - 1)
             }
-            Op::Call(..) => self.umin_limit(op).map_or(full, |(_, k)| k),
+            Op::Select(c, a, b) => {
+                let a_max = if bits == 32 && self.is_heap_view_offset(c, a) {
+                    CONSTANTS_REACH
+                } else {
+                    bound(a)
+                };
+                a_max.max(bound(b))
+            }
+            Op::Extract(..) | Op::Cast(Cast::Bitcast, _)
+                if self.int_bits(self.type_of(v)) == Some(32)
+                    && self.host_table_dword(v) == Some(SLOT_SHIFTS) =>
+            {
+                12
+            }
+            Op::Call(..) => self.umin_limit(op).map_or(full, |(x, k)| k.min(bound(x))),
             _ => full,
         }
     }
@@ -799,8 +894,144 @@ impl Module {
             };
             let name = self.funcs[*f as usize].name.as_str();
             let name = name.strip_prefix("dx.op.").unwrap_or(name);
-            name.starts_with("bufferStore") || name.starts_with("rawBufferStore") || name.starts_with("atomic")
+            name.starts_with("bufferStore")
+                || name.starts_with("rawBufferStore")
+                || name.starts_with("atomic")
         })
+    }
+
+    fn call_args(&self, v: V, name: &str) -> Option<&[V]> {
+        let V::Inst(i) = v else { return None };
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        (self.funcs[*f as usize].name == name).then_some(&args[..])
+    }
+
+    /// First register, last register, space and class of an annotated
+    /// bound handle. A singleton with its literal index cannot alias a
+    /// different binding.
+    fn singleton_binding(&self, handle: V) -> Option<(u64, u64, u64)> {
+        let [_, bound, _] = self.call_args(handle, "dx.op.annotateHandle")? else {
+            return None;
+        };
+        let [_, V::Const(bind), index, nonuniform] =
+            self.call_args(*bound, "dx.op.createHandleFromBinding")?
+        else {
+            return None;
+        };
+        let Const::Aggregate(fields) = &self.consts[*bind as usize].1 else {
+            return None;
+        };
+        let reg = |i: usize| self.int_k(V::Const(fields[i])).map(|(_, k)| k);
+        if fields.len() != 4
+            || self.int_k(*nonuniform) != Some((1, 0))
+            || reg(0)? != reg(1)?
+            || self.int_k(*index)?.1 != reg(0)?
+        {
+            return None;
+        }
+        Some((reg(0)?, reg(2)?, reg(3)?))
+    }
+
+    fn host_table(&self, handle: V) -> bool {
+        self.host_table_slot(handle).is_some()
+    }
+
+    fn host_table_slot(&self, handle: V) -> Option<u8> {
+        let (reg, space, class) = self.singleton_binding(handle)?;
+        let reg = u8::try_from(reg).ok()?;
+        (matches!(reg, SLOT_TABLES | SLOT_SHIFTS | SLOT_STRIDES)
+            && space == u64::from(ROOT_CBV_SPACE)
+            && class == 0)
+            .then_some(reg)
+    }
+
+    fn op_of(&self, v: V) -> Option<&Op> {
+        let V::Inst(i) = v else { return None };
+        Some(&self.insts[i as usize].op)
+    }
+
+    /// The two host tables store dwords, which lowering may read as float
+    /// bits. Check the component was enabled and is not the load status.
+    fn host_table_dword(&self, mut v: V) -> Option<u8> {
+        if let Some(&Op::Cast(Cast::Bitcast, bits)) = self.op_of(v) {
+            v = bits;
+        }
+        let &Op::Extract(load, lane @ 0..=3) = self.op_of(v)? else {
+            return None;
+        };
+        let [_, handle, _, unused, mask, _] = self
+            .call_args(load, "dx.op.rawBufferLoad.f32")
+            .or_else(|| self.call_args(load, "dx.op.rawBufferLoad.i32"))?
+        else {
+            return None;
+        };
+        if !self.undef_value(*unused) || self.int_k(*mask)?.1 & (1 << lane) == 0 {
+            return None;
+        }
+        self.host_table_slot(*handle)
+    }
+
+    /// `lower::in_heap` multiplies a tagged table entry by 16 to use its
+    /// low 28 bits as a byte offset. The host only sets the tag for bytes
+    /// inside its heap view, which is capped at CONSTANTS_REACH.
+    fn is_heap_view_offset(&self, condition: V, offset: V) -> bool {
+        let Some(&Op::Cmp(pred::NE, tag, zero)) = self.op_of(condition) else {
+            return false;
+        };
+        let Some(&Op::Bin(Bin::LShr, word, top)) = self.op_of(tag) else {
+            return false;
+        };
+        let Some(&Op::Bin(Bin::Shl, entry, four)) = self.op_of(offset) else {
+            return false;
+        };
+        word == entry
+            && self.int_k(zero) == Some((32, 0))
+            && self.int_k(top) == Some((32, 31))
+            && self.int_k(four) == Some((32, 4))
+            && self.host_table_dword(word) == Some(SLOT_TABLES)
+    }
+
+    fn userdata_row(&self, v: V) -> bool {
+        matches!(self.call_args(v, "dx.op.cbufferLoadLegacy.i32"), Some([_, h, row])
+            if self.singleton_binding(*h) == Some((0, u64::from(USER_DATA_SPACE), 2))
+                && self.int_k(*row).is_some())
+    }
+
+    /// A literal slot of a table whose start the host supplied in b0.
+    /// The host populates these slots for the draw, including slots used
+    /// only on one side of a branch. Arbitrary computed indices can rely
+    /// on an in-bounds check in the original control flow.
+    fn fixed_table_offset(&self, mut at: V) -> bool {
+        if let Some((input, limit)) = self.op_of(at).and_then(|op| self.umin_limit(op))
+            && self.unsigned_max(input, 32, 6) <= limit
+        {
+            at = input;
+        }
+        let Some(&Op::Bin(Bin::Shl, index, two)) = self.op_of(at) else {
+            return false;
+        };
+        let Some(&Op::Bin(Bin::LShr, mut byte, five)) = self.op_of(index) else {
+            return false;
+        };
+        if self.int_k(two) != Some((32, 2)) || self.int_k(five) != Some((32, 5)) {
+            return false;
+        }
+        if let Some(&Op::Bin(Bin::Add, a, b)) = self.op_of(byte) {
+            byte = if self.int_k(a).is_some() {
+                b
+            } else if self.int_k(b).is_some() {
+                a
+            } else {
+                return false;
+            };
+        }
+        matches!(self.op_of(byte), Some(&Op::Extract(row, _)) if self.userdata_row(row))
+    }
+
+    fn undef_value(&self, v: V) -> bool {
+        matches!(v, V::Const(i) if self.consts[i as usize].1 == Const::Undef)
     }
 
     /// [`FIXED`]: whether `i` reads a buffer the program cannot change:
@@ -808,13 +1039,6 @@ impl Module {
     /// read of one of the host's own tables, which no view of the title's
     /// lies in.
     fn fixed_read(&self, i: u32, every: bool) -> bool {
-        let call = |v: V, name: &str| -> Option<&[V]> {
-            let V::Inst(a) = v else { return None };
-            let Op::Call(f, args) = &self.insts[a as usize].op else {
-                return None;
-            };
-            (self.funcs[*f as usize].name == name).then_some(&args[..])
-        };
         let Op::Call(f, args) = &self.insts[i as usize].op else {
             return false;
         };
@@ -823,31 +1047,14 @@ impl Module {
         if !(name.starts_with("rawBufferLoad") || name.starts_with("bufferLoad")) {
             return false;
         }
-        if every {
-            return true;
-        }
-        // The handle's binding: (first, last, space, class), class 0 an SRV.
-        let binding = || -> Option<bool> {
-            let annotated = call(*args.get(1)?, "dx.op.annotateHandle")?;
-            let made = call(*annotated.get(1)?, "dx.op.createHandleFromBinding")?;
-            let V::Const(bind) = *made.get(1)? else {
-                return None;
-            };
-            let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
-                return None;
-            };
-            let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
-                Const::Int(x) => Some(x as u64 & 0xffff_ffff),
-                _ => None,
-            };
-            let tables = [SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES].map(u64::from);
-            Some(tables.contains(&field(0)?) && field(2)? == u64::from(ROOT_CBV_SPACE) && field(3)? == 0)
-        };
-        binding().unwrap_or(false)
+        every || args.get(1).is_some_and(|&handle| self.host_table(handle))
     }
 
     fn key(&self, i: u32) -> Option<Key> {
-        let inst = &self.insts[i as usize];
+        self.key_of(&self.insts[i as usize])
+    }
+
+    fn key_of(&self, inst: &super::Inst) -> Option<Key> {
         Some(match &inst.op {
             Op::Bin(op, a, b) => {
                 // Integer sums, products and bit operations whichever way
@@ -871,6 +1078,347 @@ impl Module {
             Op::Load(p) => Key::Load(*p),
             _ => return None,
         })
+    }
+
+    /// Whether this instruction can be used in a speculative, draw-invariant
+    /// computation once its operands are proved invariant. The result marks
+    /// instructions worth moving on their own and the unused raw coordinate.
+    fn descriptor_op(&self, i: u32) -> Option<(bool, Option<V>)> {
+        let inst = &self.insts[i as usize];
+        let helper = Some((false, None));
+        let target = Some((true, None));
+        match &inst.op {
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor, ..)
+                if self.int_bits(inst.ty).is_some() =>
+            {
+                helper
+            }
+            Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr, _, amount)
+                if self
+                    .int_k(*amount)
+                    .is_some_and(|(bits, k)| k < u64::from(bits)) =>
+            {
+                helper
+            }
+            Op::Cast(Cast::Bitcast | Cast::Trunc | Cast::ZExt | Cast::SExt, _)
+            | Op::Cmp(..)
+            | Op::Select(..)
+            | Op::Extract(..) => helper,
+            Op::Call(f, args) => match (self.funcs[*f as usize].name.as_str(), &args[..]) {
+                (
+                    "dx.op.rawBufferLoad.f32" | "dx.op.rawBufferLoad.i32",
+                    [_, h, at, unused, load_mask, _],
+                ) if self.undef_value(*unused) && at != unused => {
+                    let slot = self.host_table_slot(*h)?;
+                    let safe = if slot == SLOT_TABLES {
+                        self.int_k(*load_mask) == Some((8, 1)) && self.fixed_table_offset(*at)
+                    } else {
+                        // The full stride/shift SRV is allocated once. The
+                        // translator clamps the heap index to that range.
+                        let lanes = self.int_k(*load_mask)?.1.count_ones();
+                        lanes > 0
+                            && self.unsigned_max(*at, 32, 8)
+                                <= 4 * u64::from(SLOT_STRIDES_COUNT - lanes)
+                    };
+                    safe.then_some((true, Some(*unused)))
+                }
+                ("dx.op.cbufferLoadLegacy.i32", _) if self.userdata_row(V::Inst(i)) => helper,
+                ("dx.op.createHandleFromBinding", [_, _, index, uniform])
+                    if self.int_k(*index).is_some() && self.int_k(*uniform) == Some((1, 0)) =>
+                {
+                    helper
+                }
+                ("dx.op.binary.i32", [opcode, _, _])
+                    if matches!(self.int_k(*opcode), Some((32, 37..=40))) =>
+                {
+                    helper
+                }
+                ("dx.op.createHandleFromHeap", [_, _, _, uniform])
+                    if self.int_k(*uniform) == Some((1, 0)) =>
+                {
+                    target
+                }
+                ("dx.op.annotateHandle", [_, handle, _]) => Some((
+                    self.call_args(*handle, "dx.op.createHandleFromHeap")
+                        .is_some(),
+                    None,
+                )),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Value-number host table and uniform heap-handle expressions across
+    /// the whole function. Only constants and previously proved operands
+    /// participate, so a loop phi, a lane read or a program buffer read
+    /// stops motion through every expression depending on it.
+    fn place_descriptors(&mut self) {
+        let tree = self.dominator_tree();
+        let preheader = tree.loop_preheaders();
+        let outside_loops = |mut b: usize| {
+            while let Some(p) = preheader[b] {
+                b = p;
+            }
+            b
+        };
+        let mut keys = HashMap::new();
+        let mut values = Vec::<DescriptorValue>::new();
+        let mut numbers = vec![None::<usize>; self.insts.len()];
+        for &b in &tree.order {
+            for &i in &self.blocks[b].body {
+                let Some((target, unused)) = self.descriptor_op(i) else {
+                    continue;
+                };
+                let mut canonical = self.insts[i as usize].clone();
+                let mut invariant = true;
+                map_operands(&mut canonical.op, |v| match v {
+                    V::Const(_) if !self.undef_value(v) || Some(v) == unused => v,
+                    V::Inst(j) if numbers[j as usize].is_some() => {
+                        V::Inst(values[numbers[j as usize].unwrap()].inst)
+                    }
+                    _ => {
+                        invariant = false;
+                        v
+                    }
+                });
+                if !invariant {
+                    continue;
+                }
+                let key = self.key_of(&canonical).expect("descriptor expression key");
+                let n = *keys.entry(key).or_insert_with(|| {
+                    let n = values.len();
+                    values.push(DescriptorValue {
+                        inst: i,
+                        common: b,
+                        move_to: None,
+                        across_blocks: false,
+                    });
+                    n
+                });
+                numbers[i as usize] = Some(n);
+                let value = &mut values[n];
+                value.across_blocks |= b != value.common;
+                value.common = tree.common(b, value.common);
+                if target && (value.across_blocks || preheader[b].is_some()) {
+                    value.move_to = Some(value.common);
+                }
+            }
+        }
+
+        // Visit users before their operands. Each operand must dominate
+        // both its original occurrences and the new place of its user.
+        for n in (0..values.len()).rev() {
+            let value = &values[n];
+            if value.move_to.is_none() {
+                continue;
+            }
+            let i = value.inst;
+            let at = outside_loops(value.common);
+            values[n].move_to = Some(at);
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                if let V::Inst(i) = v {
+                    let operand = &mut values[numbers[i as usize].expect("invariant operand")];
+                    operand.common = tree.common(operand.common, at);
+                    operand.move_to = Some(operand.common);
+                }
+            });
+        }
+        if values.iter().all(|v| v.move_to.is_none()) {
+            return;
+        }
+
+        // Emit moved expressions in dependency order before the old body.
+        // Phis stay at block entry. Every operand can now use its canonical
+        // instruction, including uses from sibling blocks and on phi edges.
+        let mut prefix = vec![Vec::new(); self.blocks.len()];
+        let mut repl = vec![None; self.insts.len()];
+        for value in &values {
+            if let Some(b) = value.move_to {
+                prefix[b].push(value.inst);
+            }
+        }
+        for &b in &tree.order {
+            let mut body = std::mem::take(&mut prefix[b]);
+            for i in self.blocks[b].body.drain(..) {
+                if let Some(n) = numbers[i as usize]
+                    && values[n].move_to.is_some()
+                {
+                    if values[n].inst != i {
+                        repl[i as usize] = Some(V::Inst(values[n].inst));
+                    }
+                } else {
+                    body.push(i);
+                }
+            }
+            self.blocks[b].body = body;
+        }
+        self.rewrite_values(&repl);
+    }
+
+    /// Decompose a raw byte address as a base plus a literal offset, removing
+    /// only those safety clamps and overflow guards proved redundant.
+    fn byte_address(&self, at: V) -> (Option<V>, u32) {
+        fn split(m: &Module, v: V, depth: u32) -> (Option<V>, u32) {
+            if let Some((32, k)) = m.int_k(v) {
+                return (None, k as u32);
+            }
+            let V::Inst(i) = v else { return (Some(v), 0) };
+            if depth == 0 {
+                return (Some(v), 0);
+            }
+            let op = &m.insts[i as usize].op;
+            if let Some((x, limit)) = m.umin_limit(op)
+                && m.unsigned_max(x, 32, 12) <= limit
+            {
+                return split(m, x, depth - 1);
+            }
+            if let Op::Select(c, _, sum) = *op
+                && let Some(&Op::Cmp(pred::IULT, checked_sum, base)) = m.op_of(c)
+                && sum == checked_sum
+                && m.nonwrapping_byte_add(sum).is_some_and(|(x, _)| x == base)
+            {
+                return split(m, sum, depth - 1);
+            }
+            if let Some((base, k)) = m.nonwrapping_byte_add(v) {
+                let (base, offset) = split(m, base, depth - 1);
+                if let Some(offset) = offset.checked_add(k) {
+                    return (base, offset);
+                }
+            }
+            (Some(v), 0)
+        }
+        split(self, at, 6)
+    }
+
+    fn nonwrapping_byte_add(&self, v: V) -> Option<(V, u32)> {
+        let &Op::Bin(Bin::Add, a, b) = self.op_of(v)? else {
+            return None;
+        };
+        let (base, k) = self
+            .int_k(b)
+            .map(|(_, k)| (a, k))
+            .or_else(|| self.int_k(a).map(|(_, k)| (b, k)))?;
+        (self.unsigned_max(base, 32, 12) <= u64::from(u32::MAX) - k).then_some((base, k as u32))
+    }
+
+    fn scalar_raw_read(&self, i: u32) -> Option<ScalarRead> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if !matches!(
+            self.funcs[*f as usize].name.as_str(),
+            "dx.op.rawBufferLoad.i32" | "dx.op.rawBufferLoad.f32"
+        ) {
+            return None;
+        }
+        let [_, handle, at, element, mask, align] = args[..] else {
+            return None;
+        };
+        // Raw, byte-addressed loads. Structured accesses have different
+        // bounds, including the stride of the individual record.
+        if !self.undef_value(element)
+            || self.undef_value(at)
+            || self.int_k(mask) != Some((8, 1))
+            || !self
+                .int_k(align)
+                .is_some_and(|(bits, k)| bits == 32 && k >= 4)
+        {
+            return None;
+        }
+        let (base, offset) = self.byte_address(at);
+        if base.is_none() && offset % 4 != 0 {
+            return None;
+        }
+        Some(ScalarRead {
+            inst: i,
+            func: *f,
+            handle,
+            align,
+            base,
+            offset,
+        })
+    }
+
+    /// Keep the original value extracts in place with new lane numbers.
+    /// Status belongs to the whole vector access, so any status or other
+    /// aggregate use prevents merging that call.
+    fn coalesce_raw_reads(&mut self) {
+        let effects = self.effects();
+        let mut unmergeable = vec![false; self.insts.len()];
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                let op = &self.insts[i as usize].op;
+                if matches!(op, Op::Extract(_, 0)) {
+                    continue;
+                }
+                for_each_operand(op, |v| {
+                    if let V::Inst(i) = v {
+                        unmergeable[i as usize] = true;
+                    }
+                });
+            }
+        }
+        let mut lanes = vec![None; self.insts.len()];
+        let mut pending = Vec::<ScalarRead>::with_capacity(4);
+        for b in 0..self.blocks.len() {
+            for n in 0..self.blocks[b].body.len() {
+                let i = self.blocks[b].body[n];
+                if let Some(read) = self.scalar_raw_read(i) {
+                    if pending.first().is_some_and(|first| {
+                        first.func != read.func
+                            || first.handle != read.handle
+                            || first.align != read.align
+                            || first.base != read.base
+                            || first.offset.checked_add(4 * pending.len() as u32)
+                                != Some(read.offset)
+                    }) || unmergeable[i as usize]
+                    {
+                        self.widen_raw_reads(&mut pending, &mut lanes);
+                    }
+                    if !unmergeable[i as usize] {
+                        pending.push(read);
+                        if pending.len() == 4 {
+                            self.widen_raw_reads(&mut pending, &mut lanes);
+                        }
+                    }
+                } else if self.class(&effects, i) == Effect::Writes {
+                    // Even an SRV may alias a writable view. Stop at writes
+                    // and barriers without needing an alias analysis.
+                    self.widen_raw_reads(&mut pending, &mut lanes);
+                }
+            }
+            self.widen_raw_reads(&mut pending, &mut lanes);
+        }
+        if lanes.iter().all(Option::is_none) {
+            return;
+        }
+        for blk in &mut self.blocks {
+            blk.body.retain(|&i| lanes[i as usize].is_none());
+            for &i in &blk.body {
+                if let Op::Extract(V::Inst(r), lane) = &mut self.insts[i as usize].op
+                    && let Some((first, component)) = lanes[*r as usize]
+                {
+                    debug_assert_eq!(*lane, 0);
+                    (*r, *lane) = (first, component);
+                }
+            }
+        }
+    }
+
+    fn widen_raw_reads(&mut self, pending: &mut Vec<ScalarRead>, lanes: &mut [Option<(u32, u32)>]) {
+        if pending.len() > 1 {
+            let first = pending[0].inst;
+            let mask = self.i8((1 << pending.len()) - 1);
+            let Op::Call(_, args) = &mut self.insts[first as usize].op else {
+                unreachable!()
+            };
+            args[4] = mask;
+            for (index, read) in pending.iter().enumerate().skip(1) {
+                lanes[read.inst as usize] = Some((first, index as u32));
+            }
+        }
+        pending.clear();
     }
 
     /// One walk over the dominator tree. Returns whether anything changed.
@@ -1070,21 +1618,25 @@ impl Module {
         if !changed {
             return false;
         }
+        self.rewrite_values(&repl);
+        true
+    }
+
+    fn rewrite_values(&mut self, repl: &[Option<V>]) {
         // Everything that read a replaced value reads its replacement
         // (joins read values from blocks walked after them).
         for blk in &mut self.blocks {
             blk.phis.retain(|&p| repl[p as usize].is_none());
             if let Some(Term::CondBr(c, t, f)) = blk.term {
-                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                blk.term = Some(Term::CondBr(resolve(repl, c), t, f));
             }
         }
         let (blocks, insts) = (&self.blocks, &mut self.insts);
         for blk in blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
-                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+                map_operands(&mut insts[i as usize].op, |v| resolve(repl, v));
             }
         }
-        true
     }
 
     /// [`FOLD`]: a branch on a constant goes one way. The side not taken
@@ -1346,12 +1898,292 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emit::shader::Shader;
 
     fn instruction(m: &Module, v: V) -> &Op {
         let V::Inst(i) = v else {
             panic!("expected an instruction")
         };
         &m.insts[i as usize].op
+    }
+
+    fn calls(m: &Module, b: usize, name: &str) -> Vec<V> {
+        m.blocks[b]
+            .body
+            .iter()
+            .copied()
+            .map(V::Inst)
+            .filter(|&v| m.call_args(v, name).is_some())
+            .collect()
+    }
+
+    fn raw(s: &mut Shader, b: usize, handle: V, address: V, float: bool) -> V {
+        let unused = s.m.undef(s.t.i32);
+        let one = s.m.i8(1);
+        let four = s.m.i32(4);
+        let (name, ret) = if float {
+            ("rawBufferLoad.f32", s.t.res_ret)
+        } else {
+            (
+                "rawBufferLoad.i32",
+                s.m.ty(TypeDef::Struct(
+                    Some("dx.types.ResRet.i32".into()),
+                    vec![s.t.i32; 5],
+                )),
+            )
+        };
+        s.op(
+            b,
+            name,
+            Attr::ReadOnly,
+            ret,
+            139,
+            &[handle, address, unused, one, four],
+        )
+    }
+
+    #[test]
+    fn hoists_shared_table_reads_and_uniform_heap_handles_out_of_a_loop() {
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let preheader = s.m.new_block();
+        let header = s.m.new_block();
+        let left = s.m.new_block();
+        let right = s.m.new_block();
+        let latch = s.m.new_block();
+        let exit = s.m.new_block();
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let two = s.m.i32(2);
+        let five = s.m.i32(5);
+        let offset = s.m.i32(64);
+        let last = s.m.i32(SLOT_STRIDES_COUNT - 1);
+        let udata = s.user_data_handle();
+        let table = s.root_srv_handle(SLOT_TABLES);
+        let shifts = s.root_srv_handle(SLOT_SHIFTS);
+        let i = s.m.phi(header, s.t.i32);
+        let condition = s.m.cmp(header, pred::IULT, i, two);
+        let next = s.m.bin(latch, Bin::Add, i, one);
+        s.m.set_phi(i, vec![(zero, preheader), (next, latch)]);
+        s.m.terminate(entry, Term::Br(preheader));
+        s.m.terminate(preheader, Term::Br(header));
+        s.m.terminate(header, Term::CondBr(condition, left, right));
+        s.m.terminate(left, Term::Br(latch));
+        s.m.terminate(right, Term::Br(latch));
+        let repeat = s.m.cmp(latch, pred::IULT, next, five);
+        s.m.terminate(latch, Term::CondBr(repeat, header, exit));
+        s.m.terminate(exit, Term::Ret);
+
+        let mut reads = Vec::new();
+        for b in [left, right] {
+            let row = s.op(
+                b,
+                "cbufferLoadLegacy.i32",
+                Attr::ReadOnly,
+                s.t.cbuf_ret,
+                59,
+                &[udata, zero],
+            );
+            let base = s.m.extract(b, row, 1);
+            let at = s.m.bin(b, Bin::Add, base, offset);
+            let slot = s.m.bin(b, Bin::LShr, at, five);
+            let address = s.m.bin(b, Bin::Shl, slot, two);
+            let slot = raw(&mut s, b, table, address, true);
+            let word = s.m.extract(b, slot, 0);
+            let index = s.m.cast(b, Cast::Bitcast, word, s.t.i32);
+            let clamped = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[index, last]);
+            let shift_address = s.m.bin(b, Bin::Shl, clamped, two);
+            let shift = raw(&mut s, b, shifts, shift_address, true);
+            let shift = s.m.extract(b, shift, 0);
+            let shift = s.m.cast(b, Cast::Bitcast, shift, s.t.i32);
+            let handle = s.heap_handle(b, index, false, false, (11, 0));
+            reads.push(raw(&mut s, b, handle, shift, true));
+            let varying = s.m.bin(b, Bin::Add, address, i);
+            raw(&mut s, b, table, varying, true);
+            s.heap_handle(b, i, false, false, (11, 0));
+            s.heap_handle(b, index, false, true, (11, 0));
+        }
+
+        s.m.optimise(FIXED);
+
+        let m = &s.m;
+        assert_eq!(calls(m, preheader, "dx.op.cbufferLoadLegacy.i32").len(), 1);
+        assert_eq!(calls(m, preheader, "dx.op.rawBufferLoad.f32").len(), 2);
+        let heaps = calls(m, preheader, "dx.op.createHandleFromHeap");
+        assert_eq!(heaps.len(), 1);
+        let annotations = calls(m, preheader, "dx.op.annotateHandle");
+        let annotations: Vec<_> = annotations
+            .into_iter()
+            .filter(|&a| m.call_args(a, "dx.op.annotateHandle").unwrap()[1] == heaps[0])
+            .collect();
+        assert_eq!(annotations.len(), 1);
+        let first_read = m.call_args(reads[0], "dx.op.rawBufferLoad.f32").unwrap();
+        let second_read = m.call_args(reads[1], "dx.op.rawBufferLoad.f32").unwrap();
+        assert_eq!(first_read[1], annotations[0]);
+        assert_eq!(second_read[1], annotations[0]);
+        let shift_load = |args: &[V]| {
+            let (address, _) = m.umin_limit(instruction(m, args[2])).unwrap();
+            let Op::Cast(Cast::Bitcast, shift) = *instruction(m, address) else {
+                panic!("expected a bitcast from the shift table");
+            };
+            let Op::Extract(load, 0) = *instruction(m, shift) else {
+                panic!("expected the shift table's first component");
+            };
+            load
+        };
+        assert_eq!(shift_load(first_read), shift_load(second_read));
+        for b in [left, right] {
+            assert_eq!(calls(m, b, "dx.op.rawBufferLoad.f32").len(), 2);
+            assert_eq!(calls(m, b, "dx.op.createHandleFromHeap").len(), 2);
+        }
+    }
+
+    #[test]
+    fn coalesces_two_three_and_four_raw_dwords_with_original_extracts() {
+        for float in [false, true] {
+            for width in 2..=4 {
+                let mut s = Shader::new(false);
+                let b = s.entry;
+                let handle = s.root_srv_handle(3);
+                let ptr = s.m.global("offset", s.t.i32, 3);
+                let at = s.m.load(b, ptr);
+                let bound = s.m.i32(0xfffc);
+                let base = s.m.bin(b, Bin::And, at, bound);
+                let mut reads = Vec::new();
+                let mut extracts = Vec::new();
+                for n in 0..width {
+                    let delta = s.m.i32(4 * n);
+                    let at = if n == 0 {
+                        base
+                    } else {
+                        s.m.bin(b, Bin::Add, base, delta)
+                    };
+                    let read = raw(&mut s, b, handle, at, float);
+                    reads.push(read);
+                    extracts.push(s.m.extract(b, read, 0));
+                }
+                s.m.terminate(b, Term::Ret);
+
+                s.m.optimise(LOADS);
+
+                let name = if float {
+                    "dx.op.rawBufferLoad.f32"
+                } else {
+                    "dx.op.rawBufferLoad.i32"
+                };
+                assert_eq!(calls(&s.m, b, name), [reads[0]]);
+                let mask = s.m.call_args(reads[0], name).unwrap()[4];
+                assert_eq!(s.m.int_k(mask), Some((8, (1 << width) - 1)));
+                for (n, v) in extracts.into_iter().enumerate() {
+                    assert!(matches!(instruction(&s.m, v), Op::Extract(r, lane)
+                        if *r == reads[0] && *lane == n as u32));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_coalescing_respects_stores_atomics_barriers_and_status() {
+        for hazard in 0..5 {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let index = s.m.i32(0);
+            let four = s.m.i32(4);
+            let handle = s.heap_handle(b, index, false, false, (11 | 0x1000, 0));
+            let first = raw(&mut s, b, handle, index, true);
+            s.m.extract(b, first, 0);
+            let ptr = s.m.global("may_alias", s.t.i32, 3);
+            match hazard {
+                0 => s.m.store(b, ptr, four),
+                1 => {
+                    s.m.atomic(b, super::super::Rmw::Add, ptr, four);
+                }
+                2 => {
+                    s.op(b, "barrier", Attr::NoDuplicate, s.t.void, 80, &[four]);
+                }
+                3 => {
+                    s.m.extract(b, first, 4);
+                }
+                _ => {
+                    s.m.extract(b, first, 1);
+                }
+            }
+            let second = raw(&mut s, b, handle, four, true);
+            s.m.extract(b, second, 0);
+            s.m.terminate(b, Term::Ret);
+
+            s.m.optimise(LOADS);
+
+            assert_eq!(calls(&s.m, b, "dx.op.rawBufferLoad.f32"), [first, second]);
+        }
+    }
+
+    #[test]
+    fn raw_coalescing_does_not_assume_wrapping_or_saturating_adds_are_affine() {
+        for bound in [u32::MAX - 3, 0x7fff_fffc] {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let handle = s.root_srv_handle(3);
+            let ptr = s.m.global("offset", s.t.i32, 3);
+            let at = s.m.load(b, ptr);
+            let bound = s.m.i32(bound);
+            let base = s.m.bin(b, Bin::And, at, bound);
+            let four = s.m.i32(4);
+            let address = s.m.bin(b, Bin::Add, base, four);
+            let a = raw(&mut s, b, handle, base, true);
+            let c = raw(&mut s, b, handle, address, true);
+            s.m.terminate(b, Term::Ret);
+
+            s.m.optimise(LOADS);
+
+            assert_eq!(calls(&s.m, b, "dx.op.rawBufferLoad.f32"), [a, c]);
+        }
+    }
+
+    #[test]
+    fn coalesces_guarded_offsets_from_tagged_heap_entries_and_view_shifts() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let table = s.root_srv_handle(SLOT_TABLES);
+        let shifts = s.root_srv_handle(SLOT_SHIFTS);
+        let zero = s.m.i32(0);
+        let two = s.m.i32(2);
+        let four = s.m.i32(4);
+        let top = s.m.i32(31);
+        let last = s.m.i32(SLOT_STRIDES_COUNT - 1);
+        let read = raw(&mut s, b, table, zero, true);
+        let word = s.m.extract(b, read, 0);
+        let word = s.m.cast(b, Cast::Bitcast, word, s.t.i32);
+        let tag = s.m.bin(b, Bin::LShr, word, top);
+        let in_heap = s.m.cmp(b, pred::NE, tag, zero);
+        let heap_offset = s.m.bin(b, Bin::Shl, word, four);
+        let index = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[word, last]);
+        let address = s.m.bin(b, Bin::Shl, index, two);
+        let shift = raw(&mut s, b, shifts, address, true);
+        let bias = s.m.extract(b, shift, 0);
+        let bias = s.m.cast(b, Cast::Bitcast, bias, s.t.i32);
+        let base = s.m.select(b, in_heap, heap_offset, bias);
+        let handle = s.heap_handle(b, word, false, false, (11, 0));
+        let mut loads = Vec::new();
+        for k in [4, 8, 12] {
+            let delta = s.m.i32(k);
+            let sum = s.m.bin(b, Bin::Add, base, delta);
+            let wrapped = s.m.cmp(b, pred::IULT, sum, base);
+            let guarded = s.m.select(b, wrapped, delta, sum);
+            let load = raw(&mut s, b, handle, guarded, true);
+            loads.push(load);
+            s.m.extract(b, load, 0);
+        }
+        s.m.terminate(b, Term::Ret);
+
+        s.m.optimise(LOADS);
+
+        let name = "dx.op.rawBufferLoad.f32";
+        assert_eq!(calls(&s.m, b, name), [read, shift, loads[0]]);
+        assert_eq!(
+            s.m.int_k(s.m.call_args(loads[0], name).unwrap()[4]),
+            Some((8, 7))
+        );
     }
 
     #[test]
