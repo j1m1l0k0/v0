@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
 import {
   advancedEngineFields,
@@ -790,13 +791,21 @@ function updateShaderDrawer(): void {
   const cElapsed = el('shader-c-elapsed')
   const cancelBtn = el<HTMLButtonElement>('shader-cancel')
 
-  if (msgEl) msgEl.textContent = process.message || 'Preparing shaders…'
-  if (cancelBtn) cancelBtn.disabled = stopping
-
   const done = process.done ?? shaderStats.translated
   const total = process.total ?? shaderStats.total
   const hasDeterminate = done != null && total != null && total > 0
   const pct = hasDeterminate ? Math.min(100, Math.round((Math.min(done, total) / total) * 100)) : null
+
+  if (msgEl) {
+    if (hasDeterminate) {
+      msgEl.textContent = `Translating shaders · ${done.toLocaleString()} / ${total.toLocaleString()}`
+    } else if (!process.message || /^preparing shaders$/i.test(process.message.trim()) || /^starting/i.test(process.message.trim())) {
+      msgEl.textContent = 'Scanning game shader archives (~1–2 min on first pass)…'
+    } else {
+      msgEl.textContent = process.message
+    }
+  }
+  if (cancelBtn) cancelBtn.disabled = stopping
 
   if (pctEl) pctEl.textContent = pct != null ? `${pct}%` : '…'
   if (track && fill) {
@@ -1918,7 +1927,7 @@ function drawPaletteDrawer(): void {
 
   body.innerHTML = `
     <div>
-      <div class="drawer-section-label">Monochrome Presets</div>
+      <div class="drawer-section-label">Color Presets</div>
       <div class="preset-list">${presetsHtml}</div>
     </div>
     <div>
@@ -1935,7 +1944,7 @@ function drawPaletteDrawer(): void {
 
   if (resetBtn) {
     resetBtn.textContent = custom ? 'Reset Overrides' : 'Reset Default'
-    resetBtn.disabled = !custom && activePreset === 'obsidian'
+    resetBtn.disabled = !custom && activePreset === 'ember'
   }
 }
 
@@ -1979,7 +1988,7 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
   const resetBtn = el<HTMLButtonElement>('palette-reset-btn')
   if (resetBtn) {
     resetBtn.textContent = custom ? 'Reset Overrides' : 'Reset Default'
-    resetBtn.disabled = !custom && activePreset === 'obsidian'
+    resetBtn.disabled = !custom && activePreset === 'ember'
   }
 
   scheduleColorSave()
@@ -2473,10 +2482,20 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'close-palette':
       setPaletteOpen(false)
       break
+    case 'win-min':
+      await getCurrentWindow().minimize()
+      break
+    case 'win-max':
+      await getCurrentWindow().toggleMaximize()
+      await syncWindowMaxState()
+      break
+    case 'win-close':
+      await getCurrentWindow().close()
+      break
     case 'palette-reset': {
       const activePreset = detectActivePreset(config.theme)
       const custom = hasCustomTokenOverrides(config.theme)
-      config.theme = custom ? buildThemeForPreset(activePreset) : buildThemeForPreset('obsidian')
+      config.theme = custom ? buildThemeForPreset(activePreset) : buildThemeForPreset('ember')
       applyThemeToDocument(config.theme)
       drawPaletteDrawer()
       updatePaletteTrigger()
@@ -2797,67 +2816,91 @@ function wireEvents(): void {
  * Shell Bootstrap
  * ============================================================================ */
 
+async function syncWindowMaxState(): Promise<void> {
+  try {
+    const maximized = await getCurrentWindow().isMaximized()
+    const frame = el('app-frame')
+    if (frame) frame.classList.toggle('is-maximized', maximized)
+    const btn = el<HTMLButtonElement>('win-max-btn')
+    if (btn) {
+      btn.innerHTML = maximized ? icons.winRestore : icons.winMax
+      btn.setAttribute('aria-label', maximized ? 'Restore window' : 'Maximize window')
+      btn.title = maximized ? 'Restore' : 'Maximize'
+    }
+  } catch {
+    // Ignore when running outside Tauri window context
+  }
+}
+
 function mountShell(): void {
   app.innerHTML = `
-    <div class="shell">
-      <aside class="rail" aria-label="Launcher navigation">
-        <div class="rail-brand">
-          <span class="brand-icon">${icons.brand}</span>
-          <div class="brand-text">
-            <span class="brand-name">LARP</span>
-            <span class="brand-tag">60 FPS</span>
-          </div>
+    <div class="app-frame" id="app-frame">
+      <div class="titlebar" data-tauri-drag-region>
+        <div class="titlebar-brand" data-tauri-drag-region>
+          <span class="titlebar-mark" aria-hidden="true">${icons.brand}</span>
+          <span class="titlebar-name" data-tauri-drag-region>LARP</span>
+          <span class="titlebar-pill" data-tauri-drag-region>60 FPS</span>
         </div>
-        <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="Primary views">
-          ${TABS.map(
-            item => `
-            <button type="button" class="nav-item" id="tab-${item.id}" role="tab"
-              data-tab="${item.id}" aria-controls="pane" aria-selected="${item.id === tab}">
-              ${item.icon}
-              <span class="nav-label">${item.label}</span>
-              <span class="nav-meta">
-                ${item.id === 'Runtimes' ? '<span class="nav-pill" id="nav-badge-runtimes" hidden>0</span>' : ''}
-                ${item.id === 'Console' ? '<span class="dot live" id="nav-dot-console" hidden></span>' : ''}
-              </span>
-            </button>`,
-          ).join('')}
-        </nav>
-        <div class="rail-footer">
-          <button type="button" class="rail-status-btn" data-action="rail-status" title="Inspect current status">
-            <span class="dot" id="rail-status-dot"></span>
-            <span class="rail-status-text" id="rail-status-text">Initializing…</span>
-          </button>
+        <div class="win-controls" aria-label="Window controls">
+          <button type="button" class="win-btn" data-action="win-min" title="Minimize" aria-label="Minimize window">${icons.winMin}</button>
+          <button type="button" class="win-btn" id="win-max-btn" data-action="win-max" title="Maximize" aria-label="Maximize window">${icons.winMax}</button>
+          <button type="button" class="win-btn close" data-action="win-close" title="Close" aria-label="Close window">${icons.winClose}</button>
         </div>
-      </aside>
+      </div>
 
-      <div class="workspace">
-        <header class="topbar">
-          <div class="topbar-left">
-            <h1 class="topbar-title" id="topbar-title">Play</h1>
-            <span class="topbar-meta" id="topbar-meta"></span>
+      <div class="shell">
+        <aside class="rail" aria-label="Launcher navigation">
+          <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="Primary views">
+            ${TABS.map(
+              item => `
+              <button type="button" class="nav-item" id="tab-${item.id}" role="tab"
+                data-tab="${item.id}" aria-controls="pane" aria-selected="${item.id === tab}">
+                ${item.icon}
+                <span class="nav-label">${item.label}</span>
+                <span class="nav-meta">
+                  ${item.id === 'Runtimes' ? '<span class="nav-pill" id="nav-badge-runtimes" hidden>0</span>' : ''}
+                  ${item.id === 'Console' ? '<span class="dot live" id="nav-dot-console" hidden></span>' : ''}
+                </span>
+              </button>`,
+            ).join('')}
+          </nav>
+          <div class="rail-footer">
+            <button type="button" class="rail-status-btn" data-action="rail-status" title="Inspect current status">
+              <span class="dot" id="rail-status-dot"></span>
+              <span class="rail-status-text" id="rail-status-text">Initializing…</span>
+            </button>
           </div>
-          <div class="topbar-right">
-            <button type="button" class="live-chip" id="topbar-live-chip" data-action="rail-status" hidden>
-              <span class="dot live"></span>
-              <span class="live-chip-label" id="topbar-live-label"></span>
-            </button>
-            <button type="button" class="palette-trigger" id="palette-trigger"
-              data-action="open-palette" aria-haspopup="dialog" aria-expanded="false" aria-controls="palette-drawer">
-              <span class="swatch-trio" id="palette-trigger-swatches" aria-hidden="true"></span>
-              <span id="palette-trigger-name">Obsidian</span>
-            </button>
-            <button type="button" class="btn primary sm" id="topbar-launch" data-action="topbar-launch" hidden>
-              ${icons.play}<span>Play</span>
-            </button>
-          </div>
-        </header>
+        </aside>
 
-        <main class="canvas" id="canvas">
-          <div class="canvas-inner">
-            <div class="notice" id="notice" role="status" hidden></div>
-            <div id="pane" role="tabpanel"></div>
-          </div>
-        </main>
+        <div class="workspace">
+          <header class="topbar">
+            <div class="topbar-left">
+              <h1 class="topbar-title" id="topbar-title">Play</h1>
+              <span class="topbar-meta" id="topbar-meta"></span>
+            </div>
+            <div class="topbar-right">
+              <button type="button" class="live-chip" id="topbar-live-chip" data-action="rail-status" hidden>
+                <span class="dot live"></span>
+                <span class="live-chip-label" id="topbar-live-label"></span>
+              </button>
+              <button type="button" class="palette-trigger" id="palette-trigger"
+                data-action="open-palette" aria-haspopup="dialog" aria-expanded="false" aria-controls="palette-drawer">
+                <span class="swatch-trio" id="palette-trigger-swatches" aria-hidden="true"></span>
+                <span id="palette-trigger-name">Ember</span>
+              </button>
+              <button type="button" class="btn primary sm" id="topbar-launch" data-action="topbar-launch" hidden>
+                ${icons.play}<span>Play</span>
+              </button>
+            </div>
+          </header>
+
+          <main class="canvas" id="canvas">
+            <div class="canvas-inner">
+              <div class="notice" id="notice" role="status" hidden></div>
+              <div id="pane" role="tabpanel"></div>
+            </div>
+          </main>
+        </div>
       </div>
     </div>
 
@@ -2925,6 +2968,10 @@ async function main(): Promise<void> {
   applyThemeToDocument(config.theme)
   wireEvents()
   renderPane()
+  void syncWindowMaxState()
+  window.addEventListener('resize', () => {
+    void syncWindowMaxState()
+  })
 
   if (boot.notice) {
     setNotice(boot.notice + '\n' + boot.configPath, true)

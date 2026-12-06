@@ -91,7 +91,7 @@ pub struct Theme {
 impl Default for Theme {
     fn default() -> Self {
         Self {
-            preset: "obsidian".into(),
+            preset: "ember".into(),
             colors: Default::default(),
         }
     }
@@ -231,7 +231,7 @@ impl Config {
         ensure!(
             matches!(
                 self.theme.preset.as_str(),
-                "obsidian" | "paper" | "zinc" | "chalk"
+                "ember" | "obsidian" | "paper" | "zinc" | "chalk"
             ),
             "Unknown theme"
         );
