@@ -328,11 +328,12 @@ pub(crate) struct State {
     targets_noted: Option<((u64, u64), u32)>,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
+    /// The topology last sent to the host, if the title set one.
+    host_topology: Option<u32>,
     /// What the title set that goes straight onto the host list, kept for
     /// the host list that continues this one after a cut ([`State::replay`]):
-    /// whether a topology was set, the render target and depth handles, the
-    /// viewports, the scissors, the blend factor and the stencil reference.
-    topology_set: bool,
+    /// the render target and depth handles, viewports, scissors, blend
+    /// factor and stencil reference.
     target_handles: Vec<u64>,
     depth_handle: u64,
     targets_set: bool,
@@ -708,26 +709,35 @@ struct Scratch {
     constants: Vec<u32>,
     /// [`State::set_targets`]: the host's render target views.
     rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
-    /// [`State::table_lists`]: the words of the stage's own lists, where
-    /// the stage reads each table's list, and the entries one table
-    /// selects.
+    tables: TableScratch,
+}
+
+/// Temporary data for the tables of one shader stage.
+#[derive(Default)]
+struct TableScratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    twins: Vec<(u32, View, View)>,
+    viewed: Vec<(u32, ResourceType)>,
+    kinds: Vec<Option<ResourceType>>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, tables } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
         constants.reuse();
         rtvs.reuse();
-        words.reuse();
-        starts.reuse();
-        selected.reuse();
+        tables.words.reuse();
+        tables.starts.reuse();
+        tables.selected.reuse();
+        tables.twins.reuse();
+        tables.viewed.reuse();
+        tables.kinds.reuse();
     }
 }
 
@@ -739,9 +749,8 @@ impl Scratch {
 struct UploadBlock {
     start: u64,
     len: u64,
-    /// The block's bytes in the host list's upload memory: the buffer, the
-    /// offset there and the host GPU address. Made at the first bind, and
-    /// again after a cut (the part before keeps its own memory).
+    /// The upload buffer, offset and GPU address, made at the first bind
+    /// and again after a cut. The buffer is also used by draw capture.
     copy: Option<(ID3D12Resource, u64, u64)>,
 }
 
@@ -1987,7 +1996,7 @@ impl State {
             depth_state,
             targets_noted,
             topology,
-            topology_set,
+            host_topology,
             target_handles,
             depth_handle,
             targets_set,
@@ -2044,7 +2053,7 @@ impl State {
         *depth_state = 0;
         *targets_noted = None;
         *topology = 0;
-        *topology_set = false;
+        *host_topology = None;
         target_handles.reuse();
         *depth_handle = 0;
         *targets_set = false;
@@ -2103,32 +2112,29 @@ impl State {
     }
 
     /// For a root view at `address` inside a block the list handed out:
-    /// the buffer of `list`'s upload memory that holds the block's bytes,
-    /// the offset of `address` there, its host GPU address and the bytes
-    /// of the block from there on. The bytes are filled when the list is
-    /// submitted, once per block and host list.
-    fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
+    /// the address's offset and GPU address in the host list's upload
+    /// memory. The list fills the bytes at submission, once per block.
+    fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(u64, u64)> {
         let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
         if block.copy.is_none() {
             let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
             list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
             block.copy = Some((buffer.to_owned(), offset, gpu));
         }
-        let (buffer, offset, gpu) = block.copy.as_ref()?;
+        let (_, offset, gpu) = block.copy.as_ref()?;
         let into = address - block.start;
         #[cfg(feature = "diagnostics")]
         {
             UPLOAD_VIEWS[0].fetch_add(1, Ordering::Relaxed);
             UPLOAD_VIEWS[1].fetch_add(block.len - into, Ordering::Relaxed);
         }
-        Some((buffer.clone(), offset + into, gpu + into, block.len - into))
+        Some((offset + into, gpu + into))
     }
 
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         self.topology = topology;
-        self.topology_set = true;
         let host = match topology {
             RECTANGLES => 4,
             TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
@@ -2137,6 +2143,10 @@ impl State {
             }
             t => t,
         };
+        if self.host_topology == Some(host) {
+            return;
+        }
+        self.host_topology = Some(host);
         // SAFETY: an open list.
         unsafe {
             list.list
@@ -2523,7 +2533,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
-        if self.topology_set {
+        if self.host_topology.take().is_some() {
             self.set_topology(list, self.topology);
         }
         if self.targets_set {
@@ -2538,8 +2548,7 @@ impl State {
             crate::draw::viewports(list, &self.viewports);
         }
         if !self.scissors.is_empty() {
-            let rects = std::mem::take(&mut self.scissors);
-            self.set_scissors(list, &rects);
+            crate::draw::scissors(list, &self.scissors);
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
@@ -2904,16 +2913,20 @@ impl State {
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
-            let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
+            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+            let mut count = 0;
+            for heap in self
                 .heaps
                 .iter()
                 .filter(|&&h| h != 0)
                 .filter_map(|&h| crate::descriptor::heap(h as This).host())
-                .map(|h| Some(h.heap.clone()))
-                .collect();
-            heaps.iter().flatten().for_each(|h| list.keep(h));
+            {
+                list.keep(&heap.heap);
+                heaps[count] = Some(heap.heap.clone());
+                count += 1;
+            }
             // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps) };
+            unsafe { l.SetDescriptorHeaps(&heaps[..count]) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
@@ -2929,6 +2942,8 @@ impl State {
             }
             self.host_roots[usize::from(compute)] = root;
             self.sent.begin(compute);
+            // Root signatures shared by consecutive PSOs are already held.
+            list.keep(&p.root);
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -2939,7 +2954,6 @@ impl State {
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
             list.keep(&p.pso);
-            list.keep(&p.root);
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -2993,6 +3007,7 @@ impl State {
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
+                self.scratch.made = made;
                 once!(
                     "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory or \
                      no free slot)"
@@ -3009,6 +3024,7 @@ impl State {
                 // CPU).
                 let writes = writes && t.stores_by_address;
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
+                    self.scratch.made = made;
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
                     return false;
                 };
@@ -3131,7 +3147,7 @@ impl State {
                     // out: the block's bytes (on 256 bytes of it only).
                     let block = self
                         .upload_view(list, address)
-                        .map(|(_, _, gpu, _)| gpu)
+                        .map(|(_, gpu)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
                     let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
                         continue;
@@ -3309,7 +3325,7 @@ impl State {
             return None;
         }
         let (gpu, offset) = if self.in_upload_block(address) {
-            let Some((_, offset, gpu, _)) = self.upload_view(list, address) else {
+            let Some((offset, gpu)) = self.upload_view(list, address) else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
                 return None;
@@ -4794,16 +4810,13 @@ impl State {
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
-        let mut words = std::mem::take(&mut self.scratch.words);
-        let mut starts = std::mem::take(&mut self.scratch.starts);
-        let mut selected = std::mem::take(&mut self.scratch.selected);
-        words.clear();
-        starts.clear();
-        let lists = (&mut words, &mut starts, &mut selected);
-        let handle = self.stage_lists(list, t, plan, compute, made, lists);
-        self.scratch.words = words;
-        self.scratch.starts = starts;
-        self.scratch.selected = selected;
+        let mut scratch = std::mem::take(&mut self.scratch.tables);
+        scratch.words.clear();
+        scratch.starts.clear();
+        let handle = self.stage_lists(list, t, plan, compute, made, &mut scratch);
+        // The views are needed only while making this stage's lists.
+        scratch.twins.clear();
+        self.scratch.tables = scratch;
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
@@ -4834,10 +4847,11 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
-        (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
+        scratch: &mut TableScratch,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
+        let TableScratch { words, starts, selected, twins, viewed, kinds } = scratch;
         let Some(heap) = (match self.heaps[0] {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
@@ -4939,25 +4953,22 @@ impl State {
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
-            let twins = if table_plan.half_dwords.is_empty() {
-                Vec::new()
-            } else {
-                half_twins(heap, &self.live, table, &table_plan.half_dwords)
-            };
+            twins.clear();
+            half_twins(heap, &self.live, table, &table_plan.half_dwords, twins);
             let built = self.built_ref(compute, at);
             let len = built.words.len();
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
-                .iter()
-                .filter(|&&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(k)
-                })
-                .filter_map(|&k| Some((k, entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+            viewed.clear();
+            viewed.extend(built.bytes.iter().filter_map(|&k| {
+                let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                if !(table_plan.every_slot || slot) || !reads.has(k) {
+                    return None;
+                }
+                let entry = usize::from(*built.at.get(k as usize)?).checked_sub(1)?;
+                Some((k, entry_kind(*built.entries.get(entry)?)))
+            }));
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -4977,14 +4988,14 @@ impl State {
                 // entry as. A place the layout does not name has no twin:
                 // the title wrote no record there, and it reads the null
                 // slot as in the table's list.
-                let kinds: Vec<Option<ResourceType>> = twins
-                    .iter()
-                    .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e)))
-                    .collect();
+                kinds.clear();
+                kinds.extend(twins.iter().map(|(k, ..)| {
+                    built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).copied().map(entry_kind)
+                }));
                 if !twins.is_empty() {
                     crate::halves::add(crate::halves::N::Fresh, 1);
                 }
-                for ((k, view, twin), kind) in twins.iter().zip(kinds) {
+                for ((k, view, twin), &kind) in twins.iter().zip(kinds.iter()) {
                     let Some(kind) = kind else {
                         continue;
                     };
@@ -4996,7 +5007,7 @@ impl State {
                 if table_plan.every_slot {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
-                for (k, kind) in viewed {
+                for &(k, kind) in viewed.iter() {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
@@ -6597,8 +6608,8 @@ fn half_twins(
     live: &crate::descriptor::stage::Live,
     table: u64,
     halves: &[u32],
-) -> Vec<(u32, View, View)> {
-    let mut twins = Vec::new();
+    twins: &mut Vec<(u32, View, View)>,
+) {
     for &dword in halves {
         let k = dword / 8;
         let handle = table + u64::from(k) * 32;
@@ -6619,7 +6630,6 @@ fn half_twins(
             twins.push((k, view, twin));
         }
     }
-    twins
 }
 
 /// The kind a list's entry is made readable as: its class in the table's
