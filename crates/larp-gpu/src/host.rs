@@ -477,6 +477,7 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
+    crate::heaps::trim_idle_card_spare();
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -1733,6 +1734,7 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 pub(crate) enum SubmissionTail<'a> {
     Title(&'a HostList),
     CopyBack(&'a HostList, &'a ID3D12GraphicsCommandList),
+    Prelude(Small),
 }
 
 impl SubmissionTail<'_> {
@@ -1740,28 +1742,38 @@ impl SubmissionTail<'_> {
         match self {
             Self::Title(title) => &title.list,
             Self::CopyBack(_, list) => list,
+            Self::Prelude((_, list)) => list,
         }
     }
 
     pub(crate) fn mark(&self, name: &'static str) {
         match self {
             Self::Title(title) => crate::cardzones::own(title, name),
-            Self::CopyBack(_, list) => crate::cardzones::layer(list, false, name),
+            Self::CopyBack(..) | Self::Prelude(..) => crate::cardzones::layer(self.list(), false, name),
         }
     }
 
     pub(crate) fn finish_mark(&self) {
-        if let Self::CopyBack(_, list) = self {
-            crate::cardzones::layer_close(list);
+        if !matches!(self, Self::Title(_)) {
+            crate::cardzones::layer_close(self.list());
         }
     }
 
-    fn close(self, lists: &mut Vec<Option<ID3D12CommandList>>) {
+    fn close(self, number: u64, lists: &mut Vec<Option<ID3D12CommandList>>) {
         match self {
             Self::Title(title) => title.finish_pending_close(),
             Self::CopyBack(owner, list) => {
                 owner.close_behind(list);
                 lists.push(Some((*list).clone().into()));
+            }
+            Self::Prelude(small) => {
+                // SAFETY: this thread owns the open list and its allocator lease.
+                let closed = unsafe { small.1.Close() }.and_then(|()| small.1.cast());
+                match closed {
+                    Ok(list) => lists.push(Some(list)),
+                    Err(e) => fail(format_args!("the submission prelude did not close ({e})")),
+                }
+                keep_small(number, small, Vec::new());
             }
         }
     }
@@ -6092,35 +6104,30 @@ impl Host {
         tail: Option<&HostList>,
         lists: &mut Vec<Option<ID3D12CommandList>>,
     ) -> bool {
-        let tail = match (tail, prelude.is_empty()) {
-            (_, true) => return false,
-            (Some(title), false) => {
-                let name = if matches!(prelude.as_slice(), [PreludeWork::TitleBarriers(_)]) {
-                    "layer: title's barriers"
-                } else {
-                    "layer: submission maintenance"
-                };
-                // One mark for the entire appended sequence. The title's
-                // timestamp heap retains its usual capacity check.
-                crate::cardzones::own(title, name);
-                Self::record_prelude(&title.list, prelude, Some(&title.list7));
-                return false;
-            }
-            (None, false) => self.small_list(),
-        };
-        let Some(small) = tail else {
+        if prelude.is_empty() {
+            return false;
+        }
+        if let Some(title) = tail {
+            let name = if matches!(prelude.as_slice(), [PreludeWork::TitleBarriers(_)]) {
+                "layer: title's barriers"
+            } else {
+                "layer: submission maintenance"
+            };
+            // One mark for the entire appended sequence.
+            crate::cardzones::own(title, name);
+            Self::record_prelude(&title.list, prelude, Some(&title.list7));
+            return false;
+        }
+        self.open_prelude(prelude).close(number, lists);
+        true
+    }
+
+    fn open_prelude(&self, prelude: &mut Vec<PreludeWork<CardFill>>) -> SubmissionTail<'static> {
+        let Some(small) = self.small_list() else {
             fail(format_args!("no host list for the submission prelude"));
         };
-        let list = &small.1;
-        Self::record_prelude(list, prelude, None);
-        // SAFETY: this thread owns the open list and its allocator lease.
-        let closed = unsafe { list.Close() }.and_then(|()| list.cast());
-        match closed {
-            Ok(list) => lists.push(Some(list)),
-            Err(e) => fail(format_args!("the submission prelude did not close ({e})")),
-        }
-        keep_small(number, small, Vec::new());
-        true
+        Self::record_prelude(&small.1, prelude, None);
+        SubmissionTail::Prelude(small)
     }
 
     fn record_prelude(
@@ -8977,12 +8984,18 @@ impl Host {
                 ends.push(lists.len());
             }
         }
-        self.flush_prelude(this_submission, &mut prelude, title_tail, &mut lists);
+        let mut tail = if share_trailing_prelude(title_tail.is_some(), !prelude.is_empty(), late && fold_barriers) {
+            // This maintenance follows the last fence mark. Copy-backs and
+            // compares can use its open recording in the same fence group.
+            Some(self.open_prelude(&mut prelude))
+        } else {
+            self.flush_prelude(this_submission, &mut prelude, title_tail, &mut lists);
+            title_tail.map(SubmissionTail::Title)
+        };
         crate::cardzones::layers_before(runs.len(), queue);
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
-        let mut tail = title_tail.map(SubmissionTail::Title);
         if !own {
             crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
         }
@@ -9065,7 +9078,7 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let card = self.card_before(runs, flown, tail.as_ref());
         if let Some(tail) = tail {
-            tail.close(&mut lists);
+            tail.close(this_submission, &mut lists);
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
@@ -10112,7 +10125,7 @@ impl HostList {
         );
         if let Some(sync) = sync
             && self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED
-            && *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) == Some(sync)
+            && self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|old| old.covers(sync))
         {
             return false;
         }
@@ -10124,6 +10137,11 @@ impl HostList {
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
+        let sub = if sync.is_some_and(|range| range.is_whole(depth.shape())) {
+            crate::barriers::WHOLE
+        } else {
+            sub
+        };
         let copied = record_twin_copy(&self.list, depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
         if copied && sync.is_some() {
@@ -13708,6 +13726,10 @@ fn can_append_prelude(unique: bool, write_mark: bool, separate: bool) -> bool {
     unique && !write_mark && !separate
 }
 
+fn share_trailing_prelude(has_title_tail: bool, has_prelude: bool, enabled: bool) -> bool {
+    enabled && has_prelude && !has_title_tail
+}
+
 #[inline(always)]
 fn work_after_command(work: u8, preserves_twin: impl FnOnce() -> bool) -> u8 {
     if work == GPU_TWIN_SYNCED && preserves_twin() { GPU_TWIN_SYNCED } else { GPU_COMMANDS }
@@ -13717,22 +13739,52 @@ fn work_after_command(work: u8, preserves_twin: impl FnOnce() -> bool) -> u8 {
 struct TwinSync {
     depth: usize,
     colour: usize,
-    sub: [u32; 6],
+    mips: [u32; 2],
+    slices: [u32; 2],
 }
 
 impl TwinSync {
     fn for_copy(depth: usize, colour: usize, sub: [u32; 6], shape: [u32; 3], has_plane_pass: bool) -> Option<Self> {
-        // A draw that restores depth alongside the colour copy makes the
-        // pair's contents depend on the plane pass too.
-        if has_plane_pass {
+        // Where there is also a depth plane pass, equality of the copied
+        // stencil plane says nothing about the depth plane.
+        let [mips, slices, planes] = shape;
+        if has_plane_pass || mips == 0 || slices == 0 {
             return None;
         }
-        let sub = if shape == [1, 1, 1] && (sub == [0; 6] || sub == [0, 1, 0, 1, 0, 1]) {
-            crate::barriers::WHOLE
+        let [first_mip, mip_count, first_slice, slice_count, first_plane, plane_count] = sub;
+        let (mips, slices) = if sub == crate::barriers::WHOLE {
+            ([0, mips], [0, slices])
+        } else if planes != 1 {
+            return None;
+        } else if mip_count == 0 {
+            // With NumMipLevels zero, the first field is a flat index.
+            let (mip, slice) = (first_mip % mips, first_mip / mips);
+            if slice >= slices {
+                return None;
+            }
+            ([mip, mip + 1], [slice, slice + 1])
         } else {
-            sub
+            let end_mip = first_mip.checked_add(mip_count)?;
+            let end_slice = first_slice.checked_add(slice_count)?;
+            if end_mip > mips || end_slice > slices || slice_count == 0 || first_plane != 0 || plane_count != 1 {
+                return None;
+            }
+            ([first_mip, end_mip], [first_slice, end_slice])
         };
-        Some(Self { depth, colour, sub })
+        Some(Self { depth, colour, mips, slices })
+    }
+
+    fn covers(self, next: Self) -> bool {
+        self.depth == next.depth
+            && self.colour == next.colour
+            && self.mips[0] <= next.mips[0]
+            && next.mips[1] <= self.mips[1]
+            && self.slices[0] <= next.slices[0]
+            && next.slices[1] <= self.slices[1]
+    }
+
+    fn is_whole(self, [mips, slices, planes]: [u32; 3]) -> bool {
+        planes == 1 && self.mips == [0, mips] && self.slices == [0, slices]
     }
 }
 
@@ -13823,19 +13875,38 @@ mod group_plan_tests {
     }
 
     #[test]
-    fn a_twin_copy_only_covers_the_same_pair_and_region() {
+    fn a_trailing_prelude_can_take_copybacks_when_no_title_tail_is_open() {
+        assert!(share_trailing_prelude(false, true, true));
+        assert!(!share_trailing_prelude(true, true, true));
+        assert!(!share_trailing_prelude(false, false, true));
+        assert!(!share_trailing_prelude(false, true, false));
+    }
+
+    #[test]
+    fn a_twin_copy_covers_only_contained_subresources_of_the_same_pair() {
         let whole = crate::barriers::WHOLE;
-        let partial = [0; 6];
-        let shape = [2, 1, 1];
-        let sync = TwinSync::for_copy(1, 2, partial, shape, false);
-        assert!(sync.is_some());
-        assert_eq!(sync, TwinSync::for_copy(1, 2, partial, shape, false));
-        assert_ne!(sync, TwinSync::for_copy(3, 2, partial, shape, false));
-        assert_ne!(sync, TwinSync::for_copy(1, 3, partial, shape, false));
-        assert_ne!(sync, TwinSync::for_copy(1, 2, whole, shape, false));
+        let shape = [3, 4, 1];
+        let region = [1, 2, 1, 2, 0, 1];
+        let flat = [5, 0, 0, 0, 0, 0];
+        let pair = |sub| TwinSync::for_copy(1, 2, sub, shape, false).unwrap();
+        let synced = pair(region);
+        assert!(pair([0, 3, 0, 4, 0, 1]).is_whole(shape));
+        assert!(!synced.is_whole(shape));
+        assert!(!pair(whole).is_whole([3, 4, 2]));
+        assert!(pair(whole).covers(synced));
+        assert!(synced.covers(pair(flat)));
+        assert_eq!(pair(flat), pair([2, 1, 1, 1, 0, 1]));
+        assert!(!synced.covers(pair([2, 1, 1, 3, 0, 1])));
+        assert!(!synced.covers(pair([0, 1, 1, 1, 0, 1])));
+        assert!(!synced.covers(pair(whole)));
+        assert!(!synced.covers(TwinSync::for_copy(3, 2, flat, shape, false).unwrap()));
+        assert!(!synced.covers(TwinSync::for_copy(1, 3, flat, shape, false).unwrap()));
         assert!(TwinSync::for_copy(1, 2, whole, shape, true).is_none());
+        assert!(TwinSync::for_copy(1, 2, flat, [3, 4, 2], false).is_none());
+        assert!(TwinSync::for_copy(1, 2, [12, 0, 0, 0, 0, 0], shape, false).is_none());
+        assert!(TwinSync::for_copy(1, 2, [0, 1, 0, 1, 1, 1], shape, false).is_none());
         let one = |sub| TwinSync::for_copy(1, 2, sub, [1, 1, 1], false);
-        assert_eq!(one(whole), one(partial));
+        assert_eq!(one(whole), one([0; 6]));
         assert_eq!(one(whole), one([0, 1, 0, 1, 0, 1]));
     }
 
