@@ -329,7 +329,7 @@ impl Runner {
             if let Some(child) = active.child.as_mut()
                 && child.try_wait()?.is_none()
             {
-                child.kill().context("Stopping larp.exe")?;
+                child.kill().context("Stopping vodka.exe")?;
             }
         }
         Ok(())
@@ -467,7 +467,7 @@ impl Runner {
     fn execute(&self, mut command: Command, output: &mut Output) -> Result<RunReport> {
         let mut active = self.active.lock().unwrap();
         ensure!(!active.cancelled, "Operation canceled");
-        let mut child = command.spawn().context("Starting larp.exe")?;
+        let mut child = command.spawn().context("Starting vodka.exe")?;
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         active.child = Some(child);

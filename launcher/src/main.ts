@@ -58,6 +58,8 @@ import type {
   ShaderStats,
   StoredLogLine,
   Tab,
+  UpdateInfo,
+  UpdateProgress,
   Values,
 } from './types'
 import './theme.css'
@@ -108,6 +110,11 @@ let stopping = false
 let runtimeBusy = false
 let runtimeLoading = false
 let runtimeProgress: RuntimeProgress | undefined
+let updateInfo: UpdateInfo | undefined
+let updateChecking = false
+let updateInstalling = false
+let updateProgress: UpdateProgress | undefined
+let updateDismissed = false
 let packages: Package[] = []
 let runtimesChecked = false
 let runtimeRequest = 0
@@ -589,6 +596,9 @@ function updateChrome(): void {
     } else if (starting) {
       statusDot.classList.add('live')
       statusText.textContent = 'Starting…'
+    } else if (updateInstalling) {
+      statusDot.classList.add('live')
+      statusText.textContent = 'Updating…'
     } else if (runtimeBusy) {
       statusDot.classList.add('live')
       statusText.textContent = 'Installing…'
@@ -618,21 +628,22 @@ function updateChrome(): void {
     quickLaunch.innerHTML = isRunning
       ? `${icons.stop}<span>${process?.kind === 'play' ? 'Stop' : 'Cancel'}</span>`
       : `${icons.play}<span>${starting ? 'Starting…' : 'Play'}</span>`
-    quickLaunch.disabled = stopping || starting || runtimeBusy || (!isRunning && !ready)
+    quickLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
   }
 
   updateHeroButtons()
   updateShaderDrawer()
   updateSyncPill()
+  drawUpdateUi()
 
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
-    btn.disabled = isBusyProcess() || runtimeBusy || !config.paths.larpExe
+    btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
-    btn.disabled = isBusyProcess() || runtimeBusy || btn.dataset.unavailable === 'true'
+    btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || btn.dataset.unavailable === 'true'
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="install-dlss-fg"]')) {
-    btn.disabled = isBusyProcess() || runtimeBusy || !config.paths.larpExe
+    btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
   }
 }
 
@@ -748,7 +759,7 @@ function updateHeroButtons(): void {
     playBtn.disabled = stopping
   } else {
     playBtn.innerHTML = `${icons.play}<span>${starting ? 'Starting…' : 'Play'}</span>`
-    playBtn.disabled = starting || runtimeBusy || !ready
+    playBtn.disabled = starting || runtimeBusy || updateInstalling || !ready
   }
 
   updateHeroLiveReadout()
@@ -839,7 +850,7 @@ function renderFirstRunSetup(): string {
     <section class="card onboarding-card" aria-label="First-time setup">
       <div class="onboarding-head">
         <h2>Ready to set up</h2>
-        <p>Point the launcher at your game folder and <code>larp.exe</code>. Everything else is configured automatically.</p>
+        <p>Point the launcher at your game folder and <code>vodka.exe</code>. Everything else is configured automatically.</p>
       </div>
       <ol class="setup-steps">
         <li class="setup-step ${step1Done ? 'done' : 'now'}">
@@ -857,7 +868,7 @@ function renderFirstRunSetup(): string {
         <li class="setup-step ${step2Done ? 'done' : step1Done ? 'now' : ''}">
           <span class="step-num">${step2Done ? icons.check : '2'}</span>
           <div class="step-copy">
-            <strong>Locate larp.exe</strong>
+            <strong>Locate vodka.exe</strong>
             <small class="${pathStates.larpExe.state === 'error' ? 'bad' : ''}">${esc(
               step2Done ? config.paths.larpExe : pathStates.larpExe.state === 'error' ? pathStates.larpExe.detail : 'Found automatically when placed beside the launcher',
             )}</small>
@@ -1650,7 +1661,7 @@ function renderRuntimes(): string {
             </article>`
         })
         .join('')
-    : `<div class="empty-state">${runtimeLoading ? 'Verifying local runtime SHA-256 digests…' : 'Configure larp.exe first to inspect runtimes.'}</div>`
+    : `<div class="empty-state">${runtimeLoading ? 'Verifying local runtime SHA-256 digests…' : 'Configure vodka.exe first to inspect runtimes.'}</div>`
 
   return `
     <div class="runtimes-stack">
@@ -1664,7 +1675,7 @@ function renderRuntimes(): string {
             </span>
           </div>
           <div class="runtimes-dir">
-            <span class="runtimes-dir-text" title="${esc(root || 'Not configured')}">${esc(root || 'Configure larp.exe to set runtime directory')}</span>
+            <span class="runtimes-dir-text" title="${esc(root || 'Not configured')}">${esc(root || 'Configure vodka.exe to set runtime directory')}</span>
             ${root ? `<button type="button" class="btn sm icon-only ghost" data-action="copy-runtime-dir" title="Copy runtime folder path" aria-label="Copy runtime folder path">${icons.copy}</button>` : ''}
           </div>
         </div>
@@ -2602,6 +2613,137 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'open-logs':
       await invoke<void>('open_logs')
       break
+    case 'check-update':
+      await checkForUpdates(true)
+      break
+    case 'install-update':
+      await installUpdate()
+      break
+    case 'dismiss-update':
+      updateDismissed = true
+      drawUpdateUi()
+      break
+  }
+}
+
+/* ============================================================================
+ * Auto-Updater (GitHub Releases)
+ * ============================================================================ */
+
+function drawUpdateUi(): void {
+  const version = boot?.appVersion || '0.2.0'
+  const railBtn = el<HTMLButtonElement>('rail-update-btn')
+  if (railBtn) {
+    railBtn.disabled = updateChecking || updateInstalling
+    railBtn.classList.toggle('has-update', Boolean(updateInfo?.updateAvailable))
+    if (updateInstalling) {
+      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">Updating…</span>`
+    } else if (updateChecking) {
+      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Checking…</span>`
+    } else if (updateInfo?.updateAvailable) {
+      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">Update v${esc(updateInfo.latestVersion)}</span>`
+      railBtn.title = `VODKA v${updateInfo.latestVersion} is available — click to install`
+    } else {
+      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Check updates</span>`
+      railBtn.title = `VODKA v${version} — check GitHub Releases for updates`
+    }
+  }
+
+  const banner = el('update-banner')
+  if (!banner) return
+  const show = updateInstalling || (Boolean(updateInfo?.updateAvailable) && !updateDismissed)
+  banner.hidden = !show
+  if (!show) return
+
+  if (updateInstalling) {
+    const p = updateProgress
+    const msg = p?.message || 'Preparing update…'
+    const hasTotal = p?.total != null && p.total > 0
+    const pct = hasTotal ? Math.min(100, Math.round((p!.bytes / p!.total!) * 100)) : null
+    const detail =
+      p?.stage === 'downloading' && hasTotal
+        ? `${formatBytes(p.bytes)} / ${formatBytes(p.total!)} (${pct}%)`
+        : p?.stage === 'downloading' && p.bytes > 0
+          ? formatBytes(p.bytes)
+          : ''
+    banner.innerHTML = `
+      <div class="update-banner-head">
+        <div class="update-banner-copy">
+          <strong>${esc(msg)}</strong>
+          ${detail ? `<small>${esc(detail)}</small>` : ''}
+        </div>
+      </div>
+      <div class="update-banner-track${pct == null ? ' indeterminate' : ''}">
+        <div class="update-banner-fill" style="width:${pct ?? 35}%"></div>
+      </div>`
+    return
+  }
+
+  if (updateInfo?.updateAvailable) {
+    const sizeText = updateInfo.assetSize ? ` · ${formatBytes(updateInfo.assetSize)}` : ''
+    const busy = isBusyProcess() || runtimeBusy
+    banner.innerHTML = `
+      <div class="update-banner-head">
+        <div class="update-banner-copy">
+          <strong>VODKA v${esc(updateInfo.latestVersion)} is available</strong>
+          <small>Installed v${esc(updateInfo.currentVersion)}${esc(sizeText)} · Verified with SHA-256 from GitHub Releases</small>
+        </div>
+        <div class="update-banner-actions">
+          <button type="button" class="btn sm ghost" data-action="dismiss-update">Later</button>
+          <button type="button" class="btn sm primary" data-action="install-update"${busy ? ' disabled' : ''}>
+            <span>Update &amp; Restart</span>
+          </button>
+        </div>
+      </div>`
+  }
+}
+
+async function checkForUpdates(manual: boolean): Promise<void> {
+  if (updateChecking || updateInstalling) return
+  if (manual && updateInfo?.updateAvailable && updateDismissed) {
+    updateDismissed = false
+    drawUpdateUi()
+    return
+  }
+  updateChecking = true
+  drawUpdateUi()
+  try {
+    const info = await invoke<UpdateInfo>('check_update')
+    updateInfo = info
+    if (info.updateAvailable) {
+      updateDismissed = false
+    } else if (manual) {
+      setNotice(`VODKA v${info.currentVersion} is up to date.`)
+    }
+  } catch (error) {
+    if (manual) setNotice(error, true)
+  } finally {
+    updateChecking = false
+    drawUpdateUi()
+  }
+}
+
+async function installUpdate(): Promise<void> {
+  if (updateInstalling) return
+  if (isBusyProcess()) {
+    setNotice('Stop VODKA before installing an update.', true)
+    return
+  }
+  if (runtimeBusy) {
+    setNotice('Wait for runtime installation to finish before updating.', true)
+    return
+  }
+  updateInstalling = true
+  updateDismissed = false
+  updateProgress = { stage: 'checking', message: 'Starting update…', bytes: 0, total: null }
+  updateChrome()
+  try {
+    await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe })
+  } catch (error) {
+    updateInstalling = false
+    updateProgress = undefined
+    setNotice(error, true)
+    updateChrome()
   }
 }
 
@@ -2875,6 +3017,10 @@ function mountShell(): void {
               <span class="dot" id="rail-status-dot"></span>
               <span class="rail-status-text" id="rail-status-text">Initializing…</span>
             </button>
+            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Check GitHub Releases for updates">
+              <span class="rail-update-ver">v0.2.0</span>
+              <span class="rail-update-label">Check updates</span>
+            </button>
           </div>
         </aside>
 
@@ -2902,6 +3048,7 @@ function mountShell(): void {
 
           <main class="canvas" id="canvas">
             <div class="canvas-inner">
+              <div class="update-banner" id="update-banner" role="region" aria-label="VODKA update" hidden></div>
               <div class="notice" id="notice" role="status" hidden></div>
               <div id="pane" role="tabpanel"></div>
             </div>
@@ -2969,6 +3116,10 @@ async function main(): Promise<void> {
       updateTopbarLiveChip()
       if (tab === 'Runtimes') drawRuntimeProgress()
     }),
+    listen<UpdateProgress>('update-progress', ({ payload }) => {
+      updateProgress = payload
+      drawUpdateUi()
+    }),
   ])
 
   applyThemeToDocument(config.theme)
@@ -2988,6 +3139,10 @@ async function main(): Promise<void> {
   if (config.paths.larpExe) {
     void refreshRuntimes(false)
   }
+  drawUpdateUi()
+  window.setTimeout(() => {
+    void checkForUpdates(false)
+  }, 1200)
 
   void invoke<Hardware>('hardware_info')
     .then(result => {

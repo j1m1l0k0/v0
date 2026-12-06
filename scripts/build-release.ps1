@@ -77,9 +77,9 @@ if (-not $SkipBuild) {
     }
 }
 
-$exe = Join-Path $TargetDir "$targetTriple\release\larp.exe"
+$exe = Join-Path $TargetDir "$targetTriple\release\vodka.exe"
 if ($SkipBuild -and -not (Test-Path -LiteralPath $exe -PathType Leaf)) {
-    $exe = Join-Path $TargetDir 'release\larp.exe'
+    $exe = Join-Path $TargetDir 'release\vodka.exe'
 }
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
     throw "Release executable missing at '$exe'. Run the script without -SkipBuild first."
@@ -124,7 +124,7 @@ $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 
-$rootFiles = @('larp.exe', 'vodka-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
+$rootFiles = @('vodka.exe', 'vodka-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
 $subfolders = @{
     'scripts' = '^get-runtimes\.ps1$'
     'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|NIS-LICENSE)\.txt$'
@@ -160,7 +160,7 @@ try {
     foreach ($folder in $subfolders.Keys) {
         New-Item -ItemType Directory -Path (Join-Path $payload $folder) | Out-Null
     }
-    Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'larp.exe')
+    Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'vodka.exe')
     foreach ($name in @('LICENSE', 'README.md', 'CHANGELOG.md', 'scripts\get-runtimes.ps1')) {
         Copy-Item -LiteralPath (Join-Path $repo $name) -Destination (Join-Path $payload $name)
     }

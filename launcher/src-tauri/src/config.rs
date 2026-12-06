@@ -128,7 +128,14 @@ impl Config {
             .into_iter()
             .flatten()
             .filter(|dir| !dir.as_os_str().is_empty())
-            .flat_map(|dir| [dir.join("larp.exe"), dir.join("bin").join("larp.exe")])
+            .flat_map(|dir| {
+                [
+                    dir.join("vodka.exe"),
+                    dir.join("bin").join("vodka.exe"),
+                    dir.join("larp.exe"),
+                    dir.join("bin").join("larp.exe"),
+                ]
+            })
             .find(|file| file.is_file())
             .unwrap_or_default();
         let bindings = from_env("LARP_MNK_BINDINGS").unwrap_or_else(|| {
@@ -163,8 +170,17 @@ impl Config {
     pub fn load(base: &Path) -> Result<Self> {
         let path = base.join("launcher-config.json");
         match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("Reading {}", path.display())),
+            Ok(bytes) => {
+                let mut config: Self = serde_json::from_slice(&bytes)
+                    .with_context(|| format!("Reading {}", path.display()))?;
+                let beside = env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(Path::to_owned));
+                if migrate_core_exe(&mut config.paths, beside.as_deref()) {
+                    let _ = config.save(base);
+                }
+                Ok(config)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::initial(base)),
             Err(error) => Err(error).with_context(|| format!("Opening {}", path.display())),
         }
@@ -293,7 +309,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                     && path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-                "Select the LARP executable (.exe)"
+                "Select the VODKA executable (vodka.exe)"
             );
         }
         "dataDir" => {
@@ -324,9 +340,51 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
+    let is_legacy_name = paths
+        .larp_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("larp.exe"));
+    if is_legacy_name
+        && let Some(parent) = paths.larp_exe.parent()
+    {
+        let sibling = parent.join("vodka.exe");
+        if sibling.is_file() {
+            paths.larp_exe = sibling;
+            return true;
+        }
+    }
+    if (paths.larp_exe.as_os_str().is_empty() || !paths.larp_exe.is_file())
+        && let Some(dir) = beside
+    {
+        let beside_vodka = dir.join("vodka.exe");
+        if beside_vodka.is_file() {
+            paths.larp_exe = beside_vodka;
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrates_legacy_larp_exe_to_vodka_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("larp.exe");
+        let vodka = dir.path().join("vodka.exe");
+        fs::write(&legacy, b"old").unwrap();
+        fs::write(&vodka, b"new").unwrap();
+        let mut paths = Paths {
+            larp_exe: legacy,
+            ..Paths::default()
+        };
+        assert!(migrate_core_exe(&mut paths, None));
+        assert_eq!(paths.larp_exe, vodka);
+    }
 
     #[test]
     fn config_round_trips_paths_launch_and_palette() {

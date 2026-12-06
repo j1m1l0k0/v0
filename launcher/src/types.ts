@@ -56,11 +56,31 @@ export interface Definition {
 }
 
 export interface Bootstrap {
+  appVersion: string
   config: Config
   configPath: string
   defaultLaunch: LaunchOptions
   definitions: Definition[]
   notice: string | null
+}
+
+export interface UpdateInfo {
+  currentVersion: string
+  latestVersion: string
+  updateAvailable: boolean
+  releaseName: string
+  releaseUrl: string
+  notes: string
+  assetUrl: string | null
+  assetSize: number | null
+  checksumsUrl: string | null
+}
+
+export interface UpdateProgress {
+  stage: string
+  message: string
+  bytes: number
+  total: number | null
 }
 
 export interface Hardware {

@@ -5,6 +5,7 @@ mod hardware;
 mod process;
 mod runtimes;
 mod settings;
+mod updater;
 
 use std::{
     fs,
@@ -35,6 +36,7 @@ fn reply<T>(result: Result<T>) -> Reply<T> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Bootstrap {
+    app_version: String,
     config: Config,
     config_path: PathBuf,
     default_launch: LaunchOptions,
@@ -49,6 +51,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
     Bootstrap {
+        app_version: updater::CURRENT_VERSION.to_owned(),
         config,
         config_path: state.base.join("launcher-config.json"),
         default_launch: LaunchOptions::default(),
@@ -170,6 +173,37 @@ async fn import_runtime(
 }
 
 #[tauri::command]
+async fn check_update() -> Reply<updater::UpdateInfo> {
+    async_runtime::spawn_blocking(|| reply(updater::check()))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn install_update(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+) -> Reply<updater::UpdateInfo> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let _operation = state
+                .operations
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
+            ensure!(
+                !state.runner.busy(),
+                "Stop VODKA before installing an update"
+            );
+            updater::install_and_restart(&app, &state.base, &larp_exe)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
     reply((|| {
         let logs = state.base.join("logs");
@@ -190,6 +224,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            updater::cleanup_old_launcher();
             let user_data = Path::new("F:/UserData");
             let portable = std::env::current_exe()
                 .ok()
@@ -233,6 +268,8 @@ fn main() {
             runtime_status,
             install_runtimes,
             import_runtime,
+            check_update,
+            install_update,
             open_logs,
         ])
         .run(tauri::generate_context!())
