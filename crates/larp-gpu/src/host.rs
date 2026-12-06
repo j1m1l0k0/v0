@@ -1691,6 +1691,15 @@ pub(crate) struct HostList {
     /// Moved wherever `Deferred::refreshed` is emptied while the list
     /// records: with [`HostList::id`], [`HostList::refresh_key`].
     refresh_epoch: std::sync::atomic::AtomicU64,
+    /// Bumped whenever a GPU command on this list may write or synchronize
+    /// memory (barriers, dispatches, copies, clears, foreign passes); scopes
+    /// `draw::State`'s cached zero-GS indirect argument expansion.
+    indirect_epoch: std::sync::atomic::AtomicU64,
+    /// Whether at least one GPU-observable command (draw, dispatch, indirect,
+    /// barrier, copy, clear, resolve, occlusion query, or foreign pass) was
+    /// recorded since the list opened. Empty / state-only lists are skipped
+    /// at `ExecuteCommandLists` (`Host::submit`).
+    gpu_work: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -2026,8 +2035,24 @@ fn record_plane_pass(
     let Some((root, pipeline)) = pass.pipeline(steps, format) else {
         return;
     };
-    for slice in 0..u32::from(of.DepthOrArraySize) {
-        for mip in 0..u32::from(of.MipLevels) {
+    let slice_count = u32::from(of.DepthOrArraySize);
+    let mip_count = u32::from(of.MipLevels);
+    if slice_count == 0 || mip_count == 0 {
+        return;
+    }
+    // Hoist invariant heap/root/pipeline/topology setup outside the slice*mip loop.
+    // SAFETY: an open list and live pass objects (alive for the process).
+    unsafe {
+        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetGraphicsRootSignature(&root);
+        list.SetPipelineState(&pipeline);
+        list.IASetPrimitiveTopology(
+            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
+        );
+    }
+    let mut last_dims: (u32, u32) = (0, 0);
+    for slice in 0..slice_count {
+        for mip in 0..mip_count {
             let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
@@ -2069,28 +2094,25 @@ fn record_plane_pass(
                 host.device
                     .CreateShaderResourceView(plane, Some(&view), cpu);
                 crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
-                list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-                list.SetGraphicsRootSignature(&root);
-                list.SetPipelineState(&pipeline);
                 list.SetGraphicsRootDescriptorTable(0, gpu);
                 list.OMSetRenderTargets(0, None, false, Some(&target));
-                list.RSSetViewports(&[D3D12_VIEWPORT {
-                    TopLeftX: 0.0,
-                    TopLeftY: 0.0,
-                    Width: width as f32,
-                    Height: height as f32,
-                    MinDepth: 0.0,
-                    MaxDepth: 1.0,
-                }]);
-                list.RSSetScissorRects(&[RECT {
-                    left: 0,
-                    top: 0,
-                    right: width as i32,
-                    bottom: height as i32,
-                }]);
-                list.IASetPrimitiveTopology(
-                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
-                );
+                if (width, height) != last_dims {
+                    list.RSSetViewports(&[D3D12_VIEWPORT {
+                        TopLeftX: 0.0,
+                        TopLeftY: 0.0,
+                        Width: width as f32,
+                        Height: height as f32,
+                        MinDepth: 0.0,
+                        MaxDepth: 1.0,
+                    }]);
+                    list.RSSetScissorRects(&[RECT {
+                        left: 0,
+                        top: 0,
+                        right: width as i32,
+                        bottom: height as i32,
+                    }]);
+                    last_dims = (width, height);
+                }
                 list.DrawInstanced(3, 1, 0, 0);
             }
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
@@ -2164,7 +2186,14 @@ fn record_twin_copy(
     // SAFETY: a live texture.
     let of = unsafe { depth.GetDesc() };
     let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
-    let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes as usize];
+    let mut stack_rows = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 16];
+    let mut heap_rows = Vec::new();
+    let rows: &mut [D3D12_PLACED_SUBRESOURCE_FOOTPRINT] = if (planes as usize) <= stack_rows.len() {
+        &mut stack_rows[..planes as usize]
+    } else {
+        heap_rows.resize(planes as usize, D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default());
+        &mut heap_rows
+    };
     // SAFETY: a plain query writing `planes` footprints.
     unsafe {
         host.device.GetCopyableFootprints(
@@ -5920,6 +5949,8 @@ impl Host {
                 card_closed: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
+                indirect_epoch: std::sync::atomic::AtomicU64::new(0),
+                gpu_work: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -8067,17 +8098,28 @@ impl Host {
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
     ) -> windows::core::Result<(Vec<u64>, u64)> {
-        let mut marks = Vec::with_capacity(ends.len());
+        let actions = plan_group_actions(ends);
+        let mut marks = Vec::with_capacity(actions.len());
         let mut start = 0;
-        for &end in ends {
-            if start != end {
-                crate::cardzones::sending(self, queue);
-                // SAFETY: closed lists and our queue.
-                unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+        for action in actions {
+            match action {
+                GroupAction::ExecuteAndSignal(a, b) => {
+                    crate::cardzones::sending(self, queue);
+                    // SAFETY: closed lists and our queue.
+                    unsafe { self.queues[queue].ExecuteCommandLists(&lists[a..b]) };
+                    marks.push(self.signal(submitted, queue)?);
+                    crate::queues::marked(queue);
+                    start = b;
+                }
+                GroupAction::ReusePreviousMark => {
+                    let prev = *marks.last().expect("ReusePreviousMark follows a prior mark");
+                    marks.push(prev);
+                }
+                GroupAction::SignalEmpty => {
+                    marks.push(self.signal(submitted, queue)?);
+                    crate::queues::marked(queue);
+                }
             }
-            marks.push(self.signal(submitted, queue)?);
-            crate::queues::marked(queue);
-            start = end;
         }
         let last = self.send_lists(submitted, queue, &lists[start..])?;
         Ok((marks, last))
@@ -8754,9 +8796,11 @@ impl Host {
             }
             crate::cardzones::layers_before(i, queue);
             // A list given back with nothing recorded since (that of a
-            // title list submitted again with no reset) is not run: its
-            // allocator may have been reset since.
-            if list.released() {
+            // title list submitted again with no reset), or a title list that
+            // recorded zero GPU-observable commands (only state or CPU work),
+            // is skipped from `ExecuteCommandLists` while preserving its
+            // deferred CPU steps, preludes, repeat syncs, and write marks.
+            if list.released() || (!own && !list.has_gpu_work()) {
                 crate::allocators::skipped();
             } else {
                 #[cfg(feature = "diagnostics")]
@@ -9461,9 +9505,13 @@ impl HostList {
         self.deferred().at_close.run(true);
         // After everything else the list records.
         self.own_back();
-        crate::cardzones::close(self);
+        if self.has_gpu_work() {
+            crate::cardzones::close(self);
+        } else {
+            self.zones.reset();
+        }
         #[cfg(feature = "diagnostics")]
-        if let Some((heap, back)) = self.stamps() {
+        if self.has_gpu_work() && let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
             // SAFETY: an open list, our heap and read-back buffer.
             unsafe {
@@ -9543,6 +9591,8 @@ impl HostList {
     fn clear(&self) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
+        self.gpu_work.store(false, Ordering::Relaxed);
+        self.indirect_epoch.store(0, Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
             deferred.clear();
@@ -9592,8 +9642,38 @@ impl HostList {
     /// Whether the use is another than the list's last of the texture: a
     /// write after a read or another write, a read after a write, or the
     /// first ([`Named::last`]).
+    /// Records that at least one GPU-observable command was recorded into
+    /// this host list since it opened.
+    #[inline(always)]
+    pub(crate) fn note_gpu_work(&self) {
+        if !self.gpu_work.load(Ordering::Relaxed) {
+            self.gpu_work.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether any GPU-observable command was recorded since the list opened.
+    #[inline(always)]
+    pub(crate) fn has_gpu_work(&self) -> bool {
+        self.gpu_work.load(Ordering::Relaxed)
+    }
+
+    /// Bumps the list's indirect-argument invalidation epoch when a GPU
+    /// command (barrier, dispatch, copy, clear, or foreign pass) may alter
+    /// indirect argument buffers.
+    #[inline(always)]
+    pub(crate) fn bump_indirect_epoch(&self) {
+        self.indirect_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Current indirect-argument invalidation epoch for this recording.
+    #[inline(always)]
+    pub(crate) fn indirect_epoch(&self) -> u64 {
+        self.indirect_epoch.load(Ordering::Relaxed)
+    }
+
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
+        self.note_gpu_work();
         let legal = legal_for(copy.flags(), wanted);
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
@@ -9675,6 +9755,7 @@ impl HostList {
     /// texture for the order between the host queues ([`Touch`]), as
     /// written where the entry says so.
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
+        self.note_gpu_work();
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
@@ -9713,6 +9794,7 @@ impl HostList {
             from
         };
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
+        self.note_gpu_work();
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
     }
@@ -9769,6 +9851,7 @@ impl HostList {
             });
             return false;
         }
+        self.note_gpu_work();
         self.holds_twin(twin);
         if !colour {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
@@ -9972,6 +10055,9 @@ impl HostList {
     /// upload or resolve (they defer a step or name a texture), no barrier
     /// of a texture, no bottom-of-pipe write. State set on the list does not count.
     pub(crate) fn untouched(&self) -> bool {
+        if self.has_gpu_work() {
+            return false;
+        }
         {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
@@ -10071,6 +10157,7 @@ impl HostList {
         let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
             | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
             | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        self.note_gpu_work();
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
@@ -10509,6 +10596,7 @@ impl HostList {
         else {
             return;
         };
+        self.note_gpu_work();
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
@@ -13383,5 +13471,64 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+/// Action for one group boundary in [`Host::send_groups`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GroupAction {
+    /// Submit `lists[start..end]` and signal a fresh fence value.
+    ExecuteAndSignal(usize, usize),
+    /// No lists ran since the previous group boundary: reuse its fence mark.
+    ReusePreviousMark,
+    /// Leading empty boundary before any list ran: signal the queue as-is.
+    SignalEmpty,
+}
+
+/// Plans `ExecuteCommandLists` slices and fence signals for `ends`, avoiding
+/// redundant `Signal` calls when skipped no-op lists collapse adjacent write
+/// boundaries onto the same `lists` index.
+fn plan_group_actions(ends: &[usize]) -> Vec<GroupAction> {
+    let mut actions = Vec::with_capacity(ends.len());
+    let mut start = 0;
+    for &end in ends {
+        if start != end {
+            actions.push(GroupAction::ExecuteAndSignal(start, end));
+            start = end;
+        } else if !actions.is_empty() {
+            actions.push(GroupAction::ReusePreviousMark);
+        } else {
+            actions.push(GroupAction::SignalEmpty);
+        }
+    }
+    actions
+}
+
+#[cfg(test)]
+mod group_plan_tests {
+    use super::*;
+
+    #[test]
+    fn skipped_noop_lists_collapse_duplicate_write_marks_and_preserve_leading_signal() {
+        // Two write-ending lists separated by skipped no-op lists collapse to one signal.
+        assert_eq!(
+            plan_group_actions(&[2, 2, 5, 5]),
+            vec![
+                GroupAction::ExecuteAndSignal(0, 2),
+                GroupAction::ReusePreviousMark,
+                GroupAction::ExecuteAndSignal(2, 5),
+                GroupAction::ReusePreviousMark,
+            ]
+        );
+        // Leading write on an empty list still signals once; a second empty one reuses it.
+        assert_eq!(
+            plan_group_actions(&[0, 0, 3]),
+            vec![
+                GroupAction::SignalEmpty,
+                GroupAction::ReusePreviousMark,
+                GroupAction::ExecuteAndSignal(0, 3),
+            ]
+        );
+        assert!(plan_group_actions(&[]).is_empty());
     }
 }
