@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
-use super::bitcode::{Attr, Bin, Cast, Rmw, Term, V, pred};
+use super::bitcode::{Attr, Bin, Cast, Module, Rmw, Term, V, pred};
 use super::container::SigElement;
 use super::shader::{Shader, flags};
 use crate::ShaderError;
@@ -32,6 +32,30 @@ mod rayquery;
 mod halves;
 
 type Why = &'static str;
+
+fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
+    let product = m.bin(block, Bin::Mul, a, b);
+    if fast {
+        return product;
+    }
+    let zero = m.f32(0);
+    let a_zero = m.cmp(block, pred::OEQ, a, zero);
+    let b_zero = m.cmp(block, pred::OEQ, b, zero);
+    let either_zero = m.bin(block, Bin::Or, a_zero, b_zero);
+    m.select(block, either_zero, zero, product)
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_product_fast_path_emits_one_instruction() {
+    for (fast, result) in [(true, V::Inst(0)), (false, V::Inst(4))] {
+        let mut module = Module::default();
+        let block = module.new_block();
+        let zero = module.f32(0);
+        let infinity = module.f32(f32::INFINITY.to_bits());
+        assert_eq!(legacy_product(&mut module, block, zero, infinity, fast), result);
+    }
+}
 
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
@@ -2682,6 +2706,16 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
+        // Where a native wave runs on one host wave, a uniform lane read can be
+        // replaced even when there is no cross-half exchange to avoid.
+        if exchange.is_none()
+            && matches!(x.native.io, StageIo::Cs(_))
+            && (s.wave_size == Some(if p.wave64 { 64 } else { 32 })
+                || !p.wave64 && host_uses_wave32())
+            && insts().any(|i| i.name() == "v_readfirstlane_b32")
+        {
+            alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
+        }
         Lower {
             s,
             x,
@@ -2755,7 +2789,7 @@ impl<'a> Lower<'a> {
                 Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all),
                 _ => HashSet::new(),
             },
-            alike: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
+            alike: if exchange.as_ref().is_none_or(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
             batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
             lane_batch: HashMap::new(),
             own_bits,
@@ -4922,12 +4956,7 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
-        let zero = self.s.m.f32(0);
-        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
-        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
-        let z = self.s.m.bin(c, Bin::Or, az, bz);
-        self.s.m.select(c, z, zero, m)
+        legacy_product(&mut self.s.m, c, a, b, super::shader_opt() & super::FAST_MUL_LEGACY != 0)
     }
 
     // ---- lane booleans ----
@@ -9736,6 +9765,11 @@ impl<'a> Lower<'a> {
             }
             "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
             | "v_max_f32" | "v_min_f32" => {
+                if matches!(name, "v_max_f32" | "v_min_f32") && v.clamp && self.same_fsrc(inst, 0, 1) {
+                    // Output saturation already handles NaN and both zeros.
+                    let a = f(self, 0)?;
+                    return float(self, a);
+                }
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
                 let r = match name {
                     "v_add_f32" => self.s.m.bin(c, Bin::Add, a, bb),
@@ -9743,8 +9777,25 @@ impl<'a> Lower<'a> {
                     "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
                     "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
                     "v_mul_legacy_f32" => self.legacy_mul(inst, a, bb),
-                    "v_max_f32" => self.max_min(true, a, bb),
-                    _ => self.max_min(false, a, bb),
+                    _ => {
+                        let max = name == "v_max_f32";
+                        // With a normal constant the operands cannot both be zero.
+                        let normal_constant = v.dpp.is_none()
+                            && v.sdwa.is_none()
+                            && v.src.iter().any(|op| {
+                                let bits = match *op {
+                                    Operand::Literal(bits) => Some(bits),
+                                    Operand::Const(code) => crate::resource::inline(code),
+                                    _ => None,
+                                };
+                                bits.is_some_and(|bits| f32::from_bits(bits).is_normal())
+                            });
+                        if normal_constant {
+                            self.binary(if max { 35 } else { 36 }, a, bb)
+                        } else {
+                            self.max_min(max, a, bb)
+                        }
+                    }
                 };
                 float(self, r)
             }
@@ -10388,9 +10439,9 @@ impl<'a> Lower<'a> {
                         Some(al) => al.holds(x, self.cur_ir),
                         None => self.uniform.contains(&x),
                     }),
-                    _ => true,
+                    _ => self.exchange.is_some(),
                 };
-                if alike && self.alike.is_some() {
+                if alike && self.alike.is_some() && v.dpp.is_none() && v.sdwa.is_none() {
                     // Every lane of the console wave holds the same there (`alike`), inside
                     // EXEC or not: the first lane's value is this lane's own. No other lane
                     // is asked, so it does not matter which lanes the host runs together.

@@ -28,13 +28,13 @@
 //! bits): a branch on such a scalar counts as one at which lanes may part, so no barrier is
 //! put behind it.
 //!
-//! Only used for the programs `by_hash` names (`by_hash::ALIKE`).
+//! Also used to remove redundant first-lane reads when a compute wave runs natively.
 
 use std::collections::{HashMap, HashSet};
 
 use super::wave::{self, Shape};
 use crate::gfx10::{Fields, Operand};
-use crate::ir::{EXEC, Inst, Program, Reg, Value};
+use crate::ir::{EXEC, Inst, Program, Reg, VCC, Value};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
 
 /// A natural loop: its blocks, and its blocks that end in a branch with a way out.
@@ -380,7 +380,7 @@ fn rule(
         Fields::Smem { .. } => (inst.reads.iter().all(|&(_, x)| a.holds(x, b)), false),
         Fields::Valu(v) => {
             match name {
-                "v_readfirstlane_b32" => {
+                "v_readfirstlane_b32" if v.dpp.is_none() && v.sdwa.is_none() => {
                     if inst.writes.iter().any(|w| own_reads.contains(&w.1)) {
                         return (false, false);
                     }
@@ -400,24 +400,75 @@ fn rule(
                 || v.sdwa.is_some()
                 || name.starts_with("v_mbcnt")
                 || name.starts_with("v_cmpx")
+                || name.starts_with("v_interp")
+                || name.starts_with("v_movrel")
+                || matches!(name, "v_swap_b32" | "v_swaprel_b32")
                 || name.contains("lane")
             {
                 return (false, false);
             }
-            // (EXEC named as a source is a lane mask read lane by lane)
-            if v.src.iter().any(|o| matches!(*o, Operand::Scalar { code, .. } if code == EXEC || code == EXEC + 1)) {
+            // These name a lane mask or shared memory independently of the explicit numbers.
+            if v.src.iter().any(|o| match *o {
+                Operand::Scalar { code, .. } => code == EXEC || code == EXEC + 1,
+                Operand::Const(251 | 252 | 254) => true,
+                _ => false,
+            }) {
                 return (false, false);
             }
-            let ops = operands();
+            let accumulator = match name {
+                "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" => {
+                    matches!(v.dst, Some(Operand::Vector { reg, .. })
+                        if inst.read(Reg::V(reg)).is_some_and(|x| a.holds(x, b)))
+                }
+                _ => true,
+            };
+            let lane_bit = if name == "v_cndmask_b32" || name.contains("_co_ci_") {
+                matches!(v.src.get(2), Some(Operand::Scalar { code, .. })
+                    if inst.read(Reg::S(*code)).is_some_and(mask_alike))
+            } else if name.starts_with("v_div_fmas_") {
+                inst.read(Reg::S(VCC)).is_some_and(mask_alike)
+            } else {
+                true
+            };
+            let ops = accumulator && lane_bit && operands();
             (ops && guard(), ops)
         }
         // a load at an address alike in every lane reads one value
         Fields::Buffer { .. } if name.starts_with("buffer_load_") => (operands() && guard(), false),
         Fields::Image { .. }
-            if name.starts_with("image_load") || name.starts_with("image_sample") || name.starts_with("image_gather") =>
+            if matches!(
+                name,
+                "image_load" | "image_load_mip"
+                    | "image_sample_lz" | "image_sample_lz_o" | "image_sample_l" | "image_sample_c_lz"
+                    | "image_sample_d" | "image_sample_d_cl"
+                    | "image_gather4_lz" | "image_gather4_lz_o" | "image_gather4_l" | "image_gather4_l_o"
+            ) =>
         {
             (operands() && guard(), false)
         }
         _ => (false, false),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn scalar_math_propagates_through_vgprs_without_marking_lane_inputs_uniform() {
+    let code: Vec<_> = [
+        0xD504_0089u32, 0x0000_160F, // v_sub_f32 v137, s15, s11
+        0xD504_008A, 0x0000_1789, // v_sub_f32 v138, v137, s11
+        0x7E18_058A, // v_readfirstlane_b32 s12, v138
+        0xD504_008B, 0x0000_1700, // v_sub_f32 v139, v0, s11
+        0xD52B_008B, 0x0000_160F, // v_fmac_f32 v139, s15, s11
+        0x7E1A_058B, // v_readfirstlane_b32 s13, v139
+        0xBF81_0000, // s_endpgm
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let program = crate::ir::build(&code, false, 140).unwrap();
+    let structured = crate::structure::structure(&program).unwrap();
+    let alike = find(&program, &structured, &[]).unwrap();
+    let insts = &program.blocks[0].insts;
+    assert!(alike.holds(insts[2].read(Reg::V(138)).unwrap(), 0));
+    assert!(!alike.holds(insts[5].read(Reg::V(139)).unwrap(), 0));
 }
