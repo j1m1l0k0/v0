@@ -190,8 +190,21 @@ struct Queued {
     buffer: ID3D12Resource,
     offset: u64,
     arena: Option<usize>,
+    /// Mapped address at the start of this piece, writable under the feed
+    /// lock only while the copy is still queued.
+    data: usize,
     at: u64,
     len: u64,
+}
+
+/// A later upload can update the last staged snapshot in place if it
+/// starts inside it or directly after it and fits its arena reservation
+/// (`Staging::cut` rounds arena pieces to 16 bytes). A gap would copy
+/// unannounced bytes over the card's data.
+fn staged_offset(at: u64, len: u64, arena: bool, next: u64, bytes: u64) -> Option<u64> {
+    let offset = next.checked_sub(at)?;
+    let room = if arena { len.next_multiple_of(16) } else { len };
+    (offset <= len && bytes <= room - offset).then_some(offset)
 }
 
 /// The card buffer and what it is of.
@@ -326,10 +339,22 @@ impl Feed {
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        let at = (from - start) as u64;
         let len = (to - from) as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
-        // With the check: taken into the model, and from there into the
-        // upload memory (write-combined: not read back).
+        let extend = self.queued.last_mut().and_then(|last| {
+            let offset = staged_offset(last.at, last.len, last.arena.is_some(), at, len)?;
+            last.len = last.len.max(offset + len);
+            Some((last.data + offset as usize) as *mut u8)
+        });
+        let data = if let Some(data) = extend {
+            data
+        } else {
+            let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+            self.queued.push(Queued { buffer, offset, arena, data: data as usize, at, len });
+            data
+        };
+        // With the check: take into the model first, then upload memory.
+        // A queued snapshot remains private until send takes the feed lock.
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
             let beside = &mut model[from - start..to - start];
@@ -337,12 +362,10 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
         take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -1644,4 +1667,21 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         }
     }
     SPARE.set(queued);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::staged_offset;
+
+    #[test]
+    fn last_staged_upload_absorbs_overwrites_and_adjacent_bytes_without_crossing_gaps() {
+        assert_eq!(staged_offset(100, 23, true, 105, 4), Some(5));
+        assert_eq!(staged_offset(100, 23, true, 118, 14), Some(18));
+        assert_eq!(staged_offset(100, 23, true, 123, 9), Some(23));
+        assert_eq!(staged_offset(100, 23, true, 124, 1), None);
+        assert_eq!(staged_offset(100, 23, true, 123, 10), None);
+        assert_eq!(staged_offset(100, 23, true, 99, 8), None);
+        assert_eq!(staged_offset(100, 23, false, 123, 1), None);
+        assert_eq!(staged_offset(100, 23, false, 120, 3), Some(20));
+    }
 }

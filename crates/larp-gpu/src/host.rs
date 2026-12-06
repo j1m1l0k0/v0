@@ -1633,20 +1633,15 @@ pub(crate) struct HostList {
     /// ([`HostList::texture_writes`]).
     uses_changed: std::sync::atomic::AtomicU64,
     texture_writes: std::sync::atomic::AtomicU64,
-    /// The list that runs just before this one with the fills done on the
-    /// card ([`fill_late`]), made when the list first has such fills:
-    /// most lists never have one.
-    prelude: OnceLock<Option<ID3D12GraphicsCommandList>>,
     /// For `crate::copyback`: the list that runs behind the submission
     /// this list ends, copying the textures read through readback buffers
     /// that it wrote, made when it is first needed.
     behind: OnceLock<Option<ID3D12GraphicsCommandList>>,
-    /// The leases of the allocators the list, its prelude and its list
-    /// behind were last recorded from ([`LEASE_LIST`], [`LEASE_PRELUDE`],
-    /// [`LEASE_BEHIND`]), held until that recording is done with: the list
+    /// The leases of the allocators the list and its list behind last
+    /// recorded from, held until that recording is done with: the list
     /// is opened again, given back ([`HostList::release`]) or dropped. The
     /// list's is `None` once given back: it holds nothing to run then.
-    leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
+    leases: Mutex<[Option<crate::allocators::Lease>; 2]>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
     /// The work its indirect executions may still do (`indirect`): a
@@ -1674,7 +1669,7 @@ pub(crate) struct HostList {
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
-    card_fills: Mutex<Vec<(ID3D12Resource, u64, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>,
+    card_fills: Mutex<Vec<CardFill>>,
     /// With [`copy_late`]: the ranges of host copies this submission's
     /// card copies write (copy, address, bytes), declared as shaders'
     /// writes are (`Step::GpuWrite`) so that the flight's landing puts
@@ -1699,7 +1694,10 @@ pub(crate) struct HostList {
     /// barrier, copy, clear, resolve, occlusion query, or foreign pass) was
     /// recorded since the list opened. Empty / state-only lists are skipped
     /// at `ExecuteCommandLists` (`Host::submit`).
-    gpu_work: std::sync::atomic::AtomicBool,
+    gpu_work: std::sync::atomic::AtomicU8,
+    /// Title barriers can be replayed on a submission prelude when the
+    /// list only records barriers and no depth-twin work or other commands.
+    barrier_batches: Mutex<Vec<crate::barriers::Batch>>,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -1727,8 +1725,11 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
 /// The places in [`HostList::leases`].
 const LEASE_LIST: usize = 0;
-const LEASE_PRELUDE: usize = 1;
-const LEASE_BEHIND: usize = 2;
+const LEASE_BEHIND: usize = 1;
+
+const GPU_EMPTY: u8 = 0;
+const GPU_BARRIERS: u8 = 1;
+const GPU_COMMANDS: u8 = 2;
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
@@ -5898,10 +5899,10 @@ impl Host {
         }
     }
 
-    /// [`Host::closed_list`] for a host list's prelude or list behind,
+    /// [`Host::closed_list`] for a host list's copy-back,
     /// counted as a prelude ([`LISTS`]).
     #[track_caller]
-    fn prelude_list(&self) -> Option<ID3D12GraphicsCommandList> {
+    fn copy_back_list(&self) -> Option<ID3D12GraphicsCommandList> {
         LISTS[1].fetch_add(1, Ordering::Relaxed);
         self.closed_list(crate::allocators::DIRECT)
     }
@@ -5917,7 +5918,6 @@ impl Host {
             (None, crate::allocators::closed_list(crate::allocators::DIRECT, &self.device)?)
         };
         {
-            let prelude = OnceLock::new();
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
@@ -5934,9 +5934,8 @@ impl Host {
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
-                prelude,
                 behind: OnceLock::new(),
-                leases: Mutex::new([lease, None, None]),
+                leases: Mutex::new([lease, None]),
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
@@ -5950,7 +5949,8 @@ impl Host {
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
-                gpu_work: std::sync::atomic::AtomicBool::new(false),
+                gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
+                barrier_batches: Mutex::default(),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -6030,27 +6030,68 @@ impl Host {
         }
     }
 
-    /// A list of ours with the title's wait for earlier work as
-    /// `crate::barriers::sync_wait` records it, for a title list submitted
-    /// again with no reset since ([`Repeat`]): one of the small lists, kept
-    /// until submission `number` has finished, so that no list is sent
-    /// again while it may be on the card. `None` where no list could be
-    /// had, the wait not be recorded or the list not be closed.
-    fn sync_list(&self, number: u64) -> Option<ID3D12CommandList> {
-        let (lease, list) = self.small_list()?;
-        crate::cardzones::layer(&list, false, "layer: title's waits for earlier work, recorded again");
-        let recorded = crate::barriers::sync_on(&list).is_ok();
-        // (A list not sent is not closed for the card's times: they are
-        // not read.)
-        if recorded {
-            crate::cardzones::layer_close(&list);
+    /// Records contiguous maintenance before the next title list or fence.
+    fn flush_prelude(
+        &self,
+        number: u64,
+        prelude: &mut Vec<PreludeWork<CardFill>>,
+        lists: &mut Vec<Option<ID3D12CommandList>>,
+    ) {
+        if prelude.is_empty() {
+            return;
         }
-        // SAFETY: an open list of ours; closed also where nothing was
-        // recorded, as a list kept is.
-        let closed = unsafe { list.Close() }.is_ok();
-        let out = if recorded && closed { list.cast().ok() } else { None };
-        keep_small(number, (lease, list), Vec::new());
-        out
+        let Some(small) = self.small_list() else {
+            fail(format_args!("no host list for the submission prelude"));
+        };
+        let list = &small.1;
+        for work in prelude.drain(..) {
+            match work {
+                PreludeWork::Sync => {
+                    crate::cardzones::layer(list, false, "layer: title's waits for earlier work, recorded again");
+                    if let Err(e) = crate::barriers::sync_on(list) {
+                        fail(format_args!("a title list's repeated wait could not be recorded ({e})"));
+                    }
+                }
+                PreludeWork::TitleBarriers(batches) => {
+                    crate::cardzones::layer(list, false, "layer: title's barriers");
+                    let list7 = list.cast().unwrap_or_else(|e| fail(format_args!("no host barrier interface ({e})")));
+                    for batch in batches {
+                        batch.record(&list7);
+                    }
+                }
+                PreludeWork::Fills(fills) => {
+                    crate::cardzones::layer(list, false, "layer: preludes");
+                    // Adjacent fills use separate scratch allocations. Order
+                    // their sources once and transition each scratch buffer
+                    // once, after all its copies.
+                    let mut chunks: FastSet<usize> = FastSet::default();
+                    let mut read = Vec::new();
+                    // SAFETY: the title lists keep the source and scratch
+                    // buffers alive through the submission.
+                    unsafe {
+                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            ..Default::default()
+                        }]);
+                        for (chunk, at, shadow, from, len) in fills {
+                            list.CopyBufferRegion(&chunk, at, &shadow.buffer, from, len);
+                            if chunks.insert(chunk.as_raw() as usize) {
+                                read.push(transition(&chunk, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ));
+                            }
+                        }
+                        list.ResourceBarrier(&read);
+                    }
+                }
+            }
+            crate::cardzones::layer_close(list);
+        }
+        // SAFETY: this thread owns the open list and its allocator lease.
+        let closed = unsafe { list.Close() }.and_then(|()| list.cast());
+        match closed {
+            Ok(list) => lists.push(Some(list)),
+            Err(e) => fail(format_args!("the submission prelude did not close ({e})")),
+        }
+        keep_small(number, small, Vec::new());
     }
 
     /// Ahead of submission `number`'s lists, and of the card's other copies
@@ -6878,7 +6919,12 @@ impl Host {
     /// `flown`: the submission is sent ahead with [`late`]. Its compare
     /// then stores the hashes it makes (see [`flagged_pieces`] and
     /// `crate::shadow`'s notes on the relay).
-    fn card_before(&self, runs: &[&HostList], flown: bool) -> Option<CardPlan> {
+    fn card_before(
+        &self,
+        runs: &[&HostList],
+        flown: bool,
+        tail: Option<&ID3D12GraphicsCommandList>,
+    ) -> Option<CardPlan> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy.
@@ -7164,17 +7210,21 @@ impl Host {
         }
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
-            let Some(check) = work.check.pop().or_else(|| self.own_pair()) else {
-                fail(format_args!("no host list for the compare of host copies in the card's memory"));
-            };
-            let (allocator, list) = &check;
+            let check = new_tail_list_if_needed(tail.is_some(), || {
+                work.check.pop().or_else(|| self.own_pair()).unwrap_or_else(|| {
+                    fail(format_args!("no host list for the compare of host copies in the card's memory"))
+                })
+            });
+            let list = tail.or_else(|| check.as_ref().map(|(_, list)| list)).expect("an existing or new tail list");
             // SAFETY: the list's last run finished (its submission was
             // waited for, and it came back after that); live buffers; the
             // compare's own root signature.
             let recorded = unsafe {
-                (|| -> windows::core::Result<ID3D12CommandList> {
-                    allocator.Reset()?;
-                    list.Reset(allocator, None)?;
+                (|| -> windows::core::Result<Option<ID3D12CommandList>> {
+                    if let Some((allocator, _)) = &check {
+                        allocator.Reset()?;
+                        list.Reset(allocator, None)?;
+                    }
                     crate::cardzones::layer(list, false, "layer: compare of card copies");
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
@@ -7236,15 +7286,20 @@ impl Host {
                         plan.inflight_landed = inflight.landed;
                     }
                     crate::cardzones::layer_close(list);
-                    list.Close()?;
-                    list.cast()
+                    if check.is_some() {
+                        list.Close()?;
+                        return list.cast().map(Some);
+                    }
+                    Ok(None)
                 })()
             };
             match recorded {
-                Ok(list) => plan.check = Some(list),
+                Ok(list) => plan.check = list,
                 Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
             }
-            plan.lists.push((true, check));
+            if let Some(check) = check {
+                plan.lists.push((true, check));
+            }
         }
         work.out += 1;
         Some(plan)
@@ -8666,6 +8721,11 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let mut firsts = (!late && timing()).then(|| Vec::with_capacity(runs.len()));
         let mut batch = Batch::default();
+        let mut prelude = Vec::new();
+        let fold_barriers = !own && !dred_on();
+        #[cfg(feature = "diagnostics")]
+        let fold_barriers =
+            fold_barriers && firsts.is_none() && crate::capture::folder().is_none() && !crate::passrec::on();
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
@@ -8785,22 +8845,27 @@ impl Host {
                 firsts.push(lists.len());
             }
             let repeat = list.repeat();
-            if repeat.again
-                && repeat.syncs
-                && let Some(sync) = self.sync_list(this_submission)
-            {
-                lists.push(Some(sync));
+            let repeat_sync = repeat.again && repeat.syncs;
+            queue_prelude(&mut prelude, repeat_sync, list.prelude_fills(&mut noted));
+            let released = list.released();
+            let folded = list.fold_barriers(fold_barriers && !released);
+            let send_title_list = !released && folded.is_none() && (own || list.has_gpu_work());
+            if let Some(batches) = folded {
+                list.layouts_submitted();
+                queue_barriers(&mut prelude, batches);
             }
-            if let Some(prelude) = list.prelude(&mut noted) {
-                lists.push(Some(prelude));
+            let write_mark = late && list.ends_at_write();
+            #[cfg(feature = "diagnostics")]
+            let separate = firsts.is_some();
+            #[cfg(not(feature = "diagnostics"))]
+            let separate = false;
+            if send_title_list || write_mark || separate {
+                self.flush_prelude(this_submission, &mut prelude, &mut lists);
             }
             crate::cardzones::layers_before(i, queue);
-            // A list given back with nothing recorded since (that of a
-            // title list submitted again with no reset), or a title list that
-            // recorded zero GPU-observable commands (only state or CPU work),
-            // is skipped from `ExecuteCommandLists` while preserving its
-            // deferred CPU steps, preludes, repeat syncs, and write marks.
-            if list.released() || (!own && !list.has_gpu_work()) {
+            // A released, empty, or folded native list is skipped here.
+            // Its deferred work and the value-write group still count.
+            if !send_title_list {
                 crate::allocators::skipped();
             } else {
                 #[cfg(feature = "diagnostics")]
@@ -8816,18 +8881,23 @@ impl Host {
             // wait for ends a group: the fence is signalled behind it, and
             // the write counts from there, not from the end of the flight.
             groups_of.push(ends.len());
-            if late && list.ends_at_write() {
+            if write_mark {
                 ends.push(lists.len());
             }
         }
+        self.flush_prelude(this_submission, &mut prelude, &mut lists);
+        crate::cardzones::layers_before(runs.len(), queue);
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
-        if !own {
-            if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
-                lists.push(Some(behind));
-            }
-        }
+        let tail = if own {
+            None
+        } else {
+            crate::copyback::behind(self, runs, this_submission, &mut noted.moves).map(|primary| {
+                let list = primary.cast().unwrap_or_else(|e| fail(format_args!("invalid copy-back command list ({e})")));
+                (primary, list)
+            })
+        };
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
@@ -8905,7 +8975,12 @@ impl Host {
         // graphics queue ahead of them.
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
-        let card = self.card_before(runs, flown);
+        let card = self.card_before(runs, flown, tail.as_ref().map(|(_, list)| list));
+        if let Some((primary, list)) = tail {
+            let last = runs.last().expect("copy-backs belong to the last title list");
+            last.close_behind(&list);
+            lists.push(Some(primary));
+        }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -9552,12 +9627,12 @@ impl HostList {
 
     /// Once the list's last submission finished, with the list closed: what
     /// it kept for its commands goes, as at [`HostList::reset`], and its
-    /// recording, its prelude's and its list behind's give their
+    /// recording and its list behind's give their
     /// allocators back. It stays closed and holds nothing to run
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
         self.clear();
-        *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
+        *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None];
     }
 
     /// Whether the list was given back ([`HostList::release`]) and not
@@ -9567,7 +9642,7 @@ impl HostList {
         self.leases.lock().unwrap_or_else(|e| e.into_inner())[LEASE_LIST].is_none()
     }
 
-    /// Opens `list` (this list, its prelude or its list behind: `side`, a
+    /// Opens `list` (this list or its list behind: `side`, a
     /// place in [`HostList::leases`]) on one of this thread's allocators;
     /// the side's last recording gives its allocator back first. Only once
     /// the side's last submission has finished.
@@ -9591,7 +9666,8 @@ impl HostList {
     fn clear(&self) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
-        self.gpu_work.store(false, Ordering::Relaxed);
+        self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
+        self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.indirect_epoch.store(0, Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
@@ -9646,15 +9722,36 @@ impl HostList {
     /// this host list since it opened.
     #[inline(always)]
     pub(crate) fn note_gpu_work(&self) {
-        if !self.gpu_work.load(Ordering::Relaxed) {
-            self.gpu_work.store(true, Ordering::Relaxed);
+        if self.gpu_work.load(Ordering::Relaxed) != GPU_COMMANDS {
+            self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
+        }
+    }
+
+    /// Tracks a title barrier call while the list can still be folded.
+    pub(crate) fn note_barriers(&self, globals: &[crate::barriers::Global], textures: &[crate::barriers::Texture]) {
+        if self.gpu_work.load(Ordering::Relaxed) != GPU_COMMANDS {
+            self.barrier_batches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(crate::barriers::Batch::new(globals, textures));
+            self.gpu_work.store(GPU_BARRIERS, Ordering::Relaxed);
         }
     }
 
     /// Whether any GPU-observable command was recorded since the list opened.
     #[inline(always)]
     pub(crate) fn has_gpu_work(&self) -> bool {
-        self.gpu_work.load(Ordering::Relaxed)
+        self.gpu_work.load(Ordering::Relaxed) != GPU_EMPTY
+    }
+
+    /// Keep native recordings for diagnostic command traces and for lists
+    /// with work besides the recorded title barrier batches.
+    fn fold_barriers(&self, enabled: bool) -> Option<Vec<crate::barriers::Batch>> {
+        if enabled && self.gpu_work.load(Ordering::Relaxed) == GPU_BARRIERS {
+            self.zones.reset();
+            return Some(self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        }
+        None
     }
 
     /// Bumps the list's indirect-argument invalidation epoch when a GPU
@@ -9755,7 +9852,6 @@ impl HostList {
     /// texture for the order between the host queues ([`Touch`]), as
     /// written where the entry says so.
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
-        self.note_gpu_work();
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
@@ -9920,57 +10016,14 @@ impl HostList {
         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
     }
 
-    /// At submission: the list that runs just before this one with the
-    /// fills done on the card ([`fill_late`]), if it has any. What it
-    /// reads goes into `noted`.
-    fn prelude(&self, noted: &mut PreludeNotes) -> Option<ID3D12CommandList> {
-        let _zone = larp_tracy::zone!("list prelude");
+    /// At submission, take this list's card fills and note what they read.
+    fn prelude_fills(&self, noted: &mut PreludeNotes) -> Vec<CardFill> {
         let fills = std::mem::take(&mut *self.card_fills.lock().unwrap_or_else(|e| e.into_inner()));
         noted.read.extend(fills.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
-        if fills.is_empty() {
-            return None;
+        if !fills.is_empty() {
+            FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
         }
-        let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref() else {
-            fail(format_args!("no host list for a prelude"));
-        };
-        // SAFETY: the prelude's last submission has finished (the list's
-        // has: a host list is submitted again only after that); the
-        // buffers are live.
-        let recorded = unsafe {
-            self.open_side(LEASE_PRELUDE, list).and_then(|()| {
-                crate::cardzones::layer(list, false, "layer: preludes");
-                // Behind what the flights' shaders wrote to the copies,
-                // into the scratch (a GPU upload heap's buffer, in the
-                // common state, taken to the copy state by the copy),
-                // which the list's draws then read.
-                FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
-                let mut chunks: Vec<&ID3D12Resource> = Vec::new();
-                for (chunk, at, shadow, from, len) in &fills {
-                    list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
-                    if !chunks.iter().any(|c| c.as_raw() == chunk.as_raw()) {
-                        chunks.push(chunk);
-                    }
-                }
-                let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
-                    .iter()
-                    .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ))
-                    .collect();
-                list.ResourceBarrier(&read);
-                crate::cardzones::layer_close(list);
-                list.Close()
-            })
-        };
-        if let Err(e) = recorded {
-            fail(format_args!("a host prelude did not record ({e})"));
-        }
-        self.closed_side(LEASE_PRELUDE);
-        // The copies are held by the list's steps until it is reset.
-        drop(fills);
-        list.cast().ok()
+        fills
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -10326,26 +10379,25 @@ impl HostList {
         self.deferred().wrote.iter().map(|(&k, c)| (k, c.clone())).collect()
     }
 
-    /// For `crate::copyback`: records the list that runs behind the
-    /// submission this list ends (`record` fills it) and returns it closed.
-    /// As for the prelude, the list is not executing: a host list is
-    /// submitted again only once its last submission has run.
+    /// Records copy-backs behind this submission. The list stays open so
+    /// the submission can append its compare to the same command list.
     pub(crate) fn record_behind(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<ID3D12CommandList> {
-        let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref()?;
-        // SAFETY: as above; the caller records commands on live objects.
-        let recorded = unsafe {
-            self.open_side(LEASE_BEHIND, list).and_then(|()| {
-                crate::cardzones::layer(list, false, "layer: copies back behind the lists");
-                record(list);
-                crate::cardzones::layer_close(list);
-                list.Close()
-            })
-        };
-        if let Err(e) = recorded {
-            fail(format_args!("a host list of texture copies back did not record ({e})"));
+        let list = self.behind.get_or_init(|| host().and_then(|h| h.copy_back_list())).as_ref()?;
+        if let Err(e) = self.open_side(LEASE_BEHIND, list) {
+            fail(format_args!("a host list of texture copies back did not open ({e})"));
+        }
+        crate::cardzones::layer(list, false, "layer: copies back behind the lists");
+        record(list);
+        crate::cardzones::layer_close(list);
+        Some(list.cast().unwrap_or_else(|e| fail(format_args!("invalid copy-back command list ({e})"))))
+    }
+
+    fn close_behind(&self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: this submission opened the list and owns the recording.
+        if let Err(e) = unsafe { list.Close() } {
+            fail(format_args!("the submission's trailing maintenance list did not close ({e})"));
         }
         self.closed_side(LEASE_BEHIND);
-        list.cast().ok()
     }
 
     /// For `crate::copyback`: copies into textures' readback buffers
@@ -13474,6 +13526,49 @@ fn pump() {
     }
 }
 
+/// A prelude copy from a host shadow into a title list's scratch buffer.
+type CardFill = (ID3D12Resource, u64, std::sync::Arc<crate::shadow::Shadow>, u64, u64);
+
+enum PreludeWork<T> {
+    Sync,
+    Fills(Vec<T>),
+    TitleBarriers(Vec<crate::barriers::Batch>),
+}
+
+fn queue_barriers<T>(work: &mut Vec<PreludeWork<T>>, batches: Vec<crate::barriers::Batch>) {
+    if !matches!(work.last(), Some(PreludeWork::TitleBarriers(_))) {
+        work.push(PreludeWork::TitleBarriers(Vec::new()));
+    }
+    if let Some(PreludeWork::TitleBarriers(queued)) = work.last_mut() {
+        for batch in batches {
+            // Consecutive full waits have no intervening access to order.
+            if !(batch.full() && queued.last().is_some_and(crate::barriers::Batch::full)) {
+                queued.push(batch);
+            }
+        }
+    }
+}
+
+/// Join neighboring copies or consecutive full waits within a group. A
+/// full wait between copies stays in that order on the shared list.
+fn queue_prelude<T>(work: &mut Vec<PreludeWork<T>>, sync: bool, mut fills: Vec<T>) {
+    if sync && !matches!(work.last(), Some(PreludeWork::Sync)) {
+        work.push(PreludeWork::Sync);
+    }
+    if !fills.is_empty() {
+        if let Some(PreludeWork::Fills(queued)) = work.last_mut() {
+            queued.append(&mut fills);
+        } else {
+            work.push(PreludeWork::Fills(fills));
+        }
+    }
+}
+
+/// A compare shares the open copy-back list when there is one.
+fn new_tail_list_if_needed<T>(has_copybacks: bool, make: impl FnOnce() -> T) -> Option<T> {
+    (!has_copybacks).then(make)
+}
+
 /// Action for one group boundary in [`Host::send_groups`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum GroupAction {
@@ -13507,6 +13602,46 @@ fn plan_group_actions(ends: &[usize]) -> Vec<GroupAction> {
 #[cfg(test)]
 mod group_plan_tests {
     use super::*;
+
+    #[test]
+    fn compare_uses_copy_back_list_when_present() {
+        assert!(new_tail_list_if_needed(true, || panic!("a copy-back list already exists")).is_none());
+        assert_eq!(new_tail_list_if_needed(false, || "compare"), Some("compare"));
+    }
+
+    #[test]
+    fn folded_title_barriers_run_after_their_own_fills() {
+        use crate::barriers::{Batch, FULL, Global};
+        use PreludeWork::{Fills, Sync, TitleBarriers};
+
+        let narrower = Global { sync: [0, 0], access: [0, 0] };
+        let full = || Batch::new(&[FULL], &[]);
+        let mut prelude = Vec::new();
+        queue_prelude(&mut prelude, false, vec![1]);
+        queue_barriers(&mut prelude, vec![full(), full()]);
+        queue_barriers(&mut prelude, vec![Batch::new(&[narrower], &[]), full()]);
+        queue_prelude(&mut prelude, true, vec![2]);
+        queue_barriers(&mut prelude, vec![full()]);
+        assert!(matches!(
+            prelude.as_slice(),
+            [Fills(first), TitleBarriers(global), Sync, Fills(second), TitleBarriers(tail)]
+                if first == &[1] && second == &[2]
+                    && global.iter().map(Batch::full).eq([true, false, true])
+                    && tail.iter().map(Batch::full).eq([true])
+        ));
+    }
+
+    #[test]
+    fn adjacent_preludes_preserve_wait_order() {
+        use PreludeWork::{Fills, Sync};
+
+        let mut prelude = Vec::new();
+        queue_prelude(&mut prelude, true, vec![]);
+        queue_prelude(&mut prelude, true, vec![1]);
+        queue_prelude(&mut prelude, false, vec![2, 3]);
+        queue_prelude(&mut prelude, true, vec![4]);
+        assert!(matches!(prelude.as_slice(), [Sync, Fills(a), Sync, Fills(b)] if a == &[1, 2, 3] && b == &[4]));
+    }
 
     #[test]
     fn skipped_noop_lists_collapse_duplicate_write_marks_and_preserve_leading_signal() {
