@@ -196,6 +196,8 @@ pub(crate) const FAST_FP: u32 = 512;
 ///   usual signed-zero and NaN/Inf behavior.
 ///   512 fast-math flags on f32 binary ops (`fast`), hardware `legacyF32ToF16`,
 ///   direct `FMax`/`FMin`/`Frac`/`FMad`/`Saturate`, and f32 algebraic folding.
+///   1024 native float classification and folds for lane counts, uniform
+///   broadcasts, quad differences, float joins, and (with 512) f16 round trips.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

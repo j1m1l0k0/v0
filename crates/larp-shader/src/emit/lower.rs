@@ -57,6 +57,156 @@ fn legacy_product_fast_path_emits_one_instruction() {
     }
 }
 
+/// The ten class bits are sNaN, qNaN, -inf, -normal, -subnormal, -0,
+/// +0, +subnormal, +normal and +inf, in that order.
+pub(super) fn emit_float_class(
+    s: &mut Shader,
+    c: usize,
+    x: V,
+    mask: V,
+    f16: bool,
+    native: bool,
+) -> V {
+    if native
+        && !f16
+        && let Some(mask) = s.m.int_value(mask)
+    {
+        let mask = mask as u32 & 0x3ff;
+        if matches!(mask, 0 | 0x3ff) {
+            return s.m.bool(mask != 0);
+        }
+        let invert = mask.count_ones() > 5 && mask != 0x1f8;
+        let test = if invert { mask ^ 0x3ff } else { mask };
+        if let Some(bit) = f32_class_test(s, c, x, test) {
+            return if invert {
+                let yes = s.m.bool(true);
+                s.m.bin(c, Bin::Xor, bit, yes)
+            } else {
+                bit
+            };
+        }
+    }
+
+    let k = |s: &mut Shader, v: u32| s.m.i32(v);
+    let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
+        (10, 15, 0x1F, 0x03FF, 0x0200)
+    } else {
+        (23, 31, 0xFF, 0x7F_FFFF, 0x40_0000)
+    };
+    let (k_exp, k_sign, k_emax, mant, quiet) = (
+        k(s, exp_sh),
+        k(s, sign_sh),
+        k(s, exp_mask),
+        k(s, mant_mask),
+        k(s, quiet_bit),
+    );
+    let e = s.m.bin(c, Bin::LShr, x, k_exp);
+    let e = s.m.bin(c, Bin::And, e, k_emax);
+    let m = s.m.bin(c, Bin::And, x, mant);
+    let neg = s.m.bin(c, Bin::LShr, x, k_sign);
+    let zero = k(s, 0);
+    let (e0, emax) = (
+        s.m.cmp(c, pred::EQ, e, zero),
+        s.m.cmp(c, pred::EQ, e, k_emax),
+    );
+    let m0 = s.m.cmp(c, pred::EQ, m, zero);
+    let q = s.m.bin(c, Bin::And, x, quiet);
+    let q = s.m.cmp(c, pred::NE, q, zero);
+    // Positive classes 6-9; negative ones are 11 minus those.
+    let (normal, inf, zero_c, denorm) = (k(s, 8), k(s, 9), k(s, 6), k(s, 7));
+    let t = s.m.select(c, m0, zero_c, denorm);
+    let t = s.m.select(c, e0, t, normal);
+    let t = s.m.select(c, emax, inf, t);
+    let eleven = k(s, 11);
+    let mirrored = s.m.bin(c, Bin::Sub, eleven, t);
+    let is_neg = s.m.cmp(c, pred::NE, neg, zero);
+    let t = s.m.select(c, is_neg, mirrored, t);
+    let (one, snan) = (k(s, 1), k(s, 0));
+    let nan_class = s.m.select(c, q, one, snan);
+    let yes = s.m.bool(true);
+    let nan = s.m.bin(c, Bin::Xor, m0, yes);
+    let nan = s.m.bin(c, Bin::And, nan, emax);
+    let t = s.m.select(c, nan, nan_class, t);
+    let bit = s.m.bin(c, Bin::LShr, mask, t);
+    let bit = s.m.bin(c, Bin::And, bit, one);
+    s.m.cmp(c, pred::NE, bit, zero)
+}
+
+fn f32_class_test(s: &mut Shader, block: usize, x: V, mask: u32) -> Option<V> {
+    const SIGN: u32 = 0x8000_0000;
+    const INF: u32 = 0x7f80_0000;
+    const QUIET_NAN: u32 = 0x7fc0_0000;
+    const MIN_NORMAL: u32 = 0x0080_0000;
+    let special = |s: &mut Shader, opcode| {
+        let f = s.m.cast(block, Cast::Bitcast, x, s.t.f32);
+        s.op(
+            block,
+            "isSpecialFloat.f32",
+            Attr::ReadNone,
+            s.t.i1,
+            opcode,
+            &[f],
+        )
+    };
+    let cmp = |s: &mut Shader, pred, value, constant| {
+        let k = s.m.i32(constant);
+        s.m.cmp(block, pred, value, k)
+    };
+    let magnitude = |s: &mut Shader| {
+        let clear_sign = s.m.i32(!SIGN);
+        s.m.bin(block, Bin::And, x, clear_sign)
+    };
+    let range = |s: &mut Shader, value, start, end| {
+        let first = s.m.i32(start);
+        let offset = s.m.bin(block, Bin::Sub, value, first);
+        cmp(s, pred::IULT, offset, end - start)
+    };
+    Some(match mask {
+        0x003 => special(s, 8),  // Both NaNs.
+        0x204 => special(s, 9),  // Both infinities.
+        0x1f8 => special(s, 10), // All finite classes.
+        0x108 => special(s, 11), // Both normals.
+        0x207 => {
+            let finite = special(s, 10);
+            let yes = s.m.bool(true);
+            s.m.bin(block, Bin::Xor, finite, yes)
+        }
+        // NaNs and just one infinity. Their complements include finite
+        // numbers and the other infinity.
+        0x007 | 0x203 => {
+            let nan = special(s, 8);
+            let inf = cmp(s, pred::EQ, x, INF | if mask == 0x007 { SIGN } else { 0 });
+            s.m.bin(block, Bin::Or, nan, inf)
+        }
+        0x004 => cmp(s, pred::EQ, x, SIGN | INF),
+        0x200 => cmp(s, pred::EQ, x, INF),
+        0x020 => cmp(s, pred::EQ, x, SIGN),
+        0x040 => cmp(s, pred::EQ, x, 0),
+        0x060 => {
+            // An fcmp against zero could also match flushed denormals.
+            let abs = magnitude(s);
+            cmp(s, pred::EQ, abs, 0)
+        }
+        0x001 => {
+            let abs = magnitude(s);
+            range(s, abs, INF + 1, QUIET_NAN)
+        }
+        0x002 => {
+            let abs = magnitude(s);
+            cmp(s, pred::IUGE, abs, QUIET_NAN)
+        }
+        0x008 => range(s, x, SIGN | MIN_NORMAL, SIGN | INF),
+        0x100 => range(s, x, MIN_NORMAL, INF),
+        0x010 => range(s, x, SIGN | 1, SIGN | MIN_NORMAL),
+        0x080 => range(s, x, 1, MIN_NORMAL),
+        0x090 => {
+            let abs = magnitude(s);
+            range(s, abs, 1, MIN_NORMAL)
+        }
+        _ => return None,
+    })
+}
+
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -640,7 +790,7 @@ pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read
 
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
-/// Per IR block: every lane of the wave that started the program runs it – no per-lane branch
+/// Per IR block: every lane of the wave that started the program runs it â€“ no per-lane branch
 /// separates it from the entry (it lies in no lane branch's region: the blocks reachable from
 /// the branch that do not post-dominate it). None with an indirect exit (not followed).
 pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
@@ -769,7 +919,7 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
 
 /// Per IR block: it ends in a per-lane branch that is reached again from itself by way of
 /// blocks only some lanes run ([`lane_regions`]), and the lanes it lets go come together again
-/// with those that stay (the branch has a post-dominator) – the test of a loop each lane
+/// with those that stay (the branch has a post-dominator) â€“ the test of a loop each lane
 /// leaves on its own. Every lane runs such a block once ([`all_lane_blocks`] counts it in),
 /// but a further round holds only the lanes still going around: the threads of a group pass
 /// through it a different number of times, and all of them run on behind the loop. None with
@@ -1994,7 +2144,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
     false
 }
 
-/// The widest wave the host GPU runs (0: not known – no host-specific forms); see
+/// The widest wave the host GPU runs (0: not known â€“ no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -2498,8 +2648,8 @@ impl<'a> Lower<'a> {
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
-            // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
-            // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
+            // wave64 program whose cross-lane code stays inside 32-lane halves â€“ DPP rows,
+            // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there â€“ runs
             // exactly in waves of 32: the thread relabelling makes each host wave one half of a
             // console wave (lanes 32k..32k+31); so does `ds_bpermute`, which permutes within
             // each half of a wave of 64. Not when it crosses halves (`v_mbcnt`,
@@ -2522,7 +2672,7 @@ impl<'a> Lower<'a> {
                     // waves, which exchange through their own pair of dwords.)
                     // LDS the console shares within its one wave without barriers: split into
                     // two waves of 32, a group barrier before every LDS access keeps their order
-                    // – where every thread of the group gets there (no lane branch around it,
+                    // â€“ where every thread of the group gets there (no lane branch around it,
                     // no guard), else a barrier would hang the group
                     let lds = |i: &Inst| {
                         matches!(i.fields, Fields::Ds { .. })
@@ -2547,7 +2697,7 @@ impl<'a> Lower<'a> {
                         let mut lds_ok = !split || within(&all);
                         // A barrier is passed by every thread of the group, each time: not so
                         // in the test of a loop each lane leaves on its own, which the lanes
-                        // pass a different number of times ([`own_loop_tests`]) – a thread
+                        // pass a different number of times ([`own_loop_tests`]) â€“ a thread
                         // that left early would wait at the barrier behind the loop while the
                         // others wait at this one, and from there on the group's barriers are
                         // no longer the same ones for all (CS_SortRayTiles, a1bf269d5b19f025:
@@ -4599,9 +4749,24 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
+        let mut f = self.unmodified_fsrc(inst, k)?;
+        if v.abs >> k & 1 != 0 {
+            f = self.unary(6, f);
+        }
+        if v.neg >> k & 1 != 0 {
+            let z = self.s.m.f32(0x8000_0000);
+            f = self.s.m.bin(self.cur, Bin::Sub, z, f);
+        }
+        Ok(f)
+    }
+
+    fn unmodified_fsrc(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
         let op = *v.src.get(k).ok_or("a missing operand")?;
         let selected = Self::sdwa_src(inst, k);
-        let mut f = match op {
+        Ok(match op {
             _ if selected.is_some() => {
                 let (sel, sext) = selected.expect("checked");
                 let x = self.operand(inst, &op)?;
@@ -4633,15 +4798,7 @@ impl<'a> Lower<'a> {
                 let x = self.operand(inst, &op)?;
                 self.as_float(x)
             }
-        };
-        if v.abs >> k & 1 != 0 {
-            f = self.unary(6, f);
-        }
-        if v.neg >> k & 1 != 0 {
-            let z = self.s.m.f32(0x8000_0000);
-            f = self.s.m.bin(self.cur, Bin::Sub, z, f);
-        }
-        Ok(f)
+        })
     }
 
     /// Whether [`Self::fsrc`] reads sources `j` and `k` of `inst` as one value: the
@@ -4989,7 +5146,7 @@ impl<'a> Lower<'a> {
     /// +0 on the hardware, where the host's function of the rounded angle
     /// gives about 1e-7. Infinities and NaN give NaN.
     /// shortcut: below 2^-12 turns the hardware scales by a slightly
-    /// different constant than 2π (a last-place difference).
+    /// different constant than 2Ï€ (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
         let whole = self.unary(26, x);
@@ -5012,7 +5169,7 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, exact, zero, r)
     }
 
-    /// The high dword of a 32 × 32-bit product.
+    /// The high dword of a 32 Ã— 32-bit product.
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -5030,12 +5187,12 @@ impl<'a> Lower<'a> {
         self.s.m.extract(c, product, 0)
     }
 
-    /// `0 × anything = 0`, as in D3D9: the product of sources 0 and 1 of `inst`, `a`
+    /// `0 Ã— anything = 0`, as in D3D9: the product of sources 0 and 1 of `inst`, `a`
     /// and `b` as [`Self::fsrc`] reads them.
     ///
     /// A source multiplied by itself is the plain product, which gives the same bits for
-    /// every value: the legacy rule gives +0 where `x == 0` holds (±0, and a denormal
-    /// where the host's compare flushes it), and there `x × x` is +0 too (a denormal's
+    /// every value: the legacy rule gives +0 where `x == 0` holds (Â±0, and a denormal
+    /// where the host's compare flushes it), and there `x Ã— x` is +0 too (a denormal's
     /// square is below half the least denormal, so +0 to nearest whether the host
     /// flushes or not); everywhere else the legacy product is the plain one.
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
@@ -6231,8 +6388,23 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         if pick.iter().all(|&q| q == pick[0]) {
+            // A synthetic DXIL split can be lane-divergent even if its
+            // original IR block executes in whole quads.
+            if self.s.pixel
+                && self.block[self.cur_ir] == Some(c)
+                && super::shader_opt() & super::bitcode::opt::IDIOMS != 0
+                && self
+                    .quad_whole
+                    .get_or_insert_with(|| quad_blocks(self.x.st))
+                    .as_ref()
+                    .is_some_and(|blocks| blocks[self.cur_ir])
+            {
+                self.s.m.mark_whole_quad(c);
+            }
             let k = self.s.m.i32(pick[0]);
-            return self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[x, k]);
+            return self
+                .s
+                .op(c, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[x, k]);
         }
         // the exchange each position reads through: 0 its own lane, 1 across x, 2 across y,
         // 3 the diagonal
@@ -6242,7 +6414,11 @@ impl<'a> Lower<'a> {
         for &d in &by {
             if across[d as usize].is_none() {
                 let op = self.s.m.i8(d as u8 - 1);
-                across[d as usize] = Some(self.s.op(c, "quadOp.i32", Attr::NoUnwind, i32t, 123, &[x, op]));
+                across[d as usize] =
+                    Some(
+                        self.s
+                            .op(c, "quadOp.i32", Attr::NoUnwind, i32t, 123, &[x, op]),
+                    );
             }
         }
         let read = |d: u32| across[d as usize].expect("made above");
@@ -6714,7 +6890,7 @@ impl<'a> Lower<'a> {
             _ => 1,
         };
         // (byte offset, dwords) per element; read2/write2 scale their two
-        // offsets by the element size (×64 for st64).
+        // offsets by the element size (Ã—64 for st64).
         let pair = |n: &str| -> Vec<(u32, u32)> {
             let w = width(n);
             let scale = 4 * w * if n.contains("st64") { 64 } else { 1 };
@@ -6933,7 +7109,7 @@ impl<'a> Lower<'a> {
     /// otherwise a NaN loses to a number (two quiet NaNs give the data);
     /// numbers compare as floats with -0 below +0.
     // shortcut: f32 denormals compare as kept; with the console's MODE
-    // flushing them they would order as ±0 first (MODE is not modelled).
+    // flushing them they would order as Â±0 first (MODE is not modelled).
     fn lds_float_min_max(&mut self, p: V, data: V, max: bool) -> V {
         let pre = self.cur;
         let init = self.s.m.load(pre, p);
@@ -11768,69 +11944,34 @@ impl<'a> Lower<'a> {
                 // Bit k of src1 tests class k: signalling NaN, quiet NaN,
                 // -inf, -normal, -denormal, -0, +0, +denormal, +normal, +inf.
                 let f16 = ty == "f16";
-                let x = if f16 {
-                    let Fields::Valu(v) = &inst.fields else {
-                        unreachable!()
+                let native = super::shader_opt() & super::bitcode::opt::IDIOMS != 0;
+                let Fields::Valu(v) = &inst.fields else {
+                    unreachable!()
+                };
+                let x = if f16 || native {
+                    // Classify the encoded bits, including signed zeros, denormals and
+                    // the quiet bit of a NaN. Apply abs/neg without float arithmetic.
+                    let (mut x, sign) = if f16 {
+                        (self.half_src(inst, 0)?, 0x8000)
+                    } else {
+                        let x = self.unmodified_fsrc(inst, 0)?;
+                        (self.as_int(x), 0x8000_0000)
                     };
-                    let mut h = self.half_src(inst, 0)?;
                     if v.abs & 1 != 0 {
-                        let m = self.s.m.i32(0x7FFF);
-                        h = self.s.m.bin(c, Bin::And, h, m);
+                        let m = self.s.m.i32(sign - 1);
+                        x = self.s.m.bin(c, Bin::And, x, m);
                     }
                     if v.neg & 1 != 0 {
-                        let s = self.s.m.i32(0x8000);
-                        h = self.s.m.bin(c, Bin::Xor, h, s);
+                        let sign = self.s.m.i32(sign);
+                        x = self.s.m.bin(c, Bin::Xor, x, sign);
                     }
-                    h
+                    x
                 } else {
                     let x = self.fsrc(inst, 0)?;
                     self.as_int(x)
                 };
                 let mask = self.src(inst, 1)?;
-                let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-                let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
-                    (10, 15, 0x1F, 0x03FF, 0x0200)
-                } else {
-                    (23, 31, 0xFF, 0x7F_FFFF, 0x40_0000)
-                };
-                let (k_exp, k_sign, k_emax, mant, quiet) = (
-                    k(self, exp_sh),
-                    k(self, sign_sh),
-                    k(self, exp_mask),
-                    k(self, mant_mask),
-                    k(self, quiet_bit),
-                );
-                let e = self.s.m.bin(c, Bin::LShr, x, k_exp);
-                let e = self.s.m.bin(c, Bin::And, e, k_emax);
-                let m = self.s.m.bin(c, Bin::And, x, mant);
-                let neg = self.s.m.bin(c, Bin::LShr, x, k_sign);
-                let zero = k(self, 0);
-                let (e0, emax) = (
-                    self.s.m.cmp(c, pred::EQ, e, zero),
-                    self.s.m.cmp(c, pred::EQ, e, k_emax),
-                );
-                let m0 = self.s.m.cmp(c, pred::EQ, m, zero);
-                let q = self.s.m.bin(c, Bin::And, x, quiet);
-                let q = self.s.m.cmp(c, pred::NE, q, zero);
-                // Positive classes 6-9; negative ones are 11 minus those.
-                let (normal, inf, zero_c, denorm) =
-                    (k(self, 8), k(self, 9), k(self, 6), k(self, 7));
-                let t = self.s.m.select(c, m0, zero_c, denorm);
-                let t = self.s.m.select(c, e0, t, normal);
-                let t = self.s.m.select(c, emax, inf, t);
-                let eleven = k(self, 11);
-                let mirrored = self.s.m.bin(c, Bin::Sub, eleven, t);
-                let is_neg = self.s.m.cmp(c, pred::NE, neg, zero);
-                let t = self.s.m.select(c, is_neg, mirrored, t);
-                let (one, snan) = (k(self, 1), k(self, 0));
-                let nan_class = self.s.m.select(c, q, one, snan);
-                let yes = self.s.m.bool(true);
-                let nan = self.s.m.bin(c, Bin::Xor, m0, yes);
-                let nan = self.s.m.bin(c, Bin::And, nan, emax);
-                let t = self.s.m.select(c, nan, nan_class, t);
-                let bit = self.s.m.bin(c, Bin::LShr, mask, t);
-                let bit = self.s.m.bin(c, Bin::And, bit, one);
-                self.s.m.cmp(c, pred::NE, bit, zero)
+                emit_float_class(&mut self.s, c, x, mask, f16, native)
             }
             "f32" | "f16" => {
                 // Always false or true, NaNs included: constants, as for the
@@ -13044,7 +13185,7 @@ impl<'a> Lower<'a> {
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
     // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
+    // operand adds 8 Ã— the slice).
     fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());

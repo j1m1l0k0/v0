@@ -5,7 +5,7 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub mod opt;
 mod pairs;
@@ -217,6 +217,8 @@ pub(crate) struct Module {
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     fast_fp: bool,
+    /// Pixel blocks where the lowerer proved the quad executes together.
+    whole_quad: HashSet<usize>,
 }
 
 impl Module {
@@ -332,6 +334,10 @@ impl Module {
     /// fast-math algebraic folding in [`Module::optimise`].
     pub fn set_fast_fp(&mut self, on: bool) {
         self.fast_fp = on;
+    }
+
+    pub fn mark_whole_quad(&mut self, block: usize) {
+        self.whole_quad.insert(block);
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).
