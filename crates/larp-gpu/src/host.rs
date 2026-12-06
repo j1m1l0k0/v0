@@ -1695,9 +1695,9 @@ pub(crate) struct HostList {
     /// recorded since the list opened. Empty / state-only lists are skipped
     /// at `ExecuteCommandLists` (`Host::submit`).
     gpu_work: std::sync::atomic::AtomicU8,
-    /// The twin known to match its depth texture when `gpu_work` is
+    /// What the last depth copy made equal when `gpu_work` is
     /// GPU_TWIN_SYNCED. The list holds both sides for the recording.
-    synced_twin: std::sync::atomic::AtomicUsize,
+    synced_twin: Mutex<Option<TwinSync>>,
     /// Title barriers can be replayed on a submission prelude when the
     /// list only records barriers and no depth-twin work or other commands.
     barrier_batches: Mutex<Vec<crate::barriers::Batch>>,
@@ -1728,6 +1728,44 @@ pub(crate) struct HostList {
 /// An allocator and a closed list of their own (the card copies' lists,
 /// [`Host::own_pair`]).
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// The recording at the end of a submission's final fence group.
+pub(crate) enum SubmissionTail<'a> {
+    Title(&'a HostList),
+    CopyBack(&'a HostList, &'a ID3D12GraphicsCommandList),
+}
+
+impl SubmissionTail<'_> {
+    pub(crate) fn list(&self) -> &ID3D12GraphicsCommandList {
+        match self {
+            Self::Title(title) => &title.list,
+            Self::CopyBack(_, list) => list,
+        }
+    }
+
+    pub(crate) fn mark(&self, name: &'static str) {
+        match self {
+            Self::Title(title) => crate::cardzones::own(title, name),
+            Self::CopyBack(_, list) => crate::cardzones::layer(list, false, name),
+        }
+    }
+
+    pub(crate) fn finish_mark(&self) {
+        if let Self::CopyBack(_, list) = self {
+            crate::cardzones::layer_close(list);
+        }
+    }
+
+    fn close(self, lists: &mut Vec<Option<ID3D12CommandList>>) {
+        match self {
+            Self::Title(title) => title.finish_pending_close(),
+            Self::CopyBack(owner, list) => {
+                owner.close_behind(list);
+                lists.push(Some((*list).clone().into()));
+            }
+        }
+    }
+}
 
 /// The places in [`HostList::leases`].
 const LEASE_LIST: usize = 0;
@@ -2145,7 +2183,7 @@ fn record_twin_copy(
     twin: &crate::resource::Twin,
     sub: [u32; 6],
     colour: bool,
-) {
+) -> bool {
     let whole = sub == crate::barriers::WHOLE;
     let [mips, slices, _] = depth.shape();
     let depth = &depth.texture;
@@ -2188,14 +2226,14 @@ fn record_twin_copy(
                 }
             }
         }
-        return;
+        return true;
     };
     // A stencil plane and its twin: each mip and slice of the plane goes
     // into the buffer, laid out as the host lays the plane out for copies,
     // and from the buffer into the other texture, whole subresources both
     // times. In the depth texture the stencil plane's subresources follow
     // the depth plane's; the twin has the one plane.
-    let Some(host) = host() else { return };
+    let Some(host) = host() else { return false };
     // SAFETY: a live texture.
     let of = unsafe { depth.GetDesc() };
     let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
@@ -2249,6 +2287,7 @@ fn record_twin_copy(
         }
         list.ResourceBarrier(&[transition(through, source, common)]);
     }
+    true
 }
 
 /// Whether device-removed data is on (`LARP_D3D12_DRED`, in every
@@ -5962,7 +6001,7 @@ impl Host {
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
-                synced_twin: std::sync::atomic::AtomicUsize::new(0),
+                synced_twin: Mutex::new(None),
                 barrier_batches: Mutex::default(),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
@@ -6050,16 +6089,12 @@ impl Host {
         &self,
         number: u64,
         prelude: &mut Vec<PreludeWork<CardFill>>,
-        tail: &mut Option<&HostList>,
+        tail: Option<&HostList>,
         lists: &mut Vec<Option<ID3D12CommandList>>,
     ) -> bool {
-        let tail = match prelude_target(tail, !prelude.is_empty()) {
-            PreludeTarget::Nothing => return false,
-            PreludeTarget::Close(title) => {
-                title.finish_pending_close();
-                return false;
-            }
-            PreludeTarget::Append(title) => {
+        let tail = match (tail, prelude.is_empty()) {
+            (_, true) => return false,
+            (Some(title), false) => {
                 let name = if matches!(prelude.as_slice(), [PreludeWork::TitleBarriers(_)]) {
                     "layer: title's barriers"
                 } else {
@@ -6069,10 +6104,9 @@ impl Host {
                 // timestamp heap retains its usual capacity check.
                 crate::cardzones::own(title, name);
                 Self::record_prelude(&title.list, prelude, Some(&title.list7));
-                title.finish_pending_close();
                 return false;
             }
-            PreludeTarget::Standalone => self.small_list(),
+            (None, false) => self.small_list(),
         };
         let Some(small) = tail else {
             fail(format_args!("no host list for the submission prelude"));
@@ -6972,7 +7006,7 @@ impl Host {
         &self,
         runs: &[&HostList],
         flown: bool,
-        tail: Option<&ID3D12GraphicsCommandList>,
+        tail: Option<&SubmissionTail<'_>>,
     ) -> Option<CardPlan> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
@@ -7250,7 +7284,8 @@ impl Host {
                     fail(format_args!("no host list for the compare of host copies in the card's memory"))
                 })
             });
-            let list = tail.or_else(|| check.as_ref().map(|(_, list)| list)).expect("an existing or new tail list");
+            let list = tail.map(SubmissionTail::list).or_else(|| check.as_ref().map(|(_, list)| list))
+                .expect("an existing or new tail list");
             // SAFETY: the list's last run finished (its submission was
             // waited for, and it came back after that); live buffers; the
             // compare's own root signature.
@@ -7260,7 +7295,12 @@ impl Host {
                         allocator.Reset()?;
                         list.Reset(allocator, None)?;
                     }
-                    crate::cardzones::layer(list, false, "layer: compare of card copies");
+                    const NAME: &str = "layer: compare of card copies";
+                    if let Some(tail) = tail {
+                        tail.mark(NAME);
+                    } else {
+                        crate::cardzones::layer(list, false, NAME);
+                    }
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -7320,8 +7360,10 @@ impl Host {
                         plan.inflight = every;
                         plan.inflight_landed = inflight.landed;
                     }
-                    crate::cardzones::layer_close(list);
-                    if check.is_some() {
+                    if let Some(tail) = tail {
+                        tail.finish_mark();
+                    } else {
+                        crate::cardzones::layer_close(list);
                         list.Close()?;
                         return list.cast().map(Some);
                     }
@@ -8760,7 +8802,7 @@ impl Host {
         let mut firsts = (!late && timing()).then(|| Vec::with_capacity(runs.len()));
         let mut batch = Batch::default();
         let mut prelude = Vec::new();
-        let mut title_tail = None;
+        let mut title_tail: Option<&HostList> = None;
         let fold_barriers = !own && !dred_on();
         #[cfg(feature = "diagnostics")]
         let fold_barriers =
@@ -8845,10 +8887,8 @@ impl Host {
         }
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
-        // Where groups of `lists` end ([`Host::send_groups`]), and per run
-        // the group its list is in.
+        // Where groups of `lists` end ([`Host::send_groups`]).
         let mut ends: Vec<usize> = Vec::new();
-        let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
         let fill_waits = PLANNED.with(|p| {
             let mut waits = FastMap::<usize, Vec<_>>::default();
             for plan in p.borrow().values() {
@@ -8898,8 +8938,16 @@ impl Host {
             let separate = firsts.is_some();
             #[cfg(not(feature = "diagnostics"))]
             let separate = false;
-            let standalone = (send_title_list || write_mark || separate)
-                && self.flush_prelude(this_submission, &mut prelude, &mut title_tail, &mut lists);
+            let standalone = if send_title_list || write_mark || separate {
+                let tail = title_tail.take();
+                let standalone = self.flush_prelude(this_submission, &mut prelude, tail, &mut lists);
+                if let Some(title) = tail {
+                    title.finish_pending_close();
+                }
+                standalone
+            } else {
+                false
+            };
             if i == 0 || standalone {
                 crate::cardzones::layers_before(i, queue);
             }
@@ -8925,24 +8973,19 @@ impl Host {
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
             // the write counts from there, not from the end of the flight.
-            groups_of.push(ends.len());
             if write_mark {
                 ends.push(lists.len());
             }
         }
-        self.flush_prelude(this_submission, &mut prelude, &mut title_tail, &mut lists);
+        self.flush_prelude(this_submission, &mut prelude, title_tail, &mut lists);
         crate::cardzones::layers_before(runs.len(), queue);
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
-        let tail = if own {
-            None
-        } else {
-            crate::copyback::behind(self, runs, this_submission, &mut noted.moves).map(|primary| {
-                let list = primary.cast().unwrap_or_else(|e| fail(format_args!("invalid copy-back command list ({e})")));
-                (primary, list)
-            })
-        };
+        let mut tail = title_tail.map(SubmissionTail::Title);
+        if !own {
+            crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
+        }
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
@@ -9020,11 +9063,9 @@ impl Host {
         // graphics queue ahead of them.
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
-        let card = self.card_before(runs, flown, tail.as_ref().map(|(_, list)| list));
-        if let Some((primary, list)) = tail {
-            let last = runs.last().expect("copy-backs belong to the last title list");
-            last.close_behind(&list);
-            lists.push(Some(primary));
+        let card = self.card_before(runs, flown, tail.as_ref());
+        if let Some(tail) = tail {
+            tail.close(&mut lists);
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
@@ -9072,7 +9113,8 @@ impl Host {
             let closed = closed_ranges(runs);
             let mut backs = Vec::new();
             let mut writes = Vec::new();
-            for (list, group) in runs.iter().zip(groups_of) {
+            let mut group = 0;
+            for list in runs {
                 let deferred = list.deferred();
                 backs.extend(deferred.backs.iter().filter_map(|&(_, at, [row, rows, pitch])| {
                     if row == 0 || rows == 0 {
@@ -9084,6 +9126,7 @@ impl Host {
                 // Each write counts from the signal behind its list's group.
                 let mark = marks.get(group).copied().unwrap_or(fence);
                 writes.extend(deferred.writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
+                group += usize::from(deferred.ends_at_write);
             }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
@@ -9759,6 +9802,7 @@ impl HostList {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
+        *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.indirect_epoch.store(0, Ordering::Relaxed);
         {
@@ -9814,17 +9858,22 @@ impl HostList {
     /// this host list since it opened.
     #[inline(always)]
     pub(crate) fn note_gpu_work(&self) {
-        if self.gpu_work.load(Ordering::Relaxed) != GPU_COMMANDS {
-            self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
+        self.note_gpu_commands(|| false);
+    }
+
+    /// Only known read-only work can retain a synchronized depth region.
+    #[inline(always)]
+    pub(crate) fn note_gpu_commands(&self, preserves_twin: impl FnOnce() -> bool) {
+        let work = self.gpu_work.load(Ordering::Relaxed);
+        let next = work_after_command(work, preserves_twin);
+        if next != work {
+            self.gpu_work.store(next, Ordering::Relaxed);
         }
     }
 
-    /// A synchronization-only command recorded natively. It makes the
-    /// list non-foldable without changing the contents of a synced twin.
+    /// A synchronization-only command recorded natively.
     pub(crate) fn note_gpu_barrier_work(&self) {
-        if self.gpu_work.load(Ordering::Relaxed) < GPU_COMMANDS {
-            self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
-        }
+        self.note_gpu_commands(|| true);
     }
 
     pub(crate) fn invalidate_twin_contents(&self) {
@@ -9877,7 +9926,8 @@ impl HostList {
 
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
-        self.note_gpu_work();
+        let write = wanted & WRITE_STATES != 0;
+        self.note_gpu_commands(|| !write);
         let legal = legal_for(copy.flags(), wanted);
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
@@ -9891,7 +9941,6 @@ impl HostList {
         }
         // (By what the title asks: unordered access to a depth texture,
         // which its host copy's flags do not allow, writes its twin.)
-        let write = wanted & WRITE_STATES != 0;
         let class = use_class(wanted);
         let (before, _new) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
@@ -9997,7 +10046,7 @@ impl HostList {
             from
         };
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
-        self.note_gpu_work();
+        self.note_gpu_barrier_work();
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
     }
@@ -10041,15 +10090,6 @@ impl HostList {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
-        let key = std::sync::Arc::as_ptr(twin) as usize;
-        let can_track = sub == crate::barriers::WHOLE && twin.through.is_none() && twin.plane.is_none();
-        if can_track && twin_contents_match(
-            self.gpu_work.load(Ordering::Relaxed),
-            self.synced_twin.load(Ordering::Relaxed),
-            key,
-        ) {
-            return false;
-        }
         if twin.through.is_some() && sub != crate::barriers::WHOLE {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
@@ -10063,6 +10103,19 @@ impl HostList {
             });
             return false;
         }
+        let sync = TwinSync::for_copy(
+            depth.texture.as_raw() as usize,
+            twin.colour.texture.as_raw() as usize,
+            sub,
+            depth.shape(),
+            twin.plane.is_some(),
+        );
+        if let Some(sync) = sync
+            && self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED
+            && *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) == Some(sync)
+        {
+            return false;
+        }
         self.note_gpu_work();
         self.holds_twin(twin);
         if !colour {
@@ -10071,10 +10124,10 @@ impl HostList {
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
-        record_twin_copy(&self.list, depth, twin, sub, colour);
+        let copied = record_twin_copy(&self.list, depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
-        if can_track {
-            self.synced_twin.store(key, Ordering::Relaxed);
+        if copied && sync.is_some() {
+            *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = sync;
             self.gpu_work.store(GPU_TWIN_SYNCED, Ordering::Relaxed);
         }
         true
@@ -10499,17 +10552,13 @@ impl HostList {
         self.deferred().wrote.iter().map(|(&k, c)| (k, c.clone())).collect()
     }
 
-    /// Records copy-backs behind this submission. The list stays open so
-    /// the submission can append its compare to the same command list.
-    pub(crate) fn record_behind(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<ID3D12CommandList> {
+    /// Opens the fallback when the final fence group has no open title list.
+    pub(crate) fn open_behind(&self) -> Option<SubmissionTail<'_>> {
         let list = self.behind.get_or_init(|| host().and_then(|h| h.copy_back_list())).as_ref()?;
         if let Err(e) = self.open_side(LEASE_BEHIND, list) {
             fail(format_args!("a host list of texture copies back did not open ({e})"));
         }
-        crate::cardzones::layer(list, false, "layer: copies back behind the lists");
-        record(list);
-        crate::cardzones::layer_close(list);
-        Some(list.cast().unwrap_or_else(|e| fail(format_args!("invalid copy-back command list ({e})"))))
+        Some(SubmissionTail::CopyBack(self, list))
     }
 
     fn close_behind(&self, list: &ID3D12GraphicsCommandList) {
@@ -13655,38 +13704,40 @@ enum PreludeWork<T> {
     TitleBarriers(Vec<crate::barriers::Batch>),
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum PreludeTarget<T> {
-    Nothing,
-    Close(T),
-    Append(T),
-    Standalone,
-}
-
-/// Taking the tail ends its recording before the next native list or the
-/// fence. A fence that just ended a group leaves no tail for the next one.
-fn prelude_target<T>(tail: &mut Option<T>, work: bool) -> PreludeTarget<T> {
-    match (tail.take(), work) {
-        (Some(title), true) => PreludeTarget::Append(title),
-        (Some(title), false) => PreludeTarget::Close(title),
-        (None, true) => PreludeTarget::Standalone,
-        (None, false) => PreludeTarget::Nothing,
-    }
-}
-
 fn can_append_prelude(unique: bool, write_mark: bool, separate: bool) -> bool {
     unique && !write_mark && !separate
 }
 
-fn twin_contents_match(work: u8, synced: usize, twin: usize) -> bool {
-    work == GPU_TWIN_SYNCED && synced == twin
+#[inline(always)]
+fn work_after_command(work: u8, preserves_twin: impl FnOnce() -> bool) -> u8 {
+    if work == GPU_TWIN_SYNCED && preserves_twin() { GPU_TWIN_SYNCED } else { GPU_COMMANDS }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TwinSync {
+    depth: usize,
+    colour: usize,
+    sub: [u32; 6],
+}
+
+impl TwinSync {
+    fn for_copy(depth: usize, colour: usize, sub: [u32; 6], shape: [u32; 3], has_plane_pass: bool) -> Option<Self> {
+        // A draw that restores depth alongside the colour copy makes the
+        // pair's contents depend on the plane pass too.
+        if has_plane_pass {
+            return None;
+        }
+        let sub = if shape == [1, 1, 1] && (sub == [0; 6] || sub == [0, 1, 0, 1, 0, 1]) {
+            crate::barriers::WHOLE
+        } else {
+            sub
+        };
+        Some(Self { depth, colour, sub })
+    }
 }
 
 fn queue_barriers<T>(work: &mut Vec<PreludeWork<T>>, batches: Vec<crate::barriers::Batch>) {
-    let mut previous_full = matches!(
-        work.last(),
-        Some(PreludeWork::TitleBarriers(queued)) if queued.last().is_some_and(crate::barriers::Batch::full)
-    );
+    let mut previous_full = ends_in_full_wait(work);
     let keep = |batch: &crate::barriers::Batch| {
         let full = batch.full();
         !(std::mem::replace(&mut previous_full, full) && full)
@@ -13696,14 +13747,24 @@ fn queue_barriers<T>(work: &mut Vec<PreludeWork<T>>, batches: Vec<crate::barrier
     } else {
         let mut batches = batches;
         batches.retain(keep);
-        work.push(PreludeWork::TitleBarriers(batches));
+        if !batches.is_empty() {
+            work.push(PreludeWork::TitleBarriers(batches));
+        }
+    }
+}
+
+fn ends_in_full_wait<T>(work: &[PreludeWork<T>]) -> bool {
+    match work.last() {
+        Some(PreludeWork::Sync) => true,
+        Some(PreludeWork::TitleBarriers(batches)) => batches.last().is_some_and(crate::barriers::Batch::full),
+        _ => false,
     }
 }
 
 /// Join neighboring copies or consecutive full waits within a group. A
 /// full wait between copies stays in that order on the shared list.
 fn queue_prelude<T>(work: &mut Vec<PreludeWork<T>>, sync: bool, mut fills: Vec<T>) {
-    if sync && !matches!(work.last(), Some(PreludeWork::Sync)) {
+    if sync && !ends_in_full_wait(work) {
         work.push(PreludeWork::Sync);
     }
     if !fills.is_empty() {
@@ -13754,17 +13815,6 @@ mod group_plan_tests {
     use super::*;
 
     #[test]
-    fn maintenance_consumes_a_native_tail_once() {
-        let mut tail = Some(3);
-        assert_eq!(prelude_target(&mut tail, true), PreludeTarget::Append(3));
-        assert_eq!(prelude_target(&mut tail, true), PreludeTarget::Standalone);
-        assert_eq!(prelude_target(&mut tail, false), PreludeTarget::Nothing);
-        tail = Some(4);
-        assert_eq!(prelude_target(&mut tail, false), PreludeTarget::Close(4));
-        assert!(tail.is_none());
-    }
-
-    #[test]
     fn fenced_repeated_and_individually_timed_lists_cannot_take_following_maintenance() {
         assert!(can_append_prelude(true, false, false));
         assert!(!can_append_prelude(true, true, false));
@@ -13773,24 +13823,41 @@ mod group_plan_tests {
     }
 
     #[test]
-    fn a_whole_twin_copy_only_covers_the_same_pair_without_intervening_work() {
-        assert!(twin_contents_match(GPU_TWIN_SYNCED, 1, 1));
-        assert!(!twin_contents_match(GPU_TWIN_SYNCED, 1, 2));
-        assert!(!twin_contents_match(GPU_COMMANDS, 1, 1));
-        assert!(!twin_contents_match(GPU_BARRIERS, 1, 1));
-        assert!(!twin_contents_match(GPU_EMPTY, 1, 1));
+    fn a_twin_copy_only_covers_the_same_pair_and_region() {
+        let whole = crate::barriers::WHOLE;
+        let partial = [0; 6];
+        let shape = [2, 1, 1];
+        let sync = TwinSync::for_copy(1, 2, partial, shape, false);
+        assert!(sync.is_some());
+        assert_eq!(sync, TwinSync::for_copy(1, 2, partial, shape, false));
+        assert_ne!(sync, TwinSync::for_copy(3, 2, partial, shape, false));
+        assert_ne!(sync, TwinSync::for_copy(1, 3, partial, shape, false));
+        assert_ne!(sync, TwinSync::for_copy(1, 2, whole, shape, false));
+        assert!(TwinSync::for_copy(1, 2, whole, shape, true).is_none());
+        let one = |sub| TwinSync::for_copy(1, 2, sub, [1, 1, 1], false);
+        assert_eq!(one(whole), one(partial));
+        assert_eq!(one(whole), one([0, 1, 0, 1, 0, 1]));
     }
 
     #[test]
-    fn compare_uses_copy_back_list_when_present() {
-        assert!(new_tail_list_if_needed(true, || panic!("a copy-back list already exists")).is_none());
+    fn only_read_only_commands_retain_a_twin_sync() {
+        assert_eq!(work_after_command(GPU_TWIN_SYNCED, || true), GPU_TWIN_SYNCED);
+        assert_eq!(work_after_command(GPU_TWIN_SYNCED, || false), GPU_COMMANDS);
+        for work in [GPU_EMPTY, GPU_BARRIERS, GPU_COMMANDS] {
+            assert_eq!(work_after_command(work, || panic!("no synchronized twin")), GPU_COMMANDS);
+        }
+    }
+
+    #[test]
+    fn compare_uses_the_title_or_copy_back_tail_when_present() {
+        assert!(new_tail_list_if_needed(true, || panic!("a title or copy-back list is already open")).is_none());
         assert_eq!(new_tail_list_if_needed(false, || "compare"), Some("compare"));
     }
 
     #[test]
     fn folded_title_barriers_run_after_their_own_fills() {
         use crate::barriers::{Batch, FULL, Global};
-        use PreludeWork::{Fills, Sync, TitleBarriers};
+        use PreludeWork::{Fills, TitleBarriers};
 
         let narrower = Global { sync: [0, 0], access: [0, 0] };
         let full = || Batch::new(&[FULL], &[]);
@@ -13802,11 +13869,25 @@ mod group_plan_tests {
         queue_barriers(&mut prelude, vec![full()]);
         assert!(matches!(
             prelude.as_slice(),
-            [Fills(first), TitleBarriers(global), Sync, Fills(second), TitleBarriers(tail)]
+            [Fills(first), TitleBarriers(global), Fills(second), TitleBarriers(tail)]
                 if first == &[1] && second == &[2]
                     && global.iter().map(Batch::full).eq([true, false, true])
                     && tail.iter().map(Batch::full).eq([true])
         ));
+    }
+
+    #[test]
+    fn folded_global_wait_shares_a_repeated_wait_only_when_adjacent() {
+        use crate::barriers::{Batch, FULL};
+        use PreludeWork::{Fills, Sync, TitleBarriers};
+
+        let mut prelude = Vec::new();
+        queue_prelude(&mut prelude, true, vec![]);
+        queue_barriers(&mut prelude, vec![Batch::new(&[FULL], &[])]);
+        queue_prelude(&mut prelude, false, vec![1]);
+        queue_barriers(&mut prelude, vec![Batch::new(&[FULL], &[])]);
+        assert!(matches!(prelude.as_slice(), [Sync, Fills(fills), TitleBarriers(batches)]
+            if fills == &[1] && batches.len() == 1 && batches[0].full()));
     }
 
     #[test]

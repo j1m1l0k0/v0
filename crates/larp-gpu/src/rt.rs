@@ -2087,6 +2087,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+    let ordered_scratches = ordered_scratch_addresses(&scratches);
     let mut jobs = Vec::new();
     for i in 0..count {
         let d = descs as u64 + i * 80;
@@ -2109,7 +2110,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let Some((block, span)) = placed(dest, need, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
+            let Some(scratch) = title_scratch(dest, scratches[i as usize], &ordered_scratches) else { continue };
             job.block = Some(block);
             job.span = span.map(|s| (s, need));
             job.scratch = Some(scratch);
@@ -2123,7 +2124,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// title's scratch buffer (`rt_BuildBvhBatch_dup` hands each build of a batch the next range
 /// of it, on 256 bytes, of the size its prebuild returned, the host's), as the host address
 /// of the buffer's copy, and the bytes to the next build's range in the same call (`all`, the
-/// call's scratch addresses) or to the buffer's end. The title's buffer is memory the card
+/// sorted scratch addresses) or to the buffer's end. The title's buffer is memory the card
 /// owns (`gbuf_new_rw_transient`: the alias pool or the write-combined heap), whose copy is a
 /// buffer in the card's memory with unordered access that nothing copies in or out
 /// (`crate::shadow`, `owned_copy`), kept by the list it is used on; between batches that
@@ -2150,7 +2151,7 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
         return refuse(C_SCRATCH_NOT_OWNED);
     };
     let left = copy.left(at);
-    let range = all.iter().filter(|&&s| s > at).min().map_or(left, |&next| (next - at).min(left));
+    let range = scratch_range(all, at, left);
     let gpu = copy.gpu(at);
     // D3D12 wants a build's scratch on 256 bytes; the title's are (its cursor steps by 256 from
     // its buffer's start), so the host's are when the copy begins where the title's buffer does.
@@ -2159,6 +2160,20 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
     }
     COPIES.with(|c| c.borrow_mut().push((copy, at, range)));
     Some((gpu, range))
+}
+
+fn ordered_scratch_addresses(addresses: &[u64]) -> std::borrow::Cow<'_, [u64]> {
+    if addresses.is_sorted() {
+        return std::borrow::Cow::Borrowed(addresses);
+    }
+    let mut sorted = addresses.to_vec();
+    sorted.sort_unstable();
+    std::borrow::Cow::Owned(sorted)
+}
+
+fn scratch_range(sorted: &[u64], at: u64, left: u64) -> u64 {
+    let after = sorted.partition_point(|&address| address <= at);
+    sorted.get(after).map_or(left, |&next| (next - at).min(left))
 }
 
 /// The compacted-size asks of the 80-byte build description at `d`: its post-build
@@ -3562,8 +3577,30 @@ impl BuildBatch {
 
 #[cfg(test)]
 mod build_batch_tests {
-    use super::{BuildBatch, InstanceBatch, InstanceWait, instance_table};
+    use super::{
+        BuildBatch, InstanceBatch, InstanceWait, changed_position_views, instance_table, ordered_scratch_addresses, scratch_range,
+    };
     use std::sync::Arc;
+
+    #[test]
+    fn scratch_ranges_follow_address_order_and_ignore_duplicate_starts() {
+        let inputs = [0x5000, 0x1000, 0, 0x1100, 0x1000];
+        let sorted = ordered_scratch_addresses(&inputs);
+        assert_eq!(scratch_range(&sorted, 0x1000, 0x1000), 0x100);
+        assert_eq!(scratch_range(&sorted, 0x1100, 0x200), 0x200);
+        assert_eq!(scratch_range(&sorted, 0x5000, 0x800), 0x800);
+        assert_eq!(inputs[0], 0x5000);
+        assert!(matches!(ordered_scratch_addresses(&sorted), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn position_views_rebind_only_when_their_gpu_address_changes() {
+        let mut previous = None;
+        assert_eq!(changed_position_views(&mut previous, [0, 2, 3, 4]), [true; 4]);
+        assert_eq!(changed_position_views(&mut previous, [0, 2, 3, 4]), [false; 4]);
+        assert_eq!(changed_position_views(&mut previous, [0, 5, 3, 6]), [false, true, false, true]);
+        assert_eq!(changed_position_views(&mut previous, [0, 5, 3, 6]), [false; 4]);
+    }
 
     #[test]
     fn instance_dispatches_bind_once_and_wait_for_prior_work_or_a_reused_array() {
@@ -3762,6 +3799,7 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
     let align = |a: u64| (a & !15, (a & 15) as u32);
+    let mut previous_views = None;
     for (k, range) in writes {
         let job = &jobs[*k];
         let geometries = job.geometries.len() as u32;
@@ -3800,14 +3838,24 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
                 0,
                 0,
             ];
+            let output = copies.gpu + range.at;
+            let [bind_vb, bind_ib, bind_tf, bind_out] = changed_position_views(&mut previous_views, [vb, ib, tf, output]);
             // SAFETY: an open list; the inputs live while the list holds them (their copies, the
             // call's decode buffer), the pool as long as the process.
             unsafe {
                 l.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-                l.list.SetComputeRootShaderResourceView(1, vb);
-                l.list.SetComputeRootShaderResourceView(2, ib);
-                l.list.SetComputeRootShaderResourceView(3, tf);
-                l.list.SetComputeRootUnorderedAccessView(4, copies.gpu + range.at);
+                if bind_vb {
+                    l.list.SetComputeRootShaderResourceView(1, vb);
+                }
+                if bind_ib {
+                    l.list.SetComputeRootShaderResourceView(2, ib);
+                }
+                if bind_tf {
+                    l.list.SetComputeRootShaderResourceView(3, tf);
+                }
+                if bind_out {
+                    l.list.SetComputeRootUnorderedAccessView(4, output);
+                }
                 l.list.Dispatch(groups, 1, 1);
             }
             first += triangles;
@@ -3816,6 +3864,10 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
         POS[X_WRITTEN].fetch_add(1, Ordering::Relaxed);
         POS[X_TRIANGLES].fetch_add(u64::from(first), Ordering::Relaxed);
     }
+}
+
+fn changed_position_views(previous: &mut Option<[u64; 4]>, current: [u64; 4]) -> [bool; 4] {
+    previous.replace(current).map_or([true; 4], |old| std::array::from_fn(|i| old[i] != current[i]))
 }
 
 /// Counts (diagnostics) the instances of a top-level build (`described`, as the call read them)

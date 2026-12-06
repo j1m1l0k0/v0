@@ -1376,6 +1376,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             r.as_raw()
         });
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+        crate::cardzones::own(list, "layer: DLSS upscale");
         let result = {
             let _held = lock();
             map.set_resource(c"Color", color);
