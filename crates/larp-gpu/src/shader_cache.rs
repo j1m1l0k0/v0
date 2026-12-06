@@ -158,10 +158,11 @@ fn translation(
 }
 
 /// Whether each screen effect is kept, as the settings asked ([`ask_depth_of_field`],
-/// [`ask_vignette`], [`ask_dark_edges`]); kept unless asked otherwise.
+/// [`ask_vignette`], [`ask_dark_edges`], [`ask_heat_haze`]); kept unless asked otherwise.
 static KEEP_DEPTH_OF_FIELD: AtomicBool = AtomicBool::new(true);
 static KEEP_VIGNETTE: AtomicBool = AtomicBool::new(true);
 static KEEP_DARK_EDGES: AtomicBool = AtomicBool::new(true);
+static KEEP_HEAT_HAZE: AtomicBool = AtomicBool::new(true);
 
 /// The screen effects left out, as they were asked at the first translation ([`postfx_asked`]).
 static ASKED: OnceLock<Strips> = OnceLock::new();
@@ -187,6 +188,13 @@ pub fn ask_dark_edges(kept: bool) {
     ask(&KEEP_DARK_EDGES, kept, "dark_edges", |s| s.gradient);
 }
 
+/// Keeps the heat-haze shimmer distortion (`kept`) or takes the built-in zero-heat-haze skip
+/// path in `PS_EarlyComposite_HeatHaze_*` and `CS_*ApplyDiffusionInScattering_HeatHaze` (the
+/// `F10` `heat_haze` row, `LARP_HEAT_HAZE`); as [`ask_depth_of_field`].
+pub fn ask_heat_haze(kept: bool) {
+    ask(&KEEP_HEAT_HAZE, kept, "heat_haze", |s| s.heat_haze);
+}
+
 fn ask(keep: &AtomicBool, kept: bool, row: &str, left_out: fn(Strips) -> bool) {
     keep.store(kept, Ordering::Relaxed);
     if let Some(&asked) = ASKED.get()
@@ -201,8 +209,13 @@ fn ask(keep: &AtomicBool, kept: bool, row: &str, left_out: fn(Strips) -> bool) {
 }
 
 /// The strips for the screen effects kept or not.
-fn strips_of(depth_of_field: bool, vignette: bool, dark_edges: bool) -> Strips {
-    Strips { vignette: !vignette, gradient: !dark_edges, dof: !depth_of_field }
+fn strips_of(depth_of_field: bool, vignette: bool, dark_edges: bool, heat_haze: bool) -> Strips {
+    Strips {
+        vignette: !vignette,
+        gradient: !dark_edges,
+        dof: !depth_of_field,
+        heat_haze: !heat_haze,
+    }
 }
 
 /// The screen effects left out, read once at the first translation (the settings ask before
@@ -216,15 +229,17 @@ fn postfx_asked() -> Strips {
             KEEP_DEPTH_OF_FIELD.load(Ordering::Relaxed),
             KEEP_VIGNETTE.load(Ordering::Relaxed),
             KEEP_DARK_EDGES.load(Ordering::Relaxed),
+            KEEP_HEAT_HAZE.load(Ordering::Relaxed),
         );
         if asked.any() {
             tracing::info!(
                 depth_of_field = !asked.dof,
                 vignette = !asked.vignette,
                 dark_edges = !asked.gradient,
-                "screen effects left out (F10 depth_of_field / vignette / dark_edges, \
-                 LARP_DEPTH_OF_FIELD / LARP_VIGNETTE / LARP_DARK_EDGES = 0): the programs they \
-                 change are translated without them"
+                heat_haze = !asked.heat_haze,
+                "screen effects left out (F10 depth_of_field / vignette / dark_edges / heat_haze, \
+                 LARP_DEPTH_OF_FIELD / LARP_VIGNETTE / LARP_DARK_EDGES / LARP_HEAT_HAZE = 0): \
+                 the programs they change are translated without them"
             );
         }
         asked
@@ -253,7 +268,12 @@ fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&rules);
     hasher.update(b"postfx strips");
-    hasher.update(&[u8::from(strips.vignette), u8::from(strips.gradient), u8::from(strips.dof)]);
+    hasher.update(&[
+        u8::from(strips.vignette),
+        u8::from(strips.gradient),
+        u8::from(strips.dof),
+        u8::from(strips.heat_haze),
+    ]);
     *hasher.finalize().as_bytes()
 }
 
@@ -580,8 +600,9 @@ mod tests {
             postfx_key([7; 32], Strips { vignette: true, ..none }),
             postfx_key([7; 32], Strips { gradient: true, ..none }),
             postfx_key([7; 32], Strips { dof: true, ..none }),
+            postfx_key([7; 32], Strips { heat_haze: true, ..none }),
             postfx_key([7; 32], Strips { vignette: true, gradient: true, ..none }),
-            postfx_key([7; 32], Strips { vignette: true, gradient: true, dof: true }),
+            postfx_key([7; 32], Strips { vignette: true, gradient: true, dof: true, heat_haze: true }),
         ];
         for (n, key) in keys.iter().enumerate() {
             assert_ne!(*key, [7; 32]);
@@ -595,11 +616,15 @@ mod tests {
     fn each_effect_left_out_is_its_own_strip() {
         let none = Strips::default();
         // Every effect kept, as by default: nothing is left out.
-        assert_eq!(strips_of(true, true, true), none);
-        assert!(!strips_of(true, true, true).any());
-        assert_eq!(strips_of(false, true, true), Strips { dof: true, ..none });
-        assert_eq!(strips_of(true, false, true), Strips { vignette: true, ..none });
-        assert_eq!(strips_of(true, true, false), Strips { gradient: true, ..none });
-        assert_eq!(strips_of(false, false, false), Strips { vignette: true, gradient: true, dof: true });
+        assert_eq!(strips_of(true, true, true, true), none);
+        assert!(!strips_of(true, true, true, true).any());
+        assert_eq!(strips_of(false, true, true, true), Strips { dof: true, ..none });
+        assert_eq!(strips_of(true, false, true, true), Strips { vignette: true, ..none });
+        assert_eq!(strips_of(true, true, false, true), Strips { gradient: true, ..none });
+        assert_eq!(strips_of(true, true, true, false), Strips { heat_haze: true, ..none });
+        assert_eq!(
+            strips_of(false, false, false, false),
+            Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
+        );
     }
 }

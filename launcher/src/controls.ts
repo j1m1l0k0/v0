@@ -208,6 +208,7 @@ export const postfxFields: string[] = [
   'vignette',
   'aim_vignette',
   'dark_edges',
+  'heat_haze',
 ]
 
 /** Dedicated Upscaling & Frame Gen tab fields. */
@@ -259,6 +260,7 @@ export const friendlyDescriptions: Record<string, string> = {
   vignette: 'Experimental. Off removes corner darkening; uses translated composite shader on next launch.',
   aim_vignette: 'Experimental (build 1.0.2.1). Off removes extra dark vignette when aiming or driving fast.',
   dark_edges: 'Experimental (partial). Off removes dark top/bottom/side screen gradients; re-enable if blocky artifacts appear.',
+  heat_haze: 'Experimental. Off skips heat shimmer distortion in early composite & scattering while keeping sky/atmosphere intact.',
   gamma: 'Display brightness curve. Auto matches the console default (2.40).',
 }
 
