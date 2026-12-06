@@ -92,6 +92,16 @@ impl Default for GraphicsState {
     }
 }
 
+impl GraphicsState {
+    /// Whether this pipeline draws depth-tested world geometry or depth-only
+    /// shadow/pre-pass geometry, which is safe to compile asynchronously on
+    /// background workers while skipping draws for 1–2 frames (keeps
+    /// fullscreen lighting, post-processing, and UI passes synchronous).
+    pub(crate) fn is_depth_tested_geometry(&self) -> bool {
+        self.depth.DepthEnable.as_bool() && self.depth_format != DXGI_FORMAT_UNKNOWN
+    }
+}
+
 /// Integer render target formats: D3D12 cannot blend into them.
 fn integer_format(f: DXGI_FORMAT) -> bool {
     matches!(
@@ -1876,5 +1886,24 @@ mod tests {
         assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_bary)));
         assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_attr_at_vert)));
         assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_missing_attr)));
+    }
+
+    #[test]
+    fn depth_tested_geometry_classifies_world_and_shadow_passes() {
+        // Default has DepthEnable=true but DXGI_FORMAT_UNKNOWN -> fullscreen/no-depth pass (sync).
+        let mut g = GraphicsState::default();
+        assert!(!g.is_depth_tested_geometry());
+
+        // Depth-only / shadow pass (NumRenderTargets = 0, D32_FLOAT) -> async.
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        assert!(g.is_depth_tested_geometry());
+
+        // Depth-tested world geometry (NumRenderTargets = 1, D32_FLOAT) -> async.
+        g.targets.NumRenderTargets = 1;
+        assert!(g.is_depth_tested_geometry());
+
+        // Fullscreen lighting / post-process / UI with DepthEnable=false -> sync.
+        g.depth.DepthEnable = false.into();
+        assert!(!g.is_depth_tested_geometry());
     }
 }

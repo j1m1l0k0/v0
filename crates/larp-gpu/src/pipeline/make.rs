@@ -205,6 +205,24 @@ impl Pending {
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
     }
 
+    /// Graphics state of this pipeline, following `base` for quad-mask
+    /// variants whose state lives on the base pipeline.
+    fn graphics_state(&self) -> Option<&GraphicsState> {
+        self.graphics
+            .as_deref()
+            .or_else(|| self.base.as_deref().and_then(|b| b.graphics.as_deref()))
+    }
+
+    /// Whether this pipeline is a non-lasting depth-tested world geometry,
+    /// depth-only/shadow, or quad-mask geometry pipeline that can compile
+    /// asynchronously without stalling the frame.
+    fn is_async_geometry(&self) -> bool {
+        !self.lasting()
+            && self
+                .graphics_state()
+                .is_some_and(GraphicsState::is_depth_tested_geometry)
+    }
+
     /// Its shaders with the title's names for them, from their containers
     /// (diagnostics).
     #[cfg(feature = "diagnostics")]
@@ -335,7 +353,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     start(p, REQUESTED);
     if waits_for_all() {
-        wait_for(p, frame);
+        if !p.is_async_geometry() || wait_all_graphics() {
+            wait_for(p, frame);
+        }
     } else {
         wait(p, frame);
         if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
@@ -343,6 +363,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// `LARP_WAIT_PIPELINES=1` forces synchronous waits even on depth-tested world
+/// geometry and shadow PSOs (useful for deterministic benchmarks or debugging).
+fn wait_all_graphics() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_WAIT_PIPELINES").is_some_and(|v| v == "1"))
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
@@ -464,7 +491,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    if claim(p) {
+    let made_here_flag = claim(p);
+    if made_here_flag {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else {
@@ -486,6 +514,32 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    if waited >= Duration::from_millis(50) {
+        let kind = if p.computes() {
+            "compute"
+        } else if p.lasting() {
+            "bake"
+        } else if p
+            .graphics_state()
+            .is_some_and(GraphicsState::is_depth_tested_geometry)
+        {
+            "graphics_depth"
+        } else {
+            "graphics_no_depth"
+        };
+        let rts = p
+            .graphics_state()
+            .map_or(0, |g| g.targets.NumRenderTargets);
+        tracing::info!(
+            ms = waited.as_millis() as u64,
+            kind,
+            rts,
+            made_here = made_here_flag,
+            frame,
+            being_made = waiting(),
+            "pipeline: stall on draw/dispatch"
+        );
+    }
     let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(e) = episode.as_mut() {
         e.waits += 1;

@@ -3,7 +3,7 @@ use serde::Serialize;
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Hardware {
-    gpu: Option<String>,
+    pub gpu: Option<String>,
     vram_bytes: Option<usize>,
     logical_cores: usize,
     os: String,

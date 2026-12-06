@@ -74,6 +74,52 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+fn ps_single_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+#[cfg(windows)]
+fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
+    let script = format!(
+        "$p = Start-Process -FilePath {} -ArgumentList 'nvprofile' -WorkingDirectory {} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+        ps_single_quote(&exe.to_string_lossy()),
+        ps_single_quote(&root.to_string_lossy()),
+    );
+    command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+        .status()
+        .is_ok_and(|s| s.success() || s.code() == Some(3))
+}
+
+#[cfg(not(windows))]
+fn run_nvprofile_elevated(_exe: &Path, _root: &Path) -> bool {
+    false
+}
+
+/// Silently ensures the NVIDIA driver shader-heap profile is registered for
+/// `vodka.exe` before launching Play; prompts UAC once only when exit code 2
+/// indicates the profile needs administrator privileges to be created/updated.
+fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
+    let is_nvidia = crate::hardware::detect()
+        .gpu
+        .is_some_and(|gpu| gpu.to_ascii_lowercase().contains("nvidia"));
+    if !is_nvidia || !exe.is_file() {
+        return;
+    }
+    let Ok(status) = command(exe).current_dir(root).arg("nvprofile").status() else {
+        return;
+    };
+    if status.code() == Some(2) {
+        output.message("Applying NVIDIA driver shader profile (UAC prompt)…");
+        output.note("NVIDIA driver shader heap profile needs one-time administrator approval.");
+        if run_nvprofile_elevated(exe, root) {
+            output.note("NVIDIA driver shader heap profile applied.");
+        } else {
+            output.note("Skipped NVIDIA driver shader heap profile (elevation canceled or failed); continuing launch.");
+        }
+    }
+}
+
 pub fn runtime_dir(exe: &Path) -> Result<PathBuf> {
     config::validate_path("larpExe", exe)?;
     Ok(exe
@@ -431,7 +477,9 @@ impl Runner {
     ) -> Result<RunReport> {
         let kind = output.status.kind;
         match kind {
-            Kind::Play => {}
+            Kind::Play => {
+                ensure_nvprofile(&config.paths.larp_exe, root, output);
+            }
             Kind::Shaders => {
                 first
                     .arg("prepare-shaders")
@@ -443,6 +491,17 @@ impl Runner {
             }
         };
         let report = self.execute(first, output)?;
+        if kind == Kind::Profile
+            && report.exit.code() == Some(2)
+            && !self.active.lock().unwrap().cancelled
+        {
+            output.message("Applying NVIDIA shader profile (UAC prompt)…");
+            if run_nvprofile_elevated(&config.paths.larp_exe, root) {
+                let mut recheck = prepare_command(config, root, kind)?;
+                recheck.arg("nvprofile");
+                return self.execute(recheck, output);
+            }
+        }
         if kind == Kind::Shaders
             && !report.exit.success()
             && report.unknown_prepare
