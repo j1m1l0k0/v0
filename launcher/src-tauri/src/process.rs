@@ -82,6 +82,33 @@ pub fn runtime_dir(exe: &Path) -> Result<PathBuf> {
         .to_owned())
 }
 
+fn resolve_runtime_dir(root: &Path, game_dir: &Path, subdir: &str, marker: &str) -> Option<PathBuf> {
+    [root.join(subdir), game_dir.join("bin").join(subdir)]
+        .into_iter()
+        .find(|dir| dir.join(marker).is_file())
+}
+
+fn resolve_mfg_unlocker(
+    root: &Path,
+    game_dir: &Path,
+    launch: &config::LaunchOptions,
+    streamline_present: bool,
+) -> Result<Option<PathBuf>> {
+    if !launch.use_mfg_unlocker || !streamline_present {
+        return Ok(None);
+    }
+    if !launch.mfg_unlocker.as_os_str().is_empty() {
+        config::validate_path("mfgUnlocker", &launch.mfg_unlocker)?;
+        return Ok(Some(launch.mfg_unlocker.clone()));
+    }
+    Ok([
+        root.join("mfg").join("MFGUnlocker.dll"),
+        game_dir.join("bin").join("mfg").join("MFGUnlocker.dll"),
+    ]
+    .into_iter()
+    .find(|file| file.is_file()))
+}
+
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let paths = &config.paths;
     let mut child = command(&paths.larp_exe);
@@ -128,17 +155,31 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     config::validate_path("bindings", &paths.bindings)?;
     let data = config::data_dir(&paths.data_dir)?;
     child.env("LARP_DATA_DIR", data);
+    let dlss_dir = resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_dlss.dll")
+        .unwrap_or_else(|| root.join("dlss"));
+    let fsr_dir = resolve_runtime_dir(
+        root,
+        &paths.game_dir,
+        "fsr",
+        "amd_fidelityfx_loader_dx12.dll",
+    )
+    .unwrap_or_else(|| root.join("fsr"));
+    let streamline_dir =
+        resolve_runtime_dir(root, &paths.game_dir, "streamline", "sl.interposer.dll");
     child
-        .env("LARP_DLSS_PATH", root.join("dlss"))
-        .env("LARP_FSR_PATH", root.join("fsr"));
+        .env("LARP_DLSS_PATH", dlss_dir)
+        .env("LARP_FSR_PATH", fsr_dir);
+    if let Some(ref dir) = streamline_dir {
+        child.env("LARP_STREAMLINE_DIR", dir);
+    }
     if !paths.bindings.as_os_str().is_empty() {
         child.env("LARP_MNK_BINDINGS", &paths.bindings);
     }
 
     let launch = &config.launch;
-    config::validate_path("mfgUnlocker", &launch.mfg_unlocker)?;
-    if !launch.mfg_unlocker.as_os_str().is_empty() {
-        child.env("LARP_MFG_UNLOCKER", &launch.mfg_unlocker);
+    if let Some(mfg) = resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
+    {
+        child.env("LARP_MFG_UNLOCKER", mfg);
     }
     if launch.resolution != DEFAULT {
         let resolution = SETTINGS.iter().find(|def| def.key == "resolution").unwrap();
@@ -530,5 +571,32 @@ mod tests {
         );
         assert_eq!(progress("PROGRESS 0/0"), None);
         assert_eq!(progress("containers   10 (1 duplicates skipped)"), None);
+    }
+
+    #[test]
+    fn mfg_unlocker_auto_resolves_and_requires_streamline() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("bin");
+        let game = temp.path().join("game");
+        let mfg = root.join("mfg").join("MFGUnlocker.dll");
+        fs::create_dir_all(mfg.parent().unwrap()).unwrap();
+        fs::write(&mfg, b"dll").unwrap();
+
+        let mut launch = config::LaunchOptions::default();
+        assert!(launch.use_mfg_unlocker);
+        assert_eq!(
+            resolve_mfg_unlocker(&root, &game, &launch, false).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_mfg_unlocker(&root, &game, &launch, true).unwrap(),
+            Some(mfg.clone())
+        );
+
+        launch.use_mfg_unlocker = false;
+        assert_eq!(
+            resolve_mfg_unlocker(&root, &game, &launch, true).unwrap(),
+            None
+        );
     }
 }

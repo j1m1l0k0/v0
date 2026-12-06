@@ -4,17 +4,17 @@ Downloads and verifies the Windows x64 runtimes from their publishers.
 .PARAMETER Destination
 Directory containing larp.exe. Defaults to the parent of the scripts directory.
 .PARAMETER Components
-Runtimes to install. Defaults to D3D12, DLSS, Streamline, FSR, and SDL3.
+Runtimes to install. Defaults to D3D12, DLSS, Streamline, MFG, FSR, and SDL3.
 .EXAMPLE
-.\scripts\get-runtimes.ps1 -Components D3D12,DLSS,FSR,SDL3
+.\scripts\get-runtimes.ps1 -Components D3D12,DLSS,Streamline,MFG,SDL3
 .EXAMPLE
 .\scripts\get-runtimes.ps1 -Destination F:\Games\larp-60fps -WhatIf
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [string]$Destination = (Join-Path $PSScriptRoot '..'),
-    [ValidateSet('D3D12', 'DLSS', 'Streamline', 'FSR', 'SDL3')]
-    [string[]]$Components = @('D3D12', 'DLSS', 'Streamline', 'FSR', 'SDL3'),
+    [ValidateSet('D3D12', 'DLSS', 'Streamline', 'MFG', 'FSR', 'SDL3')]
+    [string[]]$Components = @('D3D12', 'DLSS', 'Streamline', 'MFG', 'FSR', 'SDL3'),
     [switch]$Help
 )
 
@@ -73,6 +73,15 @@ $runtimes = @{
             (New-RuntimeFile '3rd-party-licenses.md' 'CB251639994465F31D2178C16ACEDF1FF4F9CEF1C370A09782ED36D4C86C1DCA')
             (New-RuntimeFile 'nvngx_dlss.license.txt' '3027F23CA5A46DD9CB8183FBD522983A86F64D7DAAC5982912BF9F214671F294' 'bin/x64/nvngx_dlss.license.txt')
             (New-RuntimeFile 'reflex.license.txt' 'EBF83C07FB3B2939908C3795D887AFDE3161C89A28BA391724EFC784CE1BDABE' 'bin/x64/reflex.license.txt')
+        )
+    }
+    MFG = @{
+        Label = 'Universal MFG-Unlocker 1.7.3 (dashdogy/MFG-Unlocker)'
+        Folder = 'mfg'
+        Archive = 'https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip'
+        ArchiveSha256 = '004A22747FD00AA0EA906B5D9A6F2F7EF35578631B7F3849DA73CBA811CD1222'
+        Files = @(
+            (New-RuntimeFile 'MFGUnlocker.dll' 'AE31D1D40AD47C017E7A61C94B40EE828475EBC544BF4A84711C70B7FA46DB7C')
         )
     }
     FSR = @{

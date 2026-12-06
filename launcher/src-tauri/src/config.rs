@@ -54,13 +54,14 @@ pub struct LaunchOptions {
     pub lazy_pipelines: bool,
     pub perf_overlay: bool,
     pub dstorage_cache_gb: Option<u64>,
+    pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
 }
 
 impl Default for LaunchOptions {
     fn default() -> Self {
         Self {
-            console: "series-x".into(),
+            console: "series-s".into(),
             resolution: DEFAULT.into(),
             skip_intro: true,
             stream_budget: None,
@@ -71,9 +72,10 @@ impl Default for LaunchOptions {
             rt: "hardware".into(),
             mip_bias: None,
             subrender_workers: 8,
-            lazy_pipelines: false,
+            lazy_pipelines: true,
             perf_overlay: false,
             dstorage_cache_gb: None,
+            use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
         }
     }
@@ -151,13 +153,7 @@ impl Config {
                 larp_exe,
                 data_dir,
                 bindings,
-                cache_dir: from_env("LARP_CACHE_DIR").unwrap_or_else(|| {
-                    if Path::new("F:/DevCaches").is_dir() {
-                        PathBuf::from("F:/DevCaches/larp-launcher/shaders")
-                    } else {
-                        base.join("cache")
-                    }
-                }),
+                cache_dir: from_env("LARP_CACHE_DIR").unwrap_or_else(|| base.join("cache")),
                 shader_replace: from_env("LARP_SHADER_REPLACE").unwrap_or_default(),
             },
             ..Self::default()

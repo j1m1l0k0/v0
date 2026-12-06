@@ -1,13 +1,7 @@
 export type Values = Record<string, string>
 export type Tab = 'Play' | 'Settings' | 'Runtimes' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsCategory =
-  | 'all'
-  | 'display'
-  | 'upscaling'
-  | 'performance'
-  | 'picture'
-  | 'advanced'
+export type SettingsTab = 'graphics' | 'upscaling' | 'game' | 'advanced'
 export type LogFilter = 'all' | 'game' | 'shaders'
 export type PresetId = 'obsidian' | 'paper' | 'zinc' | 'chalk' | 'ink'
 export type BackendPresetId = 'obsidian' | 'paper' | 'zinc' | 'chalk'
@@ -36,6 +30,7 @@ export interface LaunchOptions {
   lazyPipelines: boolean
   perfOverlay: boolean
   dstorageCacheGb: number | null
+  useMfgUnlocker: boolean
   mfgUnlocker: string
 }
 

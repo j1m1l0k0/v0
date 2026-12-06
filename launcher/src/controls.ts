@@ -1,10 +1,11 @@
-import type { Definition, LaunchOptions, Paths, SettingsCategory } from './types'
+import type { Definition, LaunchOptions, Paths, SettingsTab } from './types'
 
 export interface PathFieldMeta {
   key: keyof Paths
   label: string
   shortLabel: string
   optional?: boolean
+  advanced?: boolean
   ext?: string
   help: string
 }
@@ -27,28 +28,29 @@ export const pathFields: PathFieldMeta[] = [
     key: 'dataDir',
     label: 'Data Directory',
     shortLabel: 'Data',
-    help: 'LARP_DATA_DIR · saves & settings.ini',
+    help: 'Saves and settings.ini',
   },
   {
     key: 'cacheDir',
-    label: 'Cache Directory',
+    label: 'Shader Cache Directory',
     shortLabel: 'Cache',
-    help: 'LARP_CACHE_DIR · shader & pipeline cache',
+    help: 'Compiled shaders and pipeline cache',
   },
   {
     key: 'bindings',
-    label: 'M&K Bindings',
+    label: 'Mouse & Keyboard Bindings',
     shortLabel: 'Bindings',
     optional: true,
     ext: 'ini',
-    help: 'Optional bindings.ini · LARP_MNK_BINDINGS',
+    help: 'Optional custom bindings.ini file',
   },
   {
     key: 'shaderReplace',
-    label: 'Shader Replacements',
+    label: 'Shader Replacements Folder',
     shortLabel: 'Shaders',
     optional: true,
-    help: 'Optional override folder · LARP_SHADER_REPLACE',
+    advanced: true,
+    help: 'Leave blank to use bundled shader-replace/',
   },
 ]
 
@@ -72,18 +74,67 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'console',
     label: 'Console Profile',
-    description: 'Target console model and memory layout presented to the title.',
+    description: 'Series S uses less VRAM and hits 60 FPS more easily; Series X uses higher console presets.',
     control: 'segmented',
     choices: [
-      ['series-x', 'Series X'],
       ['series-s', 'Series S'],
+      ['series-x', 'Series X'],
     ],
   },
   {
-    key: 'skipIntro',
-    label: 'Skip Intro',
-    description: 'Passes -skipToIIS on launch to skip startup logos.',
+    key: 'rt',
+    label: 'Ray Tracing',
+    description: 'Hardware ray tracing, or turned off for maximum frame rate.',
+    control: 'segmented',
+    choices: [
+      ['hardware', 'Hardware'],
+      ['off', 'Off'],
+    ],
+  },
+  {
+    key: 'useMfgUnlocker',
+    label: 'Built-in MFG-Unlocker',
+    description: 'Automatically unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30/40 GPUs.',
     control: 'toggle',
+  },
+  {
+    key: 'perfOverlay',
+    label: 'Performance Overlay',
+    description: 'Shows frame time, FPS, and VRAM usage on screen (toggle anytime with F9).',
+    control: 'toggle',
+  },
+  {
+    key: 'skipIntro',
+    label: 'Skip Intro Movies',
+    description: 'Jumps straight past startup logos to the title screen.',
+    control: 'toggle',
+  },
+  {
+    key: 'lazyPipelines',
+    label: 'Lazy Pipeline Compilation',
+    description: 'Compiles GPU pipelines on first draw for faster boot times.',
+    control: 'toggle',
+  },
+  {
+    key: 'subrenderWorkers',
+    label: 'Subrender Workers',
+    description: 'Command recording threads. Recommended: 5–8 workers.',
+    control: 'select',
+    choices: pairChoices(...Array.from({ length: 16 }, (_, i) => String(i + 1))),
+  },
+  {
+    key: 'dlssPreset',
+    label: 'DLSS Render Preset',
+    description: 'Transformer / CNN render preset for DLSS. Layer defaults to Preset K.',
+    control: 'select',
+    choices: [['default', 'Default (K)'], ...pairChoices('K', 'J', 'E', 'D', 'C', 'B', 'A')],
+  },
+  {
+    key: 'mipBias',
+    label: 'Texture Mip Bias',
+    description: 'Overrides layer texture mip bias. Negative values make textures sharper.',
+    control: 'decimal',
+    placeholder: 'Auto',
   },
   {
     key: 'streamBudget',
@@ -104,6 +155,21 @@ export const launchFields: LaunchFieldMeta[] = [
     unit: 'MB',
   },
   {
+    key: 'dstorageCacheGb',
+    label: 'DirectStorage Cache Cap',
+    description: 'Maximum decoded data kept in the DirectStorage disk cache.',
+    control: 'integer',
+    min: 0,
+    placeholder: '256',
+    unit: 'GB',
+  },
+  {
+    key: 'mfgUnlocker',
+    label: 'Custom MFG-Unlocker DLL',
+    description: 'Optional override DLL path. Leave blank to use the built-in verified mfg/MFGUnlocker.dll.',
+    control: 'dll',
+  },
+  {
     key: 'ultimateEdition',
     label: 'Ultimate Edition',
     description: 'Owned add-on entitlement · 9PN4LLBR8RCH',
@@ -115,152 +181,78 @@ export const launchFields: LaunchFieldMeta[] = [
     description: 'Owned add-on entitlement · 9PLVSSH8849X',
     control: 'toggle',
   },
-  {
-    key: 'dlssPreset',
-    label: 'DLSS Render Preset',
-    description: 'Transformer / CNN render preset for DLSS. Layer defaults to Preset K.',
-    control: 'select',
-    choices: [['default', 'Default (K)'], ...pairChoices('K', 'J', 'E', 'D', 'C', 'B', 'A')],
-  },
-  {
-    key: 'mfgUnlocker',
-    label: 'MFG Unlocker DLL',
-    description: 'Optional multi-frame-generation DLL passed via LARP_MFG_UNLOCKER.',
-    control: 'dll',
-  },
-  {
-    key: 'rt',
-    label: 'Ray Tracing',
-    description: 'Hardware ray tracing, or empty ray-tracing bindings when turned off.',
-    control: 'segmented',
-    choices: [
-      ['hardware', 'Hardware'],
-      ['off', 'Off'],
-    ],
-  },
-  {
-    key: 'mipBias',
-    label: 'Texture Mip Bias',
-    description: 'Overrides layer texture mip bias. Negative values produce sharper textures.',
-    control: 'decimal',
-    placeholder: 'Auto',
-  },
-  {
-    key: 'subrenderWorkers',
-    label: 'Subrender Workers',
-    description: 'Command recording threads. Current LARP builds expect 5–8 workers.',
-    control: 'select',
-    choices: pairChoices(...Array.from({ length: 16 }, (_, i) => String(i + 1))),
-  },
-  {
-    key: 'lazyPipelines',
-    label: 'Lazy Pipelines',
-    description: 'Compiles GPU pipelines on first draw instead of preloading at startup.',
-    control: 'toggle',
-  },
-  {
-    key: 'perfOverlay',
-    label: 'Performance Overlay',
-    description: 'Displays the built-in LARP frame-time and VRAM overlay at startup (F9).',
-    control: 'toggle',
-  },
-  {
-    key: 'dstorageCacheGb',
-    label: 'DirectStorage Cache Cap',
-    description: 'Maximum decoded data kept in the DirectStorage cache.',
-    control: 'integer',
-    min: 0,
-    placeholder: '256',
-    unit: 'GB',
-  },
 ]
 
-export interface SettingsSectionMeta {
-  id: Exclude<SettingsCategory, 'all' | 'advanced'>
-  name: string
-  shortName: string
-  description: string
-  fields: string[]
-}
-
-export const settingsSections: SettingsSectionMeta[] = [
-  {
-    id: 'display',
-    name: 'Display & Launch',
-    shortName: 'Display & Launch',
-    description: 'Console target, resolution, frame-rate cap, budgets, and launch flags.',
-    fields: [
-      'console',
-      'resolution',
-      'frame_rate',
-      'skipIntro',
-      'streamBudget',
-      'cardBudget',
-      'ultimateEdition',
-      'viceCityPack',
-    ],
-  },
-  {
-    id: 'upscaling',
-    name: 'Upscaling & Frame Gen',
-    shortName: 'Upscaling & FG',
-    description: 'DLSS / FSR upscaling, sharpening, frame generation, and low-latency pacing.',
-    fields: [
-      'upscaler',
-      'upscaler_mode',
-      'dlssPreset',
-      'upscaler_sharpening',
-      'frame_generation',
-      'frame_generator',
-      'mfgUnlocker',
-      'reflex',
-    ],
-  },
-  {
-    id: 'performance',
-    name: 'Performance & RT',
-    shortName: 'Performance & RT',
-    description: 'Ray tracing, texture memory, worker threads, and pipeline compilation.',
-    fields: [
-      'rt',
-      'texture_detail',
-      'mipBias',
-      'subrenderWorkers',
-      'lazyPipelines',
-      'perfOverlay',
-      'dstorageCacheGb',
-    ],
-  },
-  {
-    id: 'picture',
-    name: 'Picture',
-    shortName: 'Picture',
-    description: 'Native render scale, anti-aliasing, motion blur, gamma, and sync interval.',
-    fields: [
-      'scaling_mode',
-      'taa',
-      'motion_blur',
-      'motion_blur_limit',
-      'motion_blur_scale',
-      'gamma',
-      'sync_interval',
-    ],
-  },
-]
-
-export const categoryPills: { id: SettingsCategory; label: string }[] = [
-  { id: 'all', label: 'All' },
-  { id: 'display', label: 'Display & Launch' },
+export const settingsTabs: { id: SettingsTab; label: string }[] = [
+  { id: 'graphics', label: 'Graphics' },
   { id: 'upscaling', label: 'Upscaling & Frame Gen' },
-  { id: 'performance', label: 'Performance & RT' },
-  { id: 'picture', label: 'Picture' },
+  { id: 'game', label: 'Game & Paths' },
   { id: 'advanced', label: 'Advanced' },
 ]
+
+/** Player-facing primary Graphics tab fields (in clean player priority order). */
+export const graphicsTabFields: string[] = [
+  'console',
+  'resolution',
+  'frame_rate',
+  'rt',
+  'texture_detail',
+  'motion_blur',
+  'gamma',
+  'perfOverlay',
+]
+
+/** Dedicated Upscaling & Frame Gen tab fields. */
+export const upscalingTabFields: string[] = [
+  'upscaler',
+  'upscaler_mode',
+  'upscaler_sharpening',
+  'frame_generation',
+  'frame_generator',
+  'useMfgUnlocker',
+  'reflex',
+]
+
+/** Game & everyday paths tab (launch preference + core user directories). */
+export const gameTabLaunchFields: string[] = ['skipIntro']
+export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
+
+/** Advanced tuning fields moved cleanly out of everyday tabs. */
+export const advancedEngineFields: string[] = [
+  'lazyPipelines',
+  'subrenderWorkers',
+  'dlssPreset',
+  'mipBias',
+  'streamBudget',
+  'cardBudget',
+  'dstorageCacheGb',
+  'scaling_mode',
+  'taa',
+  'motion_blur_limit',
+  'motion_blur_scale',
+  'sync_interval',
+]
+
+export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition', 'viceCityPack']
+
+/** Friendly player-facing description overrides for common settings.ini fields. */
+export const friendlyDescriptions: Record<string, string> = {
+  resolution: 'Output display resolution.',
+  frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
+  upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS or FSR.',
+  upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS.',
+  upscaler_sharpening: 'Post-upscale sharpening strength.',
+  frame_generation: 'Inserts generated frames between rendered frames for smoother motion.',
+  frame_generator: 'DLSS uses NVIDIA Streamline (highest image quality); FSR works on any GPU.',
+  reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
+  texture_detail: 'Lowering texture detail saves VRAM on 8 GB GPUs.',
+  motion_blur: 'Camera and object motion blur.',
+  gamma: 'Display brightness curve. Auto matches the console default (2.40).',
+}
 
 export interface SegmentedOption {
   value: string
   label: string
-  /** Optional raw setting values that visually highlight this segment (e.g. 'off' maps to 'default' when default is off). */
   matches?: string[]
 }
 
@@ -342,8 +334,9 @@ export const runtimeHighlights: Record<string, string> = {
   agility: 'Core D3D12',
   sdl: 'Window & Input',
   dlss: 'RTX Upscaling',
-  fsr: 'FSR + RTX 30-Series FG',
-  streamline: 'RTX 40/50 DLSS FG',
+  fsr: 'Universal FSR',
+  streamline: 'DLSS Frame Gen + Reflex',
+  mfg: 'RTX 20/30/40 DLSS FG Unlocker',
 }
 
 /* Crisp 1.5px stroke monochrome SVG icons (100% inline, CSP 'self' compliant) */
@@ -369,4 +362,5 @@ export const icons = {
   download: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.8M5 7.5 8 10.6l3-3.1M3 13h10"/></svg>`,
   upload: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 10.5V2.7M5 5.6 8 2.5l3 3.1M3 13h10"/></svg>`,
   info: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="M8 7.3v3.5"/><circle cx="8" cy="5.1" r=".6" fill="currentColor" stroke="none"/></svg>`,
+  arrowRight: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M8.8 4.2 12.5 8l-3.7 3.8"/></svg>`,
 }

@@ -113,7 +113,7 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "fsr",
         title: "AMD FidelityFX 2.4.0",
-        detail: "FSR upscaling and 2x frame generation, including GeForce RTX 30-series.",
+        detail: "FSR upscaling and universal 2× frame generation for any Direct3D 12 GPU.",
         folder: "fsr",
         source: Source::Files {
             base: "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/signedbin",
@@ -139,7 +139,7 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "streamline",
         title: "NVIDIA Streamline 2.14.16",
-        detail: "DLSS frame generation for GeForce RTX 40 and 50 series.",
+        detail: "Native DLSS frame generation and Reflex (RTX 40/50 native; RTX 20/30 with MFG-Unlocker).",
         folder: "streamline",
         source: Source::Archive {
             url: "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip",
@@ -178,6 +178,21 @@ const PACKAGES: &[Package] = &[
                 "8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7",
             ),
         ],
+    },
+    Package {
+        id: "mfg",
+        title: "Universal MFG-Unlocker 1.7.3",
+        detail: "Unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30/40 series (dashdogy/MFG-Unlocker).",
+        folder: "mfg",
+        source: Source::Archive {
+            url: "https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip",
+            pin: Some("004a22747fd00aa0ea906b5d9a6f2f7ef35578631b7f3849da73cba811cd1222"),
+        },
+        members: &[Member::new(
+            "MFGUnlocker.dll",
+            "MFGUnlocker.dll",
+            "ae31d1d40ad47c017e7a61c94b40ee828475ebc544bf4a84711c70b7fa46db7c",
+        )],
     },
 ];
 

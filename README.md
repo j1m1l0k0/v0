@@ -16,35 +16,38 @@ Download `larp-60fps-win64.zip` and `SHA256SUMS.txt` from the same release. Comp
 
 ### GUI launcher
 
-If the package includes `larp-launcher.exe`, keep it beside `larp.exe` and open it. Point the launcher to your Xbox Series title executable, install the missing runtimes through the launcher or the script below, select **Series S**, and launch. Select 1920×1080 and your preferred upscaler and frame generator. The launcher uses Microsoft Edge WebView2.
+Keep `larp-launcher.exe` beside `larp.exe` and open it. Point it to your game folder, install the verified runtimes (including NVIDIA Streamline and built-in **MFG-Unlocker** for RTX 20/30/40 DLSS Frame Generation), adjust your quick graphics settings on the Play screen, and hit **Play**. Settings auto-save directly to `settings.ini` and the launcher config. The launcher uses Microsoft Edge WebView2.
 
 ### Command line
 
-Open PowerShell in the extracted folder. This example downloads the Direct3D runtime, DLSS, FidelityFX, and SDL3 for controller input. Use `-Components D3D12` for the Direct3D runtime alone. Add `Streamline` if you intend to use NVIDIA DLSS Frame Generation. The downloader verifies the files and saves their upstream license terms beside them.
+Open PowerShell in the extracted folder. This example downloads the Direct3D runtime, DLSS, Streamline, MFG-Unlocker (for RTX 20/30/40 DLSS Frame Generation), FidelityFX, and SDL3. Use `-Components D3D12` for the Direct3D runtime alone. The downloader verifies pinned SHA-256 digests and saves upstream license terms beside them.
 
 ```powershell
-.\scripts\get-runtimes.ps1 -Components D3D12,DLSS,FSR,SDL3
+.\scripts\get-runtimes.ps1 -Components D3D12,DLSS,Streamline,MFG,FSR,SDL3
 $env:LARP_DLSS_PATH = Join-Path $PWD.Path 'dlss'
+$env:LARP_STREAMLINE_DIR = Join-Path $PWD.Path 'streamline'
+$env:LARP_MFG_UNLOCKER = Join-Path $PWD.Path 'mfg\MFGUnlocker.dll'
 $env:LARP_FSR_PATH = Join-Path $PWD.Path 'fsr'
 $env:LARP_RESOLUTION = '1920x1080'
 $env:LARP_FRAME_RATE = '60'
 .\larp.exe run 'F:\Games\Xbox Series Title\game_scarlett_master.exe' --execute --console series-s
 ```
 
-If you installed Streamline, set `$env:LARP_STREAMLINE_DIR = Join-Path $PWD.Path 'streamline'` before launching. Run `.\larp.exe config` to see the active data and cache paths. On Windows they default to `%LOCALAPPDATA%\larp\data` and `%LOCALAPPDATA%\larp\cache`. Set `LARP_DATA_DIR` and `LARP_CACHE_DIR` to use other locations outside the source checkout.
+Run `.\larp.exe config` to see the active data and cache paths. On Windows they default to `%LOCALAPPDATA%\larp\data` and `%LOCALAPPDATA%\larp\cache`. Set `LARP_DATA_DIR` and `LARP_CACHE_DIR` to use other locations outside the source checkout.
 
-### DLSS upscaling with FSR 3 Frame Generation on RTX 30-series
+### Native DLSS Frame Generation on RTX 20/30/40/50 (Built-in MFG-Unlocker)
 
-Install both the DLSS and FidelityFX components. Select **DLSS** upscaling, **Quality** upscaler mode, **FSR** as the frame generator, and **2×** frame generation. You can set those options in the launcher or in `settings.ini` under the title ID directory in your larp data folder:
+On NVIDIA RTX GPUs (including RTX 20/30/40 series), the launcher integrates [Universal MFG-Unlocker v1.7.3](https://github.com/dashdogy/MFG-Unlocker) directly alongside NVIDIA Streamline so you get **native DLSS Frame Generation (2×–4×) + NVIDIA Reflex** with much higher visual quality than FSR Frame Generation:
 
 ```ini
 upscaler = dlss
 upscaler_mode = quality
-frame_generator = fsr
+frame_generator = dlss
 frame_generation = 2x
+reflex = on
 ```
 
-The FSR analytical frame generation path supports compatible GPUs across vendors, including RTX 30-series. DLSS upscaling still requires a compatible NVIDIA RTX GPU. The benchmark figures below count rendered frames with frame generation disabled. [AMD FSR Frame Generation hardware support](https://gpuopen.com/amd-fsr-framegeneration/).
+On AMD and Intel GPUs, select **FSR** for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). The benchmark figures below count native rendered frames with frame generation disabled.
 
 ## Performance
 
@@ -92,3 +95,4 @@ larp 60fps is licensed under **GPL-3.0-or-later**. Third-party source retains it
 - **Darner**, by TrustNo1 and contributors, provided mouse and keyboard bindings, 1:1 mouse look, and map and menu hooks ported from `v2026.12.04.01`. Darner also provided the benchmark baseline. [Darner](https://git.gtahub.st/TrustNo1/Darner).
 - **larp (CNF build)** and its contributors provided the direct source base for this fork. [CNF-larp-GTA-6](https://github.com/roystonfernz21/CNF-larp-GTA-6).
 - **Community Enhanced larp** (`gamingwithhomie/larp`) and its contributors provided several ported correctness and stability fixes (save recovery, indirect-record validation, BC7 dictionary decoding, GPU buffer sync/readback, `Wait32BitValueX` mask, Chapter 1 hang fix, and upload deduplication). [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
+- **Universal MFG-Unlocker** (`dashdogy/MFG-Unlocker`), downloaded on demand with pinned SHA-256 verification by the launcher and `scripts/get-runtimes.ps1`, unlocks native Streamline DLSS Frame Generation on RTX 20/30/40 GPUs. [dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker).
