@@ -77,7 +77,7 @@ Measured apples-to-apples on the deterministic **Prologue cutscene benchmark** (
 | **Time to World Entry** | `60.5 s` | **`52.4 s`** | **-13.4%** (`-8.1 s`) |
 | **Peak VRAM** | `7511 MB` | **`7428 MB`** | **-83 MB** |
 
-Sprints 1–8 reduced D3D12 command-list submissions from **152.5 to 78 lists per frame**, deduplicated per-submission buffer uploads, eliminated read-only depth-twin synchronization, made NIS sharpening zero-copy, and trimmed VRAM reservations. Level 1–5 DXIL compiler passes removed **more than 28,000 static instructions** from the benchmark shader corpus while preserving bit-exact unfused `SV_Position` invariance across depth pre-pass and G-buffer passes. The release also includes 109 native Shader Model 6.6 HLSL replacements, offline `larp prepare-shaders` cache prewarming, post-processing screen-effect toggles, and a standalone desktop launcher (`vodka-launcher.exe`). See the [changelog](CHANGELOG.md) for full details.
+Sprints 1–8 reduced D3D12 command-list submissions from **152.5 to 78 lists per frame**, deduplicated per-submission buffer uploads, eliminated read-only depth-twin synchronization, made NIS sharpening zero-copy, and trimmed VRAM reservations. Level 1–5 DXIL compiler passes removed **more than 28,000 static instructions** from the benchmark shader corpus while preserving bit-exact unfused `SV_Position` invariance across depth pre-pass and G-buffer passes. The release also includes 110 native Shader Model 6.6 HLSL replacements, offline `larp prepare-shaders` cache prewarming, post-processing screen-effect toggles, and a standalone desktop launcher (`vodka-launcher.exe`). See the [changelog](CHANGELOG.md) for full details.
 
 ### Offline shader prewarming
 
