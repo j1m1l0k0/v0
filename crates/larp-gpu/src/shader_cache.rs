@@ -41,6 +41,24 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// Probes the host D3D12 device so view-heap limits and host wave width
+/// match `larp run` before offline cache warming (`prepare-shaders`).
+pub fn prepare_host_for_cache() {
+    let _ = crate::host::host();
+    crate::descriptor::host::probe_view_limit();
+}
+
+/// Translates `container` through the disk shader cache using the exact same
+/// cache key as `larp run`.
+pub fn warm_container(container: &[u8]) -> Result<HostShader, String> {
+    host_shader(container)
+}
+
+/// Shaders found in the disk cache and newly translated during this process.
+pub fn stats() -> (u64, u64) {
+    counts()
+}
+
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
 /// program's key takes its own, [`cached`]), of this file (the entries' encoding), of

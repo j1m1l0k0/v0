@@ -92,6 +92,17 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
+    /// Pre-warm the gameplay disk shader cache (`LARP_CACHE_DIR/shaders`)
+    /// using the exact same host device limits and cache key as `larp run`.
+    PrepareShaders {
+        paths: Vec<PathBuf>,
+        /// Also warm host D3D12 pipelines for each translated shader.
+        #[arg(long)]
+        pipelines: bool,
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -180,6 +191,11 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
+        Command::PrepareShaders {
+            paths,
+            pipelines,
+            jobs,
+        } => translate::prepare_shaders(paths, pipelines, jobs),
         Command::Run {
             exe,
             unimplemented,

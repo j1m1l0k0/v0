@@ -820,3 +820,126 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// Pre-warms the gameplay disk shader cache (`LARP_CACHE_DIR/shaders`) using
+/// the exact same host device limits, wave width, and BLAKE3 cache key as
+/// `larp run`, emitting `PROGRESS <done>/<total>` lines for the launcher.
+pub fn prepare_shaders(
+    paths: Vec<PathBuf>,
+    pipelines: bool,
+    jobs: Option<usize>,
+) -> Result<()> {
+    use std::io::Write as _;
+
+    let paths = crate::default_paths(paths)?;
+    let cfg = larp_core::Config::load()?;
+    let cache_dir = cfg.cache_subdir("shaders")?;
+    larp_hle::modules::d3d12x::use_shader_cache(cache_dir.clone());
+    shader_replace::open().map_err(anyhow::Error::msg)?;
+    larp_hle::modules::d3d12x::prepare_host_for_cache();
+    if pipelines {
+        Host::new().map_err(anyhow::Error::msg)?;
+    }
+
+    println!("cache_dir    {}", cache_dir.display());
+    println!(
+        "host         wave32={} view_heap_limit={} view_title_limit={}",
+        larp_shader::emit::host_uses_wave32(),
+        larp_shader::emit::view_heap_limit(),
+        larp_shader::emit::view_title_limit()
+    );
+    let _ = std::io::stdout().flush();
+
+    // First pass: collect unique shader containers across all input paths so
+    // we report accurate PROGRESS done/total counts.
+    let mut seen: HashSet<blake3::Hash> = HashSet::new();
+    let mut containers: Vec<Vec<u8>> = Vec::new();
+    for root in &paths {
+        for entry in walkdir::WalkDir::new(root)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if !entry.file_type().is_file()
+                || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE
+            {
+                continue;
+            }
+            let Ok(data) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            for src in sources(&data) {
+                let Some(bytes) = src.bytes() else {
+                    continue;
+                };
+                let hash = blake3::hash(&bytes);
+                if seen.insert(hash) {
+                    containers.push(bytes.into_owned());
+                }
+            }
+        }
+    }
+
+    let total = containers.len();
+    println!("PROGRESS 0/{total}");
+    let _ = std::io::stdout().flush();
+    if total == 0 {
+        println!("prepared     0/0 shaders (no shader containers found)");
+        return Ok(());
+    }
+
+    let threads =
+        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let ok_count = AtomicUsize::new(0);
+    let pipe_count = AtomicUsize::new(0);
+    let skip_count = AtomicUsize::new(0);
+    let progress_lock = Mutex::new(());
+
+    std::thread::scope(|s| {
+        for _ in 0..threads.min(total) {
+            s.spawn(|| {
+                let host = pipelines
+                    .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
+                    .flatten();
+                while let Some(bytes) = containers.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    match larp_hle::modules::d3d12x::warm_container(bytes) {
+                        Ok(shader) => {
+                            ok_count.fetch_add(1, Ordering::Relaxed);
+                            if let Some((h, stub_ps)) = &host {
+                                let made = match shader.stage {
+                                    HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
+                                    HwStage::Cs => h.compute_pipeline(&shader).map(drop),
+                                    HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
+                                    _ => host::stub_vs(&shader)
+                                        .and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
+                                };
+                                if made.is_ok() {
+                                    pipe_count.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            skip_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    if d % 64 == 0 || d == total {
+                        let _g = lock(&progress_lock);
+                        println!("PROGRESS {d}/{total}");
+                        let _ = std::io::stdout().flush();
+                    }
+                }
+            });
+        }
+    });
+
+    let (hits, misses) = larp_hle::modules::d3d12x::shader_cache_stats();
+    println!(
+        "prepared     {}/{total} shaders ({hits} cached, {misses} newly translated, {} pipelines, {} skipped)",
+        ok_count.load(Ordering::Relaxed),
+        pipe_count.load(Ordering::Relaxed),
+        skip_count.load(Ordering::Relaxed),
+    );
+    Ok(())
+}
