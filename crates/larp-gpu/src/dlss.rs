@@ -1368,11 +1368,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        let hdr = ctx.flags & FFX_HDR != 0;
+        let sharpen_src = crate::sharpen::prepare_dlss_target(out, hdr);
+        let dlss_out = sharpen_src.as_ref().map_or(out, |(r, _)| {
+            use windows::core::Interface;
+            list.keep(r);
+            r.as_raw()
+        });
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         let result = {
             let _held = lock();
             map.set_resource(c"Color", color);
-            map.set_resource(c"Output", out);
+            map.set_resource(c"Output", dlss_out);
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
@@ -1399,7 +1406,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            if let Some((src, strength)) = sharpen_src {
+                crate::sharpen::record_from(list, state, &src, out, hdr, strength);
+            }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(

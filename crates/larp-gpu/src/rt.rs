@@ -1069,6 +1069,39 @@ fn live() -> Arc<Live> {
     live
 }
 
+/// The instances in a build call can use one immutable upload until the
+/// BLAS map changes. Keep the snapshot alive so its identity cannot be
+/// reused for a different table.
+fn instance_table<T>(
+    cached: &mut Option<(Arc<T>, [u64; 2])>,
+    snapshot: &Arc<T>,
+    upload: impl FnOnce(&T) -> Option<[u64; 2]>,
+) -> Option<[u64; 2]> {
+    if let Some((old, addresses)) = cached
+        && Arc::ptr_eq(old, snapshot)
+    {
+        return Some(*addresses);
+    }
+    let addresses = upload(snapshot)?;
+    *cached = Some((snapshot.clone(), addresses));
+    Some(addresses)
+}
+
+fn upload_instance_table(list: &HostList, live: &Live) -> Option<[u64; 2]> {
+    // Each table entry is a pair of u64s. Keep both root SRVs aligned to
+    // 16 bytes, including the empty-table case.
+    let offsets_at = (live.table.len() * size_of::<u64>()).max(16);
+    let size = offsets_at + (live.offsets.len() * size_of::<u32>()).max(16);
+    let (gpu, data) = list.scratch(size as u64)?;
+    // SAFETY: the list holds `size` upload bytes and the two slices fit
+    // in disjoint regions of that allocation.
+    unsafe {
+        std::ptr::copy_nonoverlapping(live.table.as_ptr(), data.cast(), live.table.len());
+        std::ptr::copy_nonoverlapping(live.offsets.as_ptr(), data.add(offsets_at).cast(), live.offsets.len());
+    }
+    Some([gpu, gpu + offsets_at as u64])
+}
+
 /// What a top level holds of the bottom levels alive when it was built ([`Live`]): the buffers
 /// they lie in, each once (the arena's [`Block`], the [`Slab`]s), the prebuilt ones'
 /// ranges ([`Lease`]) and the spans of the others' bytes in a reserved block ([`Span`]), so
@@ -3049,7 +3082,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array.
-    let mut tables: Vec<(usize, ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
+    let mut tables: Vec<(usize, u64, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
+    let mut table_upload = None;
+    let mut bound_table = None;
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3066,16 +3101,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             continue;
         };
         let live = live();
-        let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
-        let ranges = live.ranges.clone();
-        let bytes = (table.len() as u64 * 8).max(16);
-        let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
-        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-        let bytes = (offsets.len() as u64 * 4).max(16);
-        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+        let Some(addresses) = instance_table(&mut table_upload, &live, |live| upload_instance_table(l, live)) else {
+            continue;
+        };
         let (first, synchronize) = instances_prepared.push(array.at, passes);
         if first {
             ready.copies.instances.bind(l);
@@ -3083,16 +3111,21 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
-        count_instances(&job.described, table, offsets);
+        count_instances(&job.described, &live.table, &live.offsets);
         let array_gpu = ready.copies.gpu + array.at;
+        // SAFETY: a live buffer.
+        let out_gpu = unsafe { out.GetGPUVirtualAddress() };
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, (table.len() / 2) as u32, bias, 0];
+            let constants = [job.count, (live.table.len() / 2) as u32, bias, 0];
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
-            l.list.SetComputeRootShaderResourceView(2, table_gpu);
-            l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
-            l.list.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
+            if bound_table != Some(addresses) {
+                l.list.SetComputeRootShaderResourceView(2, addresses[0]);
+                l.list.SetComputeRootShaderResourceView(3, addresses[1]);
+                bound_table = Some(addresses);
+            }
+            l.list.SetComputeRootUnorderedAccessView(4, out_gpu);
             if first {
                 l.list.SetComputeRootUnorderedAccessView(
                     5,
@@ -3100,14 +3133,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 );
             }
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
-            if synchronize {
-                l.list.ResourceBarrier(&[uav_barrier()]);
+            match synchronize {
+                InstanceWait::None => {}
+                InstanceWait::PriorWork => l.list.ResourceBarrier(&[uav_barrier()]),
+                InstanceWait::SameArray => l.list.ResourceBarrier(&[pool_uav_barrier(&ready.copies._pool)]),
             }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
-        tables.push((k, out.clone(), holds, ranges));
+        tables.push((k, out_gpu, live.holds.clone(), live.ranges.clone()));
         written.push(out);
     }
     if !written.is_empty() {
@@ -3141,8 +3176,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     #[allow(clippy::type_complexity)]
     let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
     {
+        let mut tables = tables.into_iter().peekable();
         for (k, job) in jobs.iter_mut().enumerate() {
-            let instances = tables.iter().find(|t| t.0 == k);
+            let instances = tables.next_if(|t| t.0 == k);
             if job.top && job.count > 0 && job.array.is_none() {
                 // No room for its instance array (counted).
                 map().as_mut().and_then(|m| gone(m, job.dest));
@@ -3166,8 +3202,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
-            // SAFETY: a live buffer.
-            let instance_descs = instances.map_or(0, |t| unsafe { t.1.GetGPUVirtualAddress() });
+            let instance_descs = instances.as_ref().map_or(0, |t| t.1);
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             let updating = flags & 0x20 != 0;
@@ -3239,11 +3274,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if let Some(lease) = &lease {
                 l.hold(Box::new(lease.clone()));
             }
-            let holds = instances.map(|t| t.2.clone());
+            let (holds, ranges) = instances.map_or((None, None), |(_, _, holds, ranges)| (Some(holds), Some(ranges)));
             if let Some(h) = &holds {
                 keep_holds(l, h);
             }
-            let ranges = instances.map(|t| t.3.clone());
             if let Some(r) = &ranges {
                 l.hold(Box::new(r.clone()));
             }
@@ -3467,12 +3501,30 @@ struct InstanceBatch {
     arrays: std::collections::HashSet<u64>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum InstanceWait {
+    None,
+    PriorWork,
+    SameArray,
+}
+
 impl InstanceBatch {
     /// Whether to bind the pass and whether to order preceding GPU work.
-    fn push(&mut self, at: u64, already_ordered: bool) -> (bool, bool) {
+    fn push(&mut self, at: u64, already_ordered: bool) -> (bool, InstanceWait) {
         let first = self.arrays.is_empty();
         let repeated = !self.arrays.insert(at);
-        (first, !already_ordered || repeated)
+        let wait = if first && !already_ordered {
+            InstanceWait::PriorWork
+        } else if repeated {
+            // This orders all preceding writes to the pool, so only
+            // remember the array about to be written in the new interval.
+            self.arrays.clear();
+            self.arrays.insert(at);
+            InstanceWait::SameArray
+        } else {
+            InstanceWait::None
+        };
+        (first, wait)
     }
 }
 
@@ -3510,17 +3562,32 @@ impl BuildBatch {
 
 #[cfg(test)]
 mod build_batch_tests {
-    use super::{BuildBatch, InstanceBatch};
+    use super::{BuildBatch, InstanceBatch, InstanceWait, instance_table};
+    use std::sync::Arc;
 
     #[test]
     fn instance_dispatches_bind_once_and_wait_for_prior_work_or_a_reused_array() {
         let mut instances = InstanceBatch::default();
-        assert_eq!(instances.push(0x1000, false), (true, true));
-        assert_eq!(instances.push(0x2000, true), (false, false));
-        assert_eq!(instances.push(0x1000, true), (false, true));
+        assert_eq!(instances.push(0x1000, false), (true, InstanceWait::PriorWork));
+        assert_eq!(instances.push(0x2000, true), (false, InstanceWait::None));
+        assert_eq!(instances.push(0x1000, true), (false, InstanceWait::SameArray));
+        assert_eq!(instances.push(0x2000, true), (false, InstanceWait::None));
+        assert_eq!(instances.push(0x2000, true), (false, InstanceWait::SameArray));
 
         let mut with_decodes = InstanceBatch::default();
-        assert_eq!(with_decodes.push(0x1000, true), (true, false));
+        assert_eq!(with_decodes.push(0x1000, true), (true, InstanceWait::None));
+    }
+
+    #[test]
+    fn instance_upload_reuses_only_the_same_snapshot_and_retries_failure() {
+        let first = Arc::new(1);
+        let second = Arc::new(1);
+        let mut cached = None;
+        assert_eq!(instance_table(&mut cached, &first, |_| Some([16, 32])), Some([16, 32]));
+        assert_eq!(instance_table(&mut cached, &first, |_| panic!("already uploaded")), Some([16, 32]));
+        assert_eq!(instance_table(&mut cached, &second, |_| None), None);
+        assert_eq!(instance_table(&mut cached, &first, |_| panic!("failed upload did not replace it")), Some([16, 32]));
+        assert_eq!(instance_table(&mut cached, &second, |_| Some([48, 64])), Some([48, 64]));
     }
 
     #[test]
@@ -3800,6 +3867,18 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
         },
+    }
+}
+
+fn pool_uav_barrier(pool: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: the barrier borrows the live pool for its call.
+                pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(pool) }),
+            }),
+        },
+        ..uav_barrier()
     }
 }
 

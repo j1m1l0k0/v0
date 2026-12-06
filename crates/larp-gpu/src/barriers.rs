@@ -699,6 +699,12 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
 /// the layout transition.
 const BARRIER_FLAG_DISCARD: u32 = 1;
 
+impl Texture {
+    fn discards_contents(&self) -> bool {
+        self.flags & BARRIER_FLAG_DISCARD != 0 || self.layout.contains(&LAYOUT_UNDEFINED)
+    }
+}
+
 /// Queue-specific UAV / COMMON enhanced-barrier layout values that may touch a
 /// depth texture's colour twin alongside generic `UNORDERED_ACCESS` / `COMMON`.
 fn layout_touches_twin(layout: u32) -> bool {
@@ -1030,7 +1036,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    list.note_gpu_work();
+    list.note_gpu_barrier_work();
     if wait != Wait::ClampAfter {
         list.bump_indirect_epoch();
     }
@@ -1123,8 +1129,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
+        let mut invalidates_twin = false;
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+            invalidates_twin |= texture.discards_contents();
+        }
+        if invalidates_twin {
+            list.invalidate_twin_contents();
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
@@ -1135,12 +1146,15 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             if read.twins.is_empty() {
                 list.note_barriers(&read.kept, &read.textures);
             } else {
-                list.note_gpu_work();
+                list.note_gpu_barrier_work();
             }
             list.bump_indirect_epoch();
             record(&list.list7, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
+        }
+        if invalidates_twin {
+            list.invalidate_twin_contents();
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
@@ -1185,13 +1199,9 @@ pub(crate) fn sync_wait(list: &HostList) {
     recorded(list, stats::SITE_SYNC);
 }
 
-/// The title's wait for earlier work as [`sync_wait`] records it, into
-/// `list`, a list of ours; the error of its cast to
-/// `ID3D12GraphicsCommandList7` if that fails (the host device's lists
-/// have the interface, `crate::host` `enhanced_barriers`).
-pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
-    record(&list.cast()?, &[FULL], &[]);
-    Ok(())
+/// The title's wait for earlier work as [`sync_wait`] records it.
+pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList7) {
+    record(list, &[FULL], &[]);
 }
 
 /// What `crate::barriers` keeps of a host list's draws and barrier calls
@@ -1709,6 +1719,22 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_discard_or_undefined_layout_invalidates_twin_contents_at_a_barrier() {
+        let barrier = Texture {
+            sync: [SYNC_ALL; 2],
+            access: [ACCESS_COMMON; 2],
+            layout: [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_GENERIC_READ],
+            resource: std::ptr::null_mut(),
+            sub: WHOLE,
+            flags: 0,
+        };
+        assert!(!barrier.discards_contents());
+        assert!(Texture { flags: BARRIER_FLAG_DISCARD, ..barrier }.discards_contents());
+        assert!(Texture { layout: [LAYOUT_UNDEFINED, LAYOUT_COMMON], ..barrier }.discards_contents());
+        assert!(Texture { layout: [LAYOUT_COMMON, LAYOUT_UNDEFINED], ..barrier }.discards_contents());
+    }
 
     #[test]
     fn twin_barrier_actions_gates_global_and_discard() {

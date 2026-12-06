@@ -21,7 +21,10 @@
 //! under them, whichever thread recorded, submitted or landed them.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -36,6 +39,9 @@ const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D
 struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
+    /// An exclusive native recording. Check busy allocators without
+    /// acquiring their lease-state locks.
+    recording: AtomicBool,
     state: Mutex<State>,
 }
 
@@ -51,8 +57,6 @@ struct State {
     /// Leases out: lists recorded from it since its reset whose recording
     /// is not done with.
     leases: u32,
-    /// One of those lists is recording.
-    recording: bool,
     /// In a thread's allocators for the frame ([`Taken`]): lists may still
     /// be opened on it.
     taken: bool,
@@ -78,7 +82,7 @@ impl Lease {
     /// The list was closed: the allocator may take another list.
     pub(crate) fn closed(&self) {
         if self.recording.swap(false, Relaxed) {
-            lock(&self.pooled).recording = false;
+            self.pooled.recording.store(false, Release);
         }
     }
 }
@@ -87,7 +91,7 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let mut state = lock(&self.pooled);
         if *self.recording.get_mut() {
-            state.recording = false;
+            self.pooled.recording.store(false, Release);
         }
         state.leases -= 1;
         if state.leases == 0 && !state.taken {
@@ -163,7 +167,7 @@ fn open_with<T>(
                 taken.let_go();
                 taken.frame = frame;
             }
-            let found = taken.by_kind[kind].iter().find(|p| claim(p, frame)).cloned();
+            let found = taken.by_kind[kind].iter().rev().find(|p| claim(p, frame)).cloned();
             match found {
                 Some(p) => Ok(p),
                 None => {
@@ -188,11 +192,10 @@ fn open_with<T>(
 
 /// Claims `pooled` for a list to record on, if none is recording on it.
 fn claim(pooled: &Pooled, frame: u64) -> bool {
-    let mut state = lock(pooled);
-    if state.recording {
+    if pooled.recording.load(Relaxed) || pooled.recording.swap(true, Acquire) {
         return false;
     }
-    state.recording = true;
+    let mut state = lock(pooled);
     state.leases += 1;
     if state.frame != frame {
         state.frame = frame;
@@ -215,7 +218,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, state: Mutex::default() })
+            Arc::new(Pooled { allocator, kind, recording: AtomicBool::new(false), state: Mutex::default() })
         }
     };
     lock(&pooled).taken = taken;

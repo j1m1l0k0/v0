@@ -1695,9 +1695,15 @@ pub(crate) struct HostList {
     /// recorded since the list opened. Empty / state-only lists are skipped
     /// at `ExecuteCommandLists` (`Host::submit`).
     gpu_work: std::sync::atomic::AtomicU8,
+    /// The twin known to match its depth texture when `gpu_work` is
+    /// GPU_TWIN_SYNCED. The list holds both sides for the recording.
+    synced_twin: std::sync::atomic::AtomicUsize,
     /// Title barriers can be replayed on a submission prelude when the
     /// list only records barriers and no depth-twin work or other commands.
     barrier_batches: Mutex<Vec<crate::barriers::Batch>>,
+    /// A logically closed title recording whose worker left the native list
+    /// open. Only the submitter can append commands after that handoff.
+    pending_close: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -1730,6 +1736,12 @@ const LEASE_BEHIND: usize = 1;
 const GPU_EMPTY: u8 = 0;
 const GPU_BARRIERS: u8 = 1;
 const GPU_COMMANDS: u8 = 2;
+const GPU_TWIN_SYNCED: u8 = 3;
+
+/// An open native list holds its allocator exclusively. Limit the number
+/// parked by title workers while waiting for a submission to take them.
+const MOST_PENDING_CLOSES: usize = 64;
+static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
@@ -5950,7 +5962,9 @@ impl Host {
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
+                synced_twin: std::sync::atomic::AtomicUsize::new(0),
                 barrier_batches: Mutex::default(),
+                pending_close: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -6030,37 +6044,77 @@ impl Host {
         }
     }
 
-    /// Records contiguous maintenance before the next title list or fence.
+    /// Records contiguous maintenance before the next title list or fence,
+    /// on the preceding title recording if it still belongs to this group.
     fn flush_prelude(
         &self,
         number: u64,
         prelude: &mut Vec<PreludeWork<CardFill>>,
+        tail: &mut Option<&HostList>,
         lists: &mut Vec<Option<ID3D12CommandList>>,
-    ) {
-        if prelude.is_empty() {
-            return;
-        }
-        let Some(small) = self.small_list() else {
+    ) -> bool {
+        let tail = match prelude_target(tail, !prelude.is_empty()) {
+            PreludeTarget::Nothing => return false,
+            PreludeTarget::Close(title) => {
+                title.finish_pending_close();
+                return false;
+            }
+            PreludeTarget::Append(title) => {
+                let name = if matches!(prelude.as_slice(), [PreludeWork::TitleBarriers(_)]) {
+                    "layer: title's barriers"
+                } else {
+                    "layer: submission maintenance"
+                };
+                // One mark for the entire appended sequence. The title's
+                // timestamp heap retains its usual capacity check.
+                crate::cardzones::own(title, name);
+                Self::record_prelude(&title.list, prelude, Some(&title.list7));
+                title.finish_pending_close();
+                return false;
+            }
+            PreludeTarget::Standalone => self.small_list(),
+        };
+        let Some(small) = tail else {
             fail(format_args!("no host list for the submission prelude"));
         };
         let list = &small.1;
+        Self::record_prelude(list, prelude, None);
+        // SAFETY: this thread owns the open list and its allocator lease.
+        let closed = unsafe { list.Close() }.and_then(|()| list.cast());
+        match closed {
+            Ok(list) => lists.push(Some(list)),
+            Err(e) => fail(format_args!("the submission prelude did not close ({e})")),
+        }
+        keep_small(number, small, Vec::new());
+        true
+    }
+
+    fn record_prelude(
+        list: &ID3D12GraphicsCommandList,
+        prelude: &mut Vec<PreludeWork<CardFill>>,
+        title: Option<&ID3D12GraphicsCommandList7>,
+    ) {
+        let standalone = (title.is_none() && prelude.iter().any(|work| !matches!(work, PreludeWork::Fills(_))))
+            .then(|| list.cast().unwrap_or_else(|e| fail(format_args!("no host barrier interface ({e})"))));
+        let list7 = title.or(standalone.as_ref());
         for work in prelude.drain(..) {
+            if title.is_none() {
+                let name = match &work {
+                    PreludeWork::Sync => "layer: title's waits for earlier work, recorded again",
+                    PreludeWork::TitleBarriers(_) => "layer: title's barriers",
+                    PreludeWork::Fills(_) => "layer: preludes",
+                };
+                crate::cardzones::layer(list, false, name);
+            }
             match work {
-                PreludeWork::Sync => {
-                    crate::cardzones::layer(list, false, "layer: title's waits for earlier work, recorded again");
-                    if let Err(e) = crate::barriers::sync_on(list) {
-                        fail(format_args!("a title list's repeated wait could not be recorded ({e})"));
-                    }
-                }
+                PreludeWork::Sync => crate::barriers::sync_on(list7.expect("barrier interface for a repeated wait")),
                 PreludeWork::TitleBarriers(batches) => {
-                    crate::cardzones::layer(list, false, "layer: title's barriers");
-                    let list7 = list.cast().unwrap_or_else(|e| fail(format_args!("no host barrier interface ({e})")));
+                    let list7 = list7.expect("barrier interface for title barriers");
                     for batch in batches {
-                        batch.record(&list7);
+                        batch.record(list7);
                     }
                 }
                 PreludeWork::Fills(fills) => {
-                    crate::cardzones::layer(list, false, "layer: preludes");
                     // Adjacent fills use separate scratch allocations. Order
                     // their sources once and transition each scratch buffer
                     // once, after all its copies.
@@ -6083,15 +6137,10 @@ impl Host {
                     }
                 }
             }
-            crate::cardzones::layer_close(list);
+            if title.is_none() {
+                crate::cardzones::layer_close(list);
+            }
         }
-        // SAFETY: this thread owns the open list and its allocator lease.
-        let closed = unsafe { list.Close() }.and_then(|()| list.cast());
-        match closed {
-            Ok(list) => lists.push(Some(list)),
-            Err(e) => fail(format_args!("the submission prelude did not close ({e})")),
-        }
-        keep_small(number, small, Vec::new());
     }
 
     /// Ahead of submission `number`'s lists, and of the card's other copies
@@ -6929,36 +6978,30 @@ impl Host {
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy.
         let mut declared: Vec<(Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = Vec::new();
+        let mut places = FastMap::default();
+        let mut declare = |shadow: &Arc<crate::shadow::Shadow>, address, len| {
+            if shadow.carded() {
+                let at = *places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+                    let at = declared.len();
+                    declared.push((shadow.clone(), Vec::new()));
+                    at
+                });
+                let range = (address, address + len);
+                let ranges = &mut declared[at].1;
+                if ranges.last() != Some(&range) {
+                    ranges.push(range);
+                }
+            }
+        };
         for list in runs {
             for step in &list.deferred().copies {
-                if let Step::GpuWrite(shadow, address, len) = step
-                    && shadow.carded()
-                {
-                    let range = (*address, *address + *len);
-                    match declared.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                        Some((_, ranges)) => {
-                            if !ranges.contains(&range) {
-                                ranges.push(range);
-                            }
-                        }
-                        None => declared.push((shadow.clone(), vec![range])),
-                    }
+                if let Step::GpuWrite(shadow, address, len) = step {
+                    declare(shadow, *address, *len);
                 }
             }
             // What the list's card copies write ([`copy_late`]).
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                if !shadow.carded() {
-                    continue;
-                }
-                let range = (*address, *address + *len);
-                match declared.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                    Some((_, ranges)) => {
-                        if !ranges.contains(&range) {
-                            ranges.push(range);
-                        }
-                    }
-                    None => declared.push((shadow.clone(), vec![range])),
-                }
+                declare(shadow, *address, *len);
             }
         }
         // The compute flights in the air the sends below go behind
@@ -7180,18 +7223,10 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
         let mut at = work.taken;
-        for (shadow, ranges) in &declared {
-            let mut sorted = ranges.clone();
-            sorted.sort_unstable();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
-                match spans.last_mut() {
-                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                    _ => spans.push((from, to)),
-                }
-            }
+        for (shadow, mut ranges) in declared {
+            join_ranges(&mut ranges, []);
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
-            for (from, to) in spans {
+            for (from, to) in ranges {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
@@ -8047,7 +8082,7 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
-        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
+        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], false);
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -8154,7 +8189,7 @@ impl Host {
         ends: &[usize],
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         let actions = plan_group_actions(ends);
-        let mut marks = Vec::with_capacity(actions.len());
+        let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
         for action in actions {
             match action {
@@ -8434,7 +8469,9 @@ impl Host {
         late_threads();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, true, false, queue, after)
+            // Every detached list occurs at least once in `order`. Any
+            // extra entry reuses the same native recording.
+            self.submit(&runs, true, false, queue, after, order.len() == lists.len())
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -8520,7 +8557,7 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2]) else {
+        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false) else {
             return 0;
         };
         let number = sent.number;
@@ -8599,6 +8636,7 @@ impl Host {
         own: bool,
         queue: usize,
         after: [u64; 2],
+        unique: bool,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
@@ -8722,6 +8760,7 @@ impl Host {
         let mut firsts = (!late && timing()).then(|| Vec::with_capacity(runs.len()));
         let mut batch = Batch::default();
         let mut prelude = Vec::new();
+        let mut title_tail = None;
         let fold_barriers = !own && !dred_on();
         #[cfg(feature = "diagnostics")]
         let fold_barriers =
@@ -8848,7 +8887,7 @@ impl Host {
             let repeat_sync = repeat.again && repeat.syncs;
             queue_prelude(&mut prelude, repeat_sync, list.prelude_fills(&mut noted));
             let released = list.released();
-            let folded = list.fold_barriers(fold_barriers && !released);
+            let folded = list.fold_barriers(fold_barriers && !released, unique);
             let send_title_list = !released && folded.is_none() && (own || list.has_gpu_work());
             if let Some(batches) = folded {
                 list.layouts_submitted();
@@ -8859,10 +8898,11 @@ impl Host {
             let separate = firsts.is_some();
             #[cfg(not(feature = "diagnostics"))]
             let separate = false;
-            if send_title_list || write_mark || separate {
-                self.flush_prelude(this_submission, &mut prelude, &mut lists);
+            let standalone = (send_title_list || write_mark || separate)
+                && self.flush_prelude(this_submission, &mut prelude, &mut title_tail, &mut lists);
+            if i == 0 || standalone {
+                crate::cardzones::layers_before(i, queue);
             }
-            crate::cardzones::layers_before(i, queue);
             // A released, empty, or folded native list is skipped here.
             // Its deferred work and the value-write group still count.
             if !send_title_list {
@@ -8877,6 +8917,11 @@ impl Host {
                 list.layouts_submitted();
                 lists.push(Some((*list.list).clone()));
             }
+            if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
+                title_tail = Some(*list);
+            } else {
+                list.finish_pending_close();
+            }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
             // the write counts from there, not from the end of the flight.
@@ -8885,7 +8930,7 @@ impl Host {
                 ends.push(lists.len());
             }
         }
-        self.flush_prelude(this_submission, &mut prelude, &mut lists);
+        self.flush_prelude(this_submission, &mut prelude, &mut title_tail, &mut lists);
         crate::cardzones::layers_before(runs.len(), queue);
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
@@ -9483,6 +9528,12 @@ impl Host {
     }
 }
 
+impl Drop for HostList {
+    fn drop(&mut self) {
+        self.finish_pending_close();
+    }
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -9573,6 +9624,42 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.prepare_close();
+        self.close_native();
+    }
+
+    /// Finish the title's recording work on its worker. Keep a bounded
+    /// number of native lists available to the submitter for maintenance
+    /// appended after the title's final command.
+    pub(crate) fn close_title(&self) {
+        self.prepare_close();
+        let can_park = self.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS && late() && !dred_on();
+        #[cfg(feature = "diagnostics")]
+        let can_park = can_park && crate::capture::folder().is_none() && !crate::passrec::on();
+        if can_park
+            && PENDING_CLOSES
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < MOST_PENDING_CLOSES).then_some(n + 1))
+                .is_ok()
+        {
+            self.pending_close.store(true, Ordering::Release);
+        } else {
+            self.close_native();
+        }
+    }
+
+    fn pending_close(&self) -> bool {
+        self.pending_close.load(Ordering::Acquire)
+    }
+
+    fn finish_pending_close(&self) {
+        if self.pending_close() {
+            self.close_native();
+            self.pending_close.store(false, Ordering::Relaxed);
+            PENDING_CLOSES.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn prepare_close(&self) {
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -9580,6 +9667,9 @@ impl HostList {
         self.deferred().at_close.run(true);
         // After everything else the list records.
         self.own_back();
+    }
+
+    fn close_native(&self) {
         if self.has_gpu_work() {
             crate::cardzones::close(self);
         } else {
@@ -9610,6 +9700,7 @@ impl HostList {
     pub(crate) fn reset(&self) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        self.finish_pending_close();
         self.clear();
         self.open();
         #[cfg(feature = "diagnostics")]
@@ -9631,6 +9722,7 @@ impl HostList {
     /// allocators back. It stays closed and holds nothing to run
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
+        self.finish_pending_close();
         self.clear();
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None];
     }
@@ -9727,9 +9819,23 @@ impl HostList {
         }
     }
 
+    /// A synchronization-only command recorded natively. It makes the
+    /// list non-foldable without changing the contents of a synced twin.
+    pub(crate) fn note_gpu_barrier_work(&self) {
+        if self.gpu_work.load(Ordering::Relaxed) < GPU_COMMANDS {
+            self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn invalidate_twin_contents(&self) {
+        if self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED {
+            self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
+        }
+    }
+
     /// Tracks a title barrier call while the list can still be folded.
     pub(crate) fn note_barriers(&self, globals: &[crate::barriers::Global], textures: &[crate::barriers::Texture]) {
-        if self.gpu_work.load(Ordering::Relaxed) != GPU_COMMANDS {
+        if self.gpu_work.load(Ordering::Relaxed) < GPU_COMMANDS {
             self.barrier_batches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -9746,10 +9852,11 @@ impl HostList {
 
     /// Keep native recordings for diagnostic command traces and for lists
     /// with work besides the recorded title barrier batches.
-    fn fold_barriers(&self, enabled: bool) -> Option<Vec<crate::barriers::Batch>> {
+    fn fold_barriers(&self, enabled: bool, take: bool) -> Option<Vec<crate::barriers::Batch>> {
         if enabled && self.gpu_work.load(Ordering::Relaxed) == GPU_BARRIERS {
             self.zones.reset();
-            return Some(self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).clone());
+            let mut batches = self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner());
+            return Some(if take { std::mem::take(&mut *batches) } else { batches.clone() });
         }
         None
     }
@@ -9922,8 +10029,8 @@ impl HostList {
     /// into its colour twin (`colour`) or of the twin's into the depth
     /// texture, the depth texture in the common layout
     /// (`crate::barriers`); the twin from its resting state and back.
-    /// False, counted and said once, for a range of a depth texture with a
-    /// stencil plane: its planes' twins are copied whole.
+    /// False if the pair already matches, or for ranges of a texture with
+    /// a stencil plane (whose planes are copied whole).
     fn twin_copy(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
@@ -9934,6 +10041,15 @@ impl HostList {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
+        let key = std::sync::Arc::as_ptr(twin) as usize;
+        let can_track = sub == crate::barriers::WHOLE && twin.through.is_none() && twin.plane.is_none();
+        if can_track && twin_contents_match(
+            self.gpu_work.load(Ordering::Relaxed),
+            self.synced_twin.load(Ordering::Relaxed),
+            key,
+        ) {
+            return false;
+        }
         if twin.through.is_some() && sub != crate::barriers::WHOLE {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
@@ -9957,6 +10073,10 @@ impl HostList {
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
         record_twin_copy(&self.list, depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
+        if can_track {
+            self.synced_twin.store(key, Ordering::Relaxed);
+            self.gpu_work.store(GPU_TWIN_SYNCED, Ordering::Relaxed);
+        }
         true
     }
 
@@ -13535,17 +13655,48 @@ enum PreludeWork<T> {
     TitleBarriers(Vec<crate::barriers::Batch>),
 }
 
-fn queue_barriers<T>(work: &mut Vec<PreludeWork<T>>, batches: Vec<crate::barriers::Batch>) {
-    if !matches!(work.last(), Some(PreludeWork::TitleBarriers(_))) {
-        work.push(PreludeWork::TitleBarriers(Vec::new()));
+#[derive(Debug, PartialEq, Eq)]
+enum PreludeTarget<T> {
+    Nothing,
+    Close(T),
+    Append(T),
+    Standalone,
+}
+
+/// Taking the tail ends its recording before the next native list or the
+/// fence. A fence that just ended a group leaves no tail for the next one.
+fn prelude_target<T>(tail: &mut Option<T>, work: bool) -> PreludeTarget<T> {
+    match (tail.take(), work) {
+        (Some(title), true) => PreludeTarget::Append(title),
+        (Some(title), false) => PreludeTarget::Close(title),
+        (None, true) => PreludeTarget::Standalone,
+        (None, false) => PreludeTarget::Nothing,
     }
+}
+
+fn can_append_prelude(unique: bool, write_mark: bool, separate: bool) -> bool {
+    unique && !write_mark && !separate
+}
+
+fn twin_contents_match(work: u8, synced: usize, twin: usize) -> bool {
+    work == GPU_TWIN_SYNCED && synced == twin
+}
+
+fn queue_barriers<T>(work: &mut Vec<PreludeWork<T>>, batches: Vec<crate::barriers::Batch>) {
+    let mut previous_full = matches!(
+        work.last(),
+        Some(PreludeWork::TitleBarriers(queued)) if queued.last().is_some_and(crate::barriers::Batch::full)
+    );
+    let keep = |batch: &crate::barriers::Batch| {
+        let full = batch.full();
+        !(std::mem::replace(&mut previous_full, full) && full)
+    };
     if let Some(PreludeWork::TitleBarriers(queued)) = work.last_mut() {
-        for batch in batches {
-            // Consecutive full waits have no intervening access to order.
-            if !(batch.full() && queued.last().is_some_and(crate::barriers::Batch::full)) {
-                queued.push(batch);
-            }
-        }
+        queued.extend(batches.into_iter().filter(keep));
+    } else {
+        let mut batches = batches;
+        batches.retain(keep);
+        work.push(PreludeWork::TitleBarriers(batches));
     }
 }
 
@@ -13583,25 +13734,52 @@ enum GroupAction {
 /// Plans `ExecuteCommandLists` slices and fence signals for `ends`, avoiding
 /// redundant `Signal` calls when skipped no-op lists collapse adjacent write
 /// boundaries onto the same `lists` index.
-fn plan_group_actions(ends: &[usize]) -> Vec<GroupAction> {
-    let mut actions = Vec::with_capacity(ends.len());
+fn plan_group_actions(ends: &[usize]) -> impl Iterator<Item = GroupAction> + '_ {
     let mut start = 0;
-    for &end in ends {
+    ends.iter().enumerate().map(move |(group, &end)| {
         if start != end {
-            actions.push(GroupAction::ExecuteAndSignal(start, end));
+            let action = GroupAction::ExecuteAndSignal(start, end);
             start = end;
-        } else if !actions.is_empty() {
-            actions.push(GroupAction::ReusePreviousMark);
+            action
+        } else if group != 0 {
+            GroupAction::ReusePreviousMark
         } else {
-            actions.push(GroupAction::SignalEmpty);
+            GroupAction::SignalEmpty
         }
-    }
-    actions
+    })
 }
 
 #[cfg(test)]
 mod group_plan_tests {
     use super::*;
+
+    #[test]
+    fn maintenance_consumes_a_native_tail_once() {
+        let mut tail = Some(3);
+        assert_eq!(prelude_target(&mut tail, true), PreludeTarget::Append(3));
+        assert_eq!(prelude_target(&mut tail, true), PreludeTarget::Standalone);
+        assert_eq!(prelude_target(&mut tail, false), PreludeTarget::Nothing);
+        tail = Some(4);
+        assert_eq!(prelude_target(&mut tail, false), PreludeTarget::Close(4));
+        assert!(tail.is_none());
+    }
+
+    #[test]
+    fn fenced_repeated_and_individually_timed_lists_cannot_take_following_maintenance() {
+        assert!(can_append_prelude(true, false, false));
+        assert!(!can_append_prelude(true, true, false));
+        assert!(!can_append_prelude(false, false, false));
+        assert!(!can_append_prelude(true, false, true));
+    }
+
+    #[test]
+    fn a_whole_twin_copy_only_covers_the_same_pair_without_intervening_work() {
+        assert!(twin_contents_match(GPU_TWIN_SYNCED, 1, 1));
+        assert!(!twin_contents_match(GPU_TWIN_SYNCED, 1, 2));
+        assert!(!twin_contents_match(GPU_COMMANDS, 1, 1));
+        assert!(!twin_contents_match(GPU_BARRIERS, 1, 1));
+        assert!(!twin_contents_match(GPU_EMPTY, 1, 1));
+    }
 
     #[test]
     fn compare_uses_copy_back_list_when_present() {
@@ -13647,7 +13825,7 @@ mod group_plan_tests {
     fn skipped_noop_lists_collapse_duplicate_write_marks_and_preserve_leading_signal() {
         // Two write-ending lists separated by skipped no-op lists collapse to one signal.
         assert_eq!(
-            plan_group_actions(&[2, 2, 5, 5]),
+            plan_group_actions(&[2, 2, 5, 5]).collect::<Vec<_>>(),
             vec![
                 GroupAction::ExecuteAndSignal(0, 2),
                 GroupAction::ReusePreviousMark,
@@ -13657,13 +13835,13 @@ mod group_plan_tests {
         );
         // Leading write on an empty list still signals once; a second empty one reuses it.
         assert_eq!(
-            plan_group_actions(&[0, 0, 3]),
+            plan_group_actions(&[0, 0, 3]).collect::<Vec<_>>(),
             vec![
                 GroupAction::SignalEmpty,
                 GroupAction::ReusePreviousMark,
                 GroupAction::ExecuteAndSignal(0, 3),
             ]
         );
-        assert!(plan_group_actions(&[]).is_empty());
+        assert!(plan_group_actions(&[]).next().is_none());
     }
 }
