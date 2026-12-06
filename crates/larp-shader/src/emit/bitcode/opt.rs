@@ -39,6 +39,8 @@
 //!   using integer bounds, and chains of integer casts collapse to one cast.
 //! - [`IDIOMS`]: native bitfield and floating-point idioms, including
 //!   keeping float bits in their original type through register joins.
+//! - [`GUARDS`]: an ALU result used only on one side of a select does not
+//!   need to preserve its inputs for lanes on the other side.
 //!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -75,8 +77,10 @@ pub const FIRST: u32 = 32;
 pub const INT_RANGE: u32 = 128;
 /// Native bitfield, float classification, register join, lane and quad idioms.
 pub const IDIOMS: u32 = 1024;
+/// Eliminate redundant per-lane register selects by tracing guarded uses.
+pub const GUARDS: u32 = 2048;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -221,6 +225,27 @@ struct Learned {
     compares: Vec<(u8, V, V)>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Demand {
+    #[default]
+    Unused,
+    When(V, bool),
+    Always,
+}
+
+impl Demand {
+    fn record(self, demands: &mut [Self], operand: V) {
+        if let V::Inst(i) = operand {
+            let previous = &mut demands[i as usize];
+            if *previous == Self::Unused {
+                *previous = self;
+            } else if *previous != self && self != Self::Unused {
+                *previous = Self::Always;
+            }
+        }
+    }
+}
+
 fn mask(bits: u32) -> u64 {
     if bits >= 64 { !0 } else { (1 << bits) - 1 }
 }
@@ -320,6 +345,12 @@ impl Module {
                 }
             }
         }
+        if passes & (GUARDS | DEAD) == (GUARDS | DEAD) && !self.blocks.is_empty() {
+            self.drop_dead();
+            if self.remove_guarded_selects() {
+                self.merge(passes);
+            }
+        }
         if passes & FIXED != 0 && !self.blocks.is_empty() {
             self.place_descriptors();
         }
@@ -338,6 +369,10 @@ impl Module {
         if passes & LOADS != 0 {
             self.coalesce_raw_reads();
         }
+        if passes & GUARDS != 0 && passes & (REUSE | FIXED) != 0 {
+            // Retyping and widening can expose matches after the first walk.
+            self.merge(passes & (REUSE | FIXED));
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
         } else if passes & (INT_RANGE | FIXED | LOADS | IDIOMS) != 0
@@ -352,6 +387,92 @@ impl Module {
     /// Per function: what a call of it does.
     pub(super) fn effects(&self) -> Vec<Effect> {
         self.funcs.iter().map(effect).collect()
+    }
+
+    /// Operations whose output depends only on the operands of this lane.
+    /// Memory, handles and operations that observe other lanes end the walk.
+    fn propagates_demand(&self, op: &Op) -> bool {
+        match op {
+            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) => true,
+            Op::Call(f, args) => {
+                let Some(name) = self.funcs[*f as usize].name.strip_prefix("dx.op.") else {
+                    return false;
+                };
+                match name.split('.').next().unwrap() {
+                    "unary" => args
+                        .first()
+                        .and_then(|&v| self.int_value(v))
+                        .is_some_and(|code| matches!(code, 6..=29)),
+                    "binary"
+                    | "tertiary"
+                    | "unaryBits"
+                    | "isSpecialFloat"
+                    | "legacyF16ToF32"
+                    | "legacyF32ToF16" => true,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Trace use conditions back from register selects, including through
+    /// shared ALU expressions if every use needs the same lanes.
+    fn remove_guarded_selects(&mut self) -> bool {
+        let tree = self.dominator_tree();
+        let effects = self.effects();
+        let mut demands = vec![Demand::Unused; self.insts.len()];
+        let mut repl = vec![None; self.insts.len()];
+        // A phi is an edge use and can refer to an instruction on a back
+        // edge. Seed it before the walk and keep it outside select domains.
+        for &b in &tree.order {
+            if let Some(Term::CondBr(c, ..)) = self.blocks[b].term {
+                Demand::Always.record(&mut demands, c);
+            }
+            for &p in &self.blocks[b].phis {
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    Demand::Always.record(&mut demands, v);
+                });
+            }
+        }
+        let mut changed = false;
+        for &b in tree.order.iter().rev() {
+            for &i in self.blocks[b].body.iter().rev() {
+                let op = &self.insts[i as usize].op;
+                let demand = demands[i as usize];
+                if demand == Demand::Unused && !self.has_effect(&effects, i) {
+                    continue;
+                }
+                if let Op::Select(c, t, f) = *op {
+                    if let Demand::When(guard, holds) = demand
+                        && guard == c
+                    {
+                        let chosen = if holds { t } else { f };
+                        demand.record(&mut demands, chosen);
+                        repl[i as usize] = Some(chosen);
+                        changed = true;
+                    } else {
+                        Demand::Always.record(&mut demands, c);
+                        Demand::When(c, true).record(&mut demands, t);
+                        Demand::When(c, false).record(&mut demands, f);
+                    }
+                } else {
+                    let operands = if self.propagates_demand(op) {
+                        demand
+                    } else {
+                        Demand::Always
+                    };
+                    for_each_operand(op, |v| operands.record(&mut demands, v));
+                }
+            }
+        }
+        if changed {
+            for blk in &mut self.blocks {
+                blk.body.retain(|&i| repl[i as usize].is_none());
+            }
+            self.rewrite_values(&repl);
+        }
+        changed
     }
 
     /// The blocks reached from the entry.
@@ -3026,6 +3147,119 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn guarded_selects_fold_through_shared_arithmetic_in_either_arm() {
+        for holds in [true, false] {
+            let mut m = Module::default();
+            let (entry, left, right) = (m.new_block(), m.new_block(), m.new_block());
+            let i32t = m.int(32);
+            let ptr = m.global("varying", i32t, 3);
+            let x = m.load(entry, ptr);
+            let zero = m.i32(0);
+            let one = m.i32(1);
+            let two = m.i32(2);
+            let guard = m.cmp(entry, pred::NE, x, zero);
+            let choose_path = m.cmp(entry, pred::IUGT, x, two);
+            let inner = m.select(entry, guard, x, one);
+            let sum = m.bin(entry, Bin::Add, inner, two);
+            m.terminate(entry, Term::CondBr(choose_path, left, right));
+            let mut results = Vec::new();
+            for (b, op) in [(left, Bin::Mul), (right, Bin::Sub)] {
+                let v = m.bin(b, op, sum, x);
+                let (yes, no) = if holds { (v, x) } else { (x, v) };
+                let result = m.select(b, guard, yes, no);
+                m.store(b, ptr, result);
+                m.terminate(b, Term::Ret);
+                results.push(result);
+            }
+            let values = [0, 1, 2, 3, 0x8000_0000, u32::MAX];
+            let evaluate = |m: &Module| {
+                values.map(|x| {
+                    results
+                        .iter()
+                        .map(|&v| eval_integer(m, v, x))
+                        .collect::<Vec<_>>()
+                })
+            };
+            let expected = evaluate(&m);
+            m.optimise(GUARDS | DEAD);
+
+            let chosen = if holds { x } else { one };
+            assert!(matches!(instruction(&m, sum), Op::Bin(Bin::Add, v, _) if *v == chosen));
+            assert!(matches!(inner, V::Inst(i) if !m.blocks[entry].body.contains(&i)));
+            assert_eq!(evaluate(&m), expected);
+        }
+    }
+
+    #[test]
+    fn guarded_selects_preserve_different_demands_effects_and_loop_edges() {
+        for consumer in 0..6 {
+            let mut s = Shader::new(false);
+            let entry = s.entry;
+            let ptr = s.m.global("varying", s.t.i32, 3);
+            let x = s.m.load(entry, ptr);
+            let zero = s.m.i32(0);
+            let one = s.m.i32(1);
+            let guard = s.m.cmp(entry, pred::NE, x, zero);
+            let other_guard = s.m.cmp(entry, pred::SGT, x, one);
+            let inner = s.m.select(entry, guard, x, one);
+            let sum = s.m.bin(entry, Bin::Add, inner, one);
+            let result = s.m.select(entry, guard, sum, x);
+            s.m.store(entry, ptr, result);
+            let end = match consumer {
+                0 => {
+                    let result = s.m.select(entry, guard, x, sum);
+                    s.m.store(entry, ptr, result);
+                    entry
+                }
+                1 => {
+                    let result = s.m.select(entry, other_guard, sum, x);
+                    s.m.store(entry, ptr, result);
+                    entry
+                }
+                2 => {
+                    s.m.store(entry, ptr, sum);
+                    entry
+                }
+                3 => {
+                    let lane = s.op(
+                        entry,
+                        "waveReadLaneAt.i32",
+                        Attr::NoUnwind,
+                        s.t.i32,
+                        117,
+                        &[sum, zero],
+                    );
+                    let result = s.m.select(entry, guard, lane, x);
+                    s.m.store(entry, ptr, result);
+                    entry
+                }
+                4 => {
+                    let float = s.m.cast(entry, Cast::Bitcast, sum, s.t.f32);
+                    let deriv = s.op(entry, "unary.f32", Attr::ReadNone, s.t.f32, 83, &[float]);
+                    let bits = s.m.cast(entry, Cast::Bitcast, deriv, s.t.i32);
+                    let result = s.m.select(entry, guard, bits, x);
+                    s.m.store(entry, ptr, result);
+                    entry
+                }
+                _ => {
+                    let (header, exit) = (s.m.new_block(), s.m.new_block());
+                    s.m.terminate(entry, Term::Br(header));
+                    let p = s.m.phi(header, s.t.i32);
+                    let next = s.m.select(header, guard, sum, p);
+                    s.m.set_phi(p, vec![(sum, entry), (next, header)]);
+                    s.m.terminate(header, Term::CondBr(other_guard, header, exit));
+                    s.m.store(exit, ptr, p);
+                    exit
+                }
+            };
+            s.m.terminate(end, Term::Ret);
+            s.m.optimise(GUARDS | DEAD);
+            assert!(matches!(instruction(&s.m, sum), Op::Bin(Bin::Add, v, _) if *v == inner));
+            assert!(matches!(inner, V::Inst(i) if s.m.blocks[entry].body.contains(&i)));
+        }
+    }
+
     // Evaluate the small integer graphs emitted by the classification and
     // lane-count tests. A load represents the varying input value.
     fn eval_integer(m: &Module, v: V, input: u32) -> u32 {
@@ -3041,6 +3275,7 @@ mod tests {
                 match op {
                     Bin::Add => a.wrapping_add(b),
                     Bin::Sub => a.wrapping_sub(b),
+                    Bin::Mul => a.wrapping_mul(b),
                     Bin::And => a & b,
                     Bin::Or => a | b,
                     Bin::Xor => a ^ b,
@@ -3933,6 +4168,74 @@ mod tests {
         for (lane, v) in extracts.into_iter().enumerate() {
             assert!(matches!(instruction(&s.m, v), Op::Extract(r, n)
                 if *r == reads[0] && *n == lane as u32));
+        }
+    }
+
+    #[test]
+    fn late_reuse_requires_a_dominating_immutable_load() {
+        for (dominating, immutable, enabled) in [
+            (true, true, true),
+            (true, true, false),
+            (true, false, true),
+            (false, true, true),
+        ] {
+            let mut s = Shader::new(false);
+            let entry = s.entry;
+            let left = s.m.new_block();
+            let right = s.m.new_block();
+            let first_block = if dominating { entry } else { left };
+            let handle = s.root_srv_handle(if immutable { SLOT_TABLES } else { 3 });
+            let ptr = s.m.global("varying", s.t.i32, 3);
+            let i = s.m.load(entry, ptr);
+            let bound = s.m.i32(252);
+            let at = s.m.bin(entry, Bin::And, i, bound);
+            let four = s.m.i32(4);
+            let next = s.m.bin(entry, Bin::Add, at, four);
+            let zero = s.m.i32(0);
+            let cond = s.m.cmp(entry, pred::NE, i, zero);
+            let first = raw(&mut s, first_block, handle, at, false);
+            let mask2 = s.m.i8(3);
+            let V::Inst(first_id) = first else { unreachable!() };
+            let Op::Call(_, args) = &mut s.m.insts[first_id as usize].op else {
+                unreachable!()
+            };
+            args[4] = mask2;
+            let value = s.m.extract(first_block, first, 0);
+            // The table stays immutable even with a store through an
+            // arbitrary UAV. An ordinary raw resource may alias it.
+            let uav = s.root_uav_handle(3);
+            let mask1 = s.m.i8(1);
+            let undef = s.m.undef(s.t.i32);
+            s.op(
+                first_block,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                s.t.void,
+                140,
+                &[uav, at, undef, value, undef, undef, undef, mask1, four],
+            );
+            s.m.terminate(entry, Term::CondBr(cond, left, right));
+            s.m.terminate(left, Term::Ret);
+            let a = raw(&mut s, right, handle, at, false);
+            let b = raw(&mut s, right, handle, next, false);
+            let x = s.m.extract(right, a, 0);
+            let y = s.m.extract(right, b, 0);
+            s.m.store(right, ptr, x);
+            s.m.store(right, ptr, y);
+            s.m.terminate(right, Term::Ret);
+
+            let extra = if enabled { GUARDS } else { 0 };
+            s.m.optimise(DEAD | FIXED | LOADS | REUSE | extra);
+
+            let name = "dx.op.rawBufferLoad.i32";
+            assert_eq!(calls(&s.m, first_block, name), [first]);
+            if dominating && immutable && enabled {
+                assert!(calls(&s.m, right, name).is_empty());
+                assert!(matches!(instruction(&s.m, y), Op::Extract(r, 1) if *r == first));
+            } else {
+                assert_eq!(calls(&s.m, right, name), [a]);
+                assert!(matches!(instruction(&s.m, y), Op::Extract(r, 1) if *r == a));
+            }
         }
     }
 
