@@ -36,6 +36,8 @@
 //!   stays there. Not by the view's kind alone: a program can hold a
 //!   writable view of memory its read-only views lie in (one of the whole
 //!   graphics heap, where its constants are).
+//! - [`INT_RANGE`]: redundant unsigned address clamps and masks are removed
+//!   using integer bounds, and chains of integer casts collapse to one cast.
 //!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -66,8 +68,10 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// Unsigned address bounds and integer cast chains.
+pub const INT_RANGE: u32 = 128;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -229,7 +233,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+        if passes & (MODULE & !DEAD) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -245,6 +249,10 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+        } else if passes & INT_RANGE != 0 {
+            // Folding can remove the last call to an intrinsic. Its unused
+            // declaration is invalid even when instruction DCE is disabled.
+            self.drop_unused_functions();
         }
     }
 
@@ -415,6 +423,141 @@ impl Module {
     /// [`Module::i32`] and [`Module::bool`] keep theirs.
     fn k(&mut self, ty: Ty, bits: u32, x: u64) -> V {
         self.int_const(ty, signed(bits, x & mask(bits)))
+    }
+
+    /// The unsigned input and limit of a DXIL UMin with at least one constant operand.
+    fn umin_limit(&self, op: &Op) -> Option<(V, u64)> {
+        let Op::Call(f, args) = op else { return None };
+        let [opcode, a, b] = args[..] else {
+            return None;
+        };
+        if self.int_value(opcode) != Some(40) || self.funcs[*f as usize].name != "dx.op.binary.i32"
+        {
+            return None;
+        }
+        self.int_k(b)
+            .map(|(_, limit)| (a, limit))
+            .or_else(|| self.int_k(a).map(|(_, limit)| (b, limit)))
+    }
+
+    /// A conservative bound for integer address expressions. Stop at unknown
+    /// producers and at arithmetic that could wrap at the operand's width.
+    fn unsigned_max(&self, v: V, bits: u32, depth: u32) -> u64 {
+        if let Some((_, k)) = self.int_k(v) {
+            return k;
+        }
+        let full = mask(bits);
+        let V::Inst(i) = v else { return full };
+        if depth == 0 {
+            return full;
+        }
+        let bound = |x| self.unsigned_max(x, bits, depth - 1);
+        let constant = |x| self.int_k(x).map(|(_, k)| k);
+        let op = &self.insts[i as usize].op;
+        match *op {
+            Op::Bin(Bin::And, a, b) => match (constant(a), constant(b)) {
+                (Some(k), _) => k.min(bound(b)),
+                (_, Some(k)) => k.min(bound(a)),
+                _ => full,
+            },
+            Op::Bin(Bin::Add | Bin::Mul, a, b) => {
+                let (k, x) = if let Some(k) = constant(a) {
+                    (k, b)
+                } else if let Some(k) = constant(b) {
+                    (k, a)
+                } else {
+                    return full;
+                };
+                let max = if matches!(op, Op::Bin(Bin::Add, ..)) {
+                    bound(x).checked_add(k)
+                } else {
+                    bound(x).checked_mul(k)
+                };
+                max.filter(|&max| max <= full).unwrap_or(full)
+            }
+            Op::Bin(Bin::LShr | Bin::Shl, a, b) => {
+                let Some(n) = constant(b).filter(|&n| n < u64::from(bits)) else {
+                    return full;
+                };
+                let max = bound(a);
+                if matches!(op, Op::Bin(Bin::LShr, ..)) {
+                    max >> n
+                } else if max <= full >> n {
+                    max << n
+                } else {
+                    full
+                }
+            }
+            Op::Cast(Cast::ZExt, x) => {
+                let from = self.int_bits(self.type_of(x)).expect("integer extension");
+                self.unsigned_max(x, from, depth - 1)
+            }
+            Op::Call(..) => self.umin_limit(op).map_or(full, |(_, k)| k),
+            _ => full,
+        }
+    }
+
+    /// Folds integer address operations and composes casts without changing width or signedness.
+    fn simplify_integer(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+        let inst = &self.insts[i as usize];
+        match inst.op {
+            Op::Call(..) => {
+                let (x, limit) = self.umin_limit(&inst.op)?;
+                if self.unsigned_max(x, 32, 6) <= limit {
+                    return Some(x);
+                }
+                if self.int_k(x).is_some() {
+                    return Some(self.k(inst.ty, 32, limit));
+                }
+                // If the outer clamp is tighter, apply it directly to the input.
+                if let V::Inst(inner) = x
+                    && let Some((input, _)) = self.umin_limit(&self.insts[inner as usize].op)
+                    && let Op::Call(_, args) = &mut self.insts[i as usize].op
+                {
+                    for arg in &mut args[1..] {
+                        if *arg == x {
+                            *arg = input;
+                        }
+                    }
+                    *changed = true;
+                }
+                None
+            }
+            Op::Bin(Bin::And, a, b) => {
+                let (x, bits, k) = self
+                    .int_k(b)
+                    .map(|(w, k)| (a, w, k))
+                    .or_else(|| self.int_k(a).map(|(w, k)| (b, w, k)))?;
+                let max = self.unsigned_max(x, bits, 6);
+                let possible = u64::MAX.checked_shr(max.leading_zeros()).unwrap_or(0);
+                (possible & !k == 0).then_some(x)
+            }
+            Op::Cast(outer @ (Cast::Trunc | Cast::ZExt | Cast::SExt), V::Inst(inner)) => {
+                let Op::Cast(extension @ (Cast::ZExt | Cast::SExt), x) =
+                    self.insts[inner as usize].op
+                else {
+                    return None;
+                };
+                let cast = match outer {
+                    Cast::Trunc => {
+                        let to = self.int_bits(inst.ty)?;
+                        let from = self.int_bits(self.type_of(x))?;
+                        match to.cmp(&from) {
+                            std::cmp::Ordering::Less => Cast::Trunc,
+                            std::cmp::Ordering::Equal => return Some(x),
+                            std::cmp::Ordering::Greater => extension,
+                        }
+                    }
+                    Cast::SExt => extension,
+                    Cast::ZExt if extension == Cast::ZExt => Cast::ZExt,
+                    _ => return None,
+                };
+                self.insts[i as usize].op = Op::Cast(cast, x);
+                *changed = true;
+                None
+            }
+            _ => None,
+        }
     }
 
     /// The value instruction `i` is known to have without it, if any: a
@@ -730,8 +873,7 @@ impl Module {
         })
     }
 
-    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
-    /// dominator tree. Returns whether anything changed.
+    /// One walk over the dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
             return false;
@@ -870,6 +1012,13 @@ impl Module {
                 }
                 if passes & FOLD != 0
                     && let Some(v) = self.simplify(i, &mut changed)
+                {
+                    repl[i as usize] = Some(v);
+                    changed = true;
+                    continue;
+                }
+                if passes & INT_RANGE != 0
+                    && let Some(v) = self.simplify_integer(i, &mut changed)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -1191,5 +1340,161 @@ impl Module {
                 *f = new[*f as usize];
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn instruction(m: &Module, v: V) -> &Op {
+        let V::Inst(i) = v else {
+            panic!("expected an instruction")
+        };
+        &m.insts[i as usize].op
+    }
+
+    #[test]
+    fn removes_descriptor_clamps_and_masks_that_cannot_change_the_address() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let t = m.int(32);
+        let f_ty = m.func_ty(t, vec![t; 3]);
+        let umin = m.function("dx.op.binary.i32", f_ty, Some(Attr::ReadNone), false);
+        let ptr = m.global("address", t, 3);
+        let x = m.load(b, ptr);
+        let opcode = m.i32(40);
+        let tight = m.i32(606_782);
+        let loose = m.i32(999_999);
+        let five = m.i32(5);
+        let two = m.i32(2);
+        let max_byte = m.i32(2_147_483_584);
+        let index = m.bin(b, Bin::LShr, x, five);
+        let byte = m.bin(b, Bin::Shl, index, two);
+        let redundant_byte_clamp = m.call(b, umin, vec![opcode, byte, max_byte]);
+        let loose_clamp = m.call(b, umin, vec![opcode, index, loose]);
+        let tight_clamp = m.call(b, umin, vec![opcode, tight, loose_clamp]);
+        let redundant_slot_clamp = m.call(b, umin, vec![opcode, tight_clamp, loose]);
+        let bounded = m.bin(b, Bin::Shl, redundant_slot_clamp, two);
+        let all_possible_bits = m.i32(0x3f_ffff);
+        let redundant_mask = m.bin(b, Bin::And, bounded, all_possible_bits);
+        m.store(b, ptr, redundant_byte_clamp);
+        m.store(b, ptr, redundant_mask);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(INT_RANGE | DEAD);
+
+        assert!(
+            matches!(instruction(&m, tight_clamp), Op::Call(_, args) if args == &[opcode, tight, index])
+        );
+        assert!(matches!(instruction(&m, bounded), Op::Bin(Bin::Shl, v, _) if *v == tight_clamp));
+        let stores: Vec<_> = m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&i| match m.insts[i as usize].op {
+                Op::Store(_, v) => Some(v),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stores, [byte, bounded]);
+        assert_eq!(m.blocks[b].body.len(), 7);
+    }
+
+    #[test]
+    fn keeps_bounds_that_can_change_a_value_and_handles_wrapping_arithmetic() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let t = m.int(32);
+        let f_ty = m.func_ty(t, vec![t; 3]);
+        let binary = m.function("dx.op.binary.i32", f_ty, Some(Attr::ReadNone), false);
+        let ptr = m.global("address", t, 3);
+        let x = m.load(b, ptr);
+        let umin = m.i32(40);
+        let umax = m.i32(39);
+        let limit = m.i32(255);
+        let mask_with_hole = m.i32(253);
+        let upper = m.i32(1 << 31);
+        let two = m.i32(2);
+        let addend = m.i32(u32::MAX - 127);
+        let clipped = m.bin(b, Bin::And, x, limit);
+        let wrapping = m.bin(b, Bin::Add, clipped, addend);
+        let clamp = m.call(b, binary, vec![umin, wrapping, limit]);
+        let product = m.bin(b, Bin::Mul, clipped, upper);
+        let product_clamp = m.call(b, binary, vec![umin, product, limit]);
+        let unbounded = m.call(b, binary, vec![umax, clipped, upper]);
+        let max_clamp = m.call(b, binary, vec![umin, unbounded, limit]);
+        let mask = m.bin(b, Bin::And, clipped, mask_with_hole);
+        let nonwrapping = m.bin(b, Bin::Mul, clipped, two);
+        let exact_limit = m.i32(510);
+        let redundant = m.call(b, binary, vec![umin, nonwrapping, exact_limit]);
+        let constant_min = m.call(b, binary, vec![umin, exact_limit, limit]);
+
+        for v in [clamp, product_clamp, max_clamp, mask] {
+            let V::Inst(i) = v else { unreachable!() };
+            let mut changed = false;
+            assert_eq!(m.simplify_integer(i, &mut changed), None);
+            assert!(!changed);
+        }
+        for (v, expected) in [(redundant, nonwrapping), (constant_min, limit)] {
+            let V::Inst(i) = v else { unreachable!() };
+            let mut changed = false;
+            assert_eq!(m.simplify_integer(i, &mut changed), Some(expected));
+            assert!(!changed);
+        }
+    }
+
+    #[test]
+    fn drops_unused_intrinsic_declaration_with_integer_folding_alone() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let t = m.int(32);
+        let ty = m.func_ty(t, vec![t; 3]);
+        let umin = m.function("dx.op.binary.i32", ty, Some(Attr::ReadNone), false);
+        let opcode = m.i32(40);
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        m.call(b, umin, vec![opcode, one, zero]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(INT_RANGE);
+
+        assert!(m.blocks[b].body.is_empty());
+        assert!(m.funcs.is_empty());
+    }
+
+    #[test]
+    fn composes_integer_casts_without_changing_sign_bits() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let t8 = m.int(8);
+        let t16 = m.int(16);
+        let t32 = m.int(32);
+        let t64 = m.int(64);
+        let ptr = m.global("word", t16, 3);
+        let x = m.load(b, ptr);
+        let zext = m.cast(b, Cast::ZExt, x, t32);
+        let sext = m.cast(b, Cast::SExt, x, t32);
+        let tests = [
+            (m.cast(b, Cast::SExt, zext, t64), Cast::ZExt, x),
+            (m.cast(b, Cast::ZExt, zext, t64), Cast::ZExt, x),
+            (m.cast(b, Cast::SExt, sext, t64), Cast::SExt, x),
+            (m.cast(b, Cast::ZExt, sext, t64), Cast::ZExt, sext),
+            (m.cast(b, Cast::Trunc, sext, t8), Cast::Trunc, x),
+        ];
+        let wide = m.cast(b, Cast::SExt, x, t64);
+        let narrower = m.cast(b, Cast::Trunc, wide, t32);
+        let original = m.cast(b, Cast::Trunc, wide, t16);
+        m.store(b, ptr, original);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(INT_RANGE);
+
+        for (result, cast, operand) in tests.into_iter().chain([(narrower, Cast::SExt, x)]) {
+            assert!(
+                matches!(instruction(&m, result), Op::Cast(c, v) if *c == cast && *v == operand)
+            );
+        }
+        let last = *m.blocks[b].body.last().unwrap();
+        assert!(matches!(m.insts[last as usize].op, Op::Store(_, v) if v == x));
     }
 }

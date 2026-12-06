@@ -53,7 +53,7 @@
 //   (0x9c0, 0xa1c), 0x520 (0xb18, 0xbfc); 0x540 (0xc90, 0xd24, 0xdb8, three per-lane branches) at the top of the
 //   branch on 0x500 (0xc50); row 0x400, or row 0x380 and dword 0x390, on 0x410 at the top of the branch at 0x5c8
 //   (0x640, 0x6b8-0x728, 0x7a4, 0x810-0x880; 0x664-0x670, 0x7d0-0x7dc), every path of which reads them;
-// - the list words of B +0x540, A +0xc0, A +0x2a0 and B +0x500 at the top; B +0x80 where 0x184 reads it, its
+// - the list word of B +0x540 at the top; A +0xc0, A +0x2a0 and B +0x500 at first use; B +0x80 where 0x184 reads it, its
 //   descriptor (0x58) serving 0x9fc too;
 //   B +0x1c0 where 0x410 is not 0 and 0x40c is 0, both its samples' condition; B +0x2c0 at the top of the
 //   branch on 0x500, its three samples in per-lane branches; B +0x60 and its shift once, before the test at
@@ -161,22 +161,12 @@ void frag_main()
     uint _502 = ((_499 >> 5u) << 2u);
     uint _515 = _498.x;
     uint _523 = (((_499 + 128u) >> 5u) << 2u);
-    uint _527 = (((_515 + 672u) >> 5u) << 2u);
-    uint _531 = (((_515 + 192u) >> 5u) << 2u);
     // Table B +0x540: the constant view the program reads its constants from (console s[52:55], 0x70).
     uint cb_word = _9.Load(((_499 + 1344u) >> 5u) << 2u);
     bool cb_hi = (cb_word >> 31u) != 0u;
     uint cb_base = cb_hi ? (cb_word << 4u) : 0u;
     uint cb_slot = min((cb_hi ? 606783u : cb_word), 999999u);
     ByteAddressBuffer cb = heap_bab(cb_slot);
-    // The list words read at more than one place, each once here, where every use is dominated:
-    // table A +0xc0 (console 0xb00, 0x155c), A +0x2a0 (0xb5c, 0x1590), B +0x500 (0x1360, 0x1580).
-    uint _2561 = _9.Load(_531);
-    uint _2680 = min(_9.Load(_527), 999999u);
-    uint _4012 = _9.Load(((_499 + 1280u) >> 5u) << 2u);
-    bool _4014 = (_4012 >> 31u) != 0u;
-    uint _4016 = _4014 ? (_4012 << 4u) : 0u;
-    uint _4018 = min((_4014 ? 606783u : _4012), 999999u);
     float4 r510 = CB4(1296);   // 0x510: .y 0x514 (0x9c), .w 0x51c (0xbfc)
     uint _564 = asuint(r510.y);
     bool _565 = _564 != 0u;
@@ -668,7 +658,9 @@ void frag_main()
     }
     // The dword at byte 0x5f0 of the buffer at table A +0xc0, plus its view's shift (console 0xb00, 0x155c),
     // and with it the layer of the 2-D array at A +0x2a0 both reads take (0xb48, 0x1578): once.
+    uint _2561 = _9.Load(((_515 + 192u) >> 5u) << 2u);
     uint _2673 = heap_bab(min(_2561, 999999u)).Load(1520u + _10.Load(min(_2561, 2097151u) << 2u)) & 31u;
+    uint _2680 = min(_9.Load(((_515 + 672u) >> 5u) << 2u), 999999u);
     uint _3412;
     uint _3413;
     uint _3414;
@@ -982,7 +974,8 @@ void frag_main()
         uint _3359;
         uint _3360;
         uint _3207 = _10.Load(min(_3100, 2097151u) << 2u);
-        if (int(heap_bab(_3101).Load(_3207)) < int(1u))
+        ByteAddressBuffer tone_buffer = heap_bab(_3101);
+        if (int(tone_buffer.Load(_3207)) < int(1u))
         {
             _3358 = asuint(_3132);
             _3359 = asuint(_3134);
@@ -991,19 +984,21 @@ void frag_main()
         else
         {
             float4 _3189 = heap_tex3d(min(_9.Load(((_499 + 768u) >> 5u) << 2u), 999999u)).SampleLevel(_13, float3(mad(0.96969699859619140625f, _3132, 0.01515151560306549072265625f), mad(0.96969699859619140625f, _3134, 0.01515151560306549072265625f), mad(0.96969699859619140625f, _3136, 0.01515151560306549072265625f)), 0.0f);
-            float _3223 = asfloat(heap_bab(_3101).Load(20u + _3207));
-            float _3231 = asfloat(heap_bab(_3101).Load(24u + _3207));
-            float _3263 = asfloat(heap_bab(_3101).Load(40u + _3207));
-            float _3271 = asfloat(heap_bab(_3101).Load(44u + _3207));
-            precise float _204 = _748 - asfloat(heap_bab(_3101).Load(16u + _3207));
+            float4 tone_first = asfloat(tone_buffer.Load4(16u + _3207));
+            float4 tone_second = asfloat(tone_buffer.Load4(32u + _3207));
+            float _3223 = tone_first.y;
+            float _3231 = tone_first.z;
+            float _3263 = tone_second.z;
+            float _3271 = tone_second.w;
+            precise float _204 = _748 - tone_first.x;
             precise float _205 = _748 - _3231;
             precise float _206 = _204 * _3223;
-            precise float _207 = (-0.0f) - asfloat(heap_bab(_3101).Load(28u + _3207));
+            precise float _207 = (-0.0f) - tone_first.w;
             precise float _208 = _207 * _205;
             precise float _209 = (((_207 == 0.0f) || (_205 == 0.0f)) ? 0.0f : _208) + 1.0f;
-            precise float _210 = asfloat((_3231 > _748) ? asuint(saturate(((_204 == 0.0f) || (_3223 == 0.0f)) ? 0.0f : _206)) : asuint(saturate(_209))) + asfloat(heap_bab(_3101).Load(32u + _3207));
+            precise float _210 = asfloat((_3231 > _748) ? asuint(saturate(((_204 == 0.0f) || (_3223 == 0.0f)) ? 0.0f : _206)) : asuint(saturate(_209))) + tone_second.x;
             float _3304 = saturate(_210);
-            precise float _211 = _748 - asfloat(heap_bab(_3101).Load(36u + _3207));
+            precise float _211 = _748 - tone_second.y;
             precise float _212 = _211 * _3263;
             precise float _213 = _3189.y - _3134;
             precise float _214 = _3189.x - _3132;
@@ -1013,12 +1008,13 @@ void frag_main()
             float _3313 = mad(_215, _3304, _3136);
             float4 _3316 = heap_tex2d(min(_9.Load(((_499 + 1120u) >> 5u) << 2u), 999999u)).Sample(_13, float2(TEXCOORD.x, TEXCOORD.y));
             float _3318 = _3316.y;
+            float2 tone_tail = asfloat(tone_buffer.Load2(48u + _3207));
             precise float _216 = _748 - _3271;
-            precise float _217 = (-0.0f) - asfloat(heap_bab(_3101).Load(48u + _3207));
+            precise float _217 = (-0.0f) - tone_tail.x;
             precise float _218 = _217 * _216;
             precise float _219 = (((_217 == 0.0f) || (_216 == 0.0f)) ? 0.0f : _218) + 1.0f;
             float4 _3331 = heap_tex3d(min(_9.Load(((_499 + 192u) >> 5u) << 2u), 999999u)).SampleLevel(_13, float3(mad(0.96969699859619140625f, _3312, 0.01515151560306549072265625f), mad(0.96969699859619140625f, _3311, 0.01515151560306549072265625f), mad(0.96969699859619140625f, _3313, 0.01515151560306549072265625f)), 0.0f);
-            precise float _220 = asfloat((_3271 > _748) ? asuint(saturate(((_211 == 0.0f) || (_3263 == 0.0f)) ? 0.0f : _212)) : asuint(saturate(_219))) + asfloat(heap_bab(_3101).Load(52u + _3207));
+            precise float _220 = asfloat((_3271 > _748) ? asuint(saturate(((_211 == 0.0f) || (_3263 == 0.0f)) ? 0.0f : _212)) : asuint(saturate(_219))) + tone_tail.y;
             float _3337 = saturate(_220);
             precise float _221 = 0.715200006961822509765625f * _3318;
             precise float _222 = _3331.y - _3311;
@@ -1212,6 +1208,10 @@ void frag_main()
     uint _3781;
     uint _3782;
     uint _3783;
+    uint _4012 = _9.Load(((_499 + 1280u) >> 5u) << 2u);
+    bool _4014 = (_4012 >> 31u) != 0u;
+    uint _4016 = _4014 ? (_4012 << 4u) : 0u;
+    uint _4018 = min((_4014 ? 606783u : _4012), 999999u);
     if (_565)
     {
         _3781 = _3690;
