@@ -73,6 +73,12 @@ float med3(float x, float a, float b)
     return clamp(x, min(a, b), max(a, b));
 }
 
+float3 safe_log2(float3 x)
+{
+    float3 result = select((x > 0.0f) & isfinite(x), log2(x), -126.0f);
+    return select(isfinite(result), result, -126.0f);
+}
+
 float eval_lut1d(float x, float4 p, float2 slopes, float2 lutUV, Texture1D<float4> lut)
 {
     if (x < p.x)
@@ -287,8 +293,10 @@ float4 main(PSInput inp) : SV_Target0
         }
 
         // Primary 3D color-grading LUT (table B + 0x240).
+        float3 lutInput = select(isfinite(color), color, 0.0f);
+        precise float3 lutLogInput = lutInput + 0.00310505204834043979644775390625f;
         float3 lutCoord1 = mad(0.069264076650142669677734375f,
-                               log2(color + 0.00310505204834043979644775390625f),
+                               safe_log2(lutLogInput),
                                0.5922052860260009765625f);
         Texture3D<float4> lut3d1 = ResourceDescriptorHeap[view_slot(tabB, 576u)];
         color = lut3d1.SampleLevel(s1, lutCoord1, 0.0f).rgb;

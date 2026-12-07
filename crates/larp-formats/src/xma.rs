@@ -63,6 +63,16 @@ pub fn packet(data: &[u8], index: usize) -> Option<Packet> {
     })
 }
 
+/// Metadata returned by [`read_frame_into`].
+#[derive(Debug, Clone, Copy)]
+pub struct FrameMeta {
+    pub bits: usize,
+    /// Bit offset in the buffer where it starts, and where the next frame
+    /// starts (`None` when the buffer has no further frame).
+    pub start: usize,
+    pub next: Option<usize>,
+}
+
 /// One frame's bits gathered out of its packets.
 #[derive(Debug, Clone)]
 pub struct Frame {
@@ -99,31 +109,59 @@ impl Cursor<'_> {
         Some(bit as u32)
     }
 
+    #[inline(always)]
     fn bits(&mut self, n: u32) -> Option<u32> {
+        if n == 0 {
+            return Some(0);
+        }
+        let in_packet = self.pos % PACKET_BITS;
+        if n <= 24
+            && in_packet > 0
+            && in_packet + (n as usize) <= PACKET_BITS
+            && let Some(chunk) = self.data.get((self.pos >> 3)..(self.pos >> 3) + 4)
+        {
+            let shift = self.pos & 7;
+            let raw = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            self.pos += n as usize;
+            return Some((raw << shift) >> (32 - n));
+        }
         (0..n).try_fold(0, |v, _| Some(v << 1 | self.bit()?))
     }
 }
 
-/// Reads the frame starting at bit `start` (a frame start inside a packet's
-/// payload) of `data`, a buffer of whole packets of one stream.
-pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
+/// Reads the frame starting at bit `start` into `out` (cleared and reused),
+/// returning its length and next-frame offset.
+pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
+    out.clear();
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
         return None;
     }
-    let mut out = vec![0u8; bits.div_ceil(8)];
-    let mut cursor = Cursor { data, pos: start };
-    for i in 0..bits {
-        out[i / 8] |= (cursor.bit()? as u8) << (7 - i % 8);
+    out.reserve(bits.div_ceil(8));
+    cursor.pos = start;
+    for _ in 0..bits / 8 {
+        out.push(cursor.bits(8)? as u8);
+    }
+    let tail = (bits % 8) as u32;
+    if tail != 0 {
+        out.push((cursor.bits(tail)? as u8) << (8 - tail));
     }
     let end = cursor.pos;
     let next = next_frame(data, start, end);
+    Some(FrameMeta { bits, start, next })
+}
+
+/// Reads the frame starting at bit `start` (a frame start inside a packet's
+/// payload) of `data`, a buffer of whole packets of one stream.
+pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
+    let mut out = Vec::new();
+    let meta = read_frame_into(data, start, &mut out)?;
     Some(Frame {
         data: out,
-        bits,
-        start,
-        next,
+        bits: meta.bits,
+        start: meta.start,
+        next: meta.next,
     })
 }
 
@@ -135,13 +173,21 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
     let header = packet(data, index)?;
     let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
     let mut number = 0;
+    let packet_end = (index + 1) * PACKET_BITS;
     while at < start {
-        let mut cursor = Cursor { data, pos: at };
-        let bits = cursor.bits(LENGTH_BITS)? as usize;
+        let bits = if at + LENGTH_BITS as usize <= packet_end
+            && let Some(chunk) = data.get(at >> 3..(at >> 3) + 4)
+        {
+            let raw = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            ((raw << (at & 7)) >> (32 - LENGTH_BITS)) as usize
+        } else {
+            let mut cursor = Cursor { data, pos: at };
+            cursor.bits(LENGTH_BITS)? as usize
+        };
         // The same rule as `read_frame`: a length that does not cover its own
         // field is not a frame. A zero length would never move `at`, so a
         // damaged packet would loop here for good.
-        if bits <= LENGTH_BITS as usize {
+        if bits <= LENGTH_BITS as usize || bits == 0x7fff {
             return None;
         }
         at += bits;
@@ -149,10 +195,31 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
     }
     let last = number + 1 >= header.frames;
     let mut end = end;
-    if end.is_multiple_of(PACKET_BITS) || (last && end / PACKET_BITS == index) {
-        // The next frame begins in the next packet of this stream.
-        let next = (end - 1) / PACKET_BITS + 1 + packet(data, (end - 1) / PACKET_BITS)?.skip as usize;
-        let header = packet(data, next)?;
+    let end_packet = end / PACKET_BITS;
+    // A frame that ends in a packet where no frame begins (the tail of a frame
+    // that crossed packets, then padding) is the last one before the next
+    // packet that has frames.
+    let ends_in_packet_without_frames = end_packet != index
+        && !end.is_multiple_of(PACKET_BITS)
+        && packet(data, end_packet)?.frames == 0;
+    if end.is_multiple_of(PACKET_BITS)
+        || (last && end_packet == index)
+        || ends_in_packet_without_frames
+    {
+        // The next frame begins in the next packet of this stream that has one;
+        // a packet with none (a frame spans all of it) holds no start.
+        let last_packet = (end - 1) / PACKET_BITS;
+        let skip = if last_packet == index {
+            header.skip
+        } else {
+            packet(data, last_packet)?.skip
+        } as usize;
+        let mut next = last_packet + 1 + skip;
+        let mut header = packet(data, next)?;
+        while header.frames == 0 {
+            next += 1 + header.skip as usize;
+            header = packet(data, next)?;
+        }
         end = next * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
     }
     (end / 8 < data.len()).then_some(end)
@@ -285,54 +352,252 @@ fn log2(v: usize) -> u32 {
 /// n/2-point complex FFT.
 fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
     let n = input.len();
-    let m = n / 2;
-    let mut re = vec![0f64; m];
-    let mut im = vec![0f64; m];
-    for k in 0..m {
-        let (a, b) = (input[2 * k] as f64, input[n - 1 - 2 * k] as f64);
-        let (s, c) = (-std::f64::consts::PI * k as f64 / n as f64).sin_cos();
-        (re[k], im[k]) = (a * c - b * s, a * s + b * c);
+    if n < 2 {
+        return;
     }
-    fft(&mut re, &mut im);
-    for k in 0..m {
-        let (s, c) = (-std::f64::consts::PI * (4 * k + 1) as f64 / (4 * n) as f64).sin_cos();
-        let (wr, wi) = (re[k] * c - im[k] * s, re[k] * s + im[k] * c);
-        // DCT-IV: c[2k] = Re, c[n-1-2k] = -Im; output j is c[n-1-j].
-        out[n - 1 - 2 * k] = (wr as f32) * scale;
-        out[2 * k] = -(wi as f32) * scale;
+    let m = n / 2;
+    let built;
+    let rotations = match rotations().get(log2(n).wrapping_sub(7) as usize) {
+        Some(plan) => plan,
+        None => {
+            built = Rotations::new(n);
+            &built
+        }
+    };
+    match m {
+        64 => {
+            let (mut re, mut im) = ([0f64; 64], [0f64; 64]);
+            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
+        }
+        128 => {
+            let (mut re, mut im) = ([0f64; 128], [0f64; 128]);
+            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
+        }
+        256 => {
+            let (mut re, mut im) = ([0f64; 256], [0f64; 256]);
+            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
+        }
+        _ => imdct_half_heap(input, out, scale, rotations, m),
     }
 }
 
-/// In-place radix-2 forward DFT (`exp(-2πi nk/N)`).
-fn fft(re: &mut [f64], im: &mut [f64]) {
-    let n = re.len();
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
+#[cold]
+#[inline(never)]
+fn imdct_half_heap(input: &[f32], out: &mut [f32], scale: f32, rotations: &Rotations, m: usize) {
+    let mut re = vec![0f64; m];
+    let mut im = vec![0f64; m];
+    imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
+}
+
+#[inline(always)]
+fn imdct_half_inner(
+    input: &[f32],
+    out: &mut [f32],
+    scale: f32,
+    rotations: &Rotations,
+    re: &mut [f64],
+    im: &mut [f64],
+) {
+    let m = re.len();
+    let n = m * 2;
+    let input = &input[..n];
+    let out = &mut out[..n];
+    let im = &mut im[..m];
+    // Pre-rotation, each point stored at its bit-reversed place, which is
+    // where the FFT's input permutation would move it.
+    let pre = rotations
+        .pre_re
+        .iter()
+        .zip(&rotations.pre_im)
+        .zip(&rotations.reversed);
+    for ((front, back), ((&c, &s), &to)) in input
+        .chunks_exact(2)
+        .zip(input.chunks_exact(2).rev())
+        .zip(pre)
+    {
+        let (a, b) = (front[0] as f64, back[1] as f64);
+        re[to] = a * c - b * s;
+        im[to] = a * s + b * c;
+    }
+    rotations.butterflies(re, im);
+    if m.is_multiple_of(2) {
+        let half = m / 2;
+        let (out_lo, out_hi) = out.split_at_mut(m);
+        let (re0, re1) = re.split_at(half);
+        let (im0, im1) = im.split_at(half);
+        let (pr0, pr1) = rotations.post_re[..m].split_at(half);
+        let (pi0, pi1) = rotations.post_im[..m].split_at(half);
+        for ((((lo, hi), (&re_k, &im_k)), &c), &s) in out_lo
+            .chunks_exact_mut(2)
+            .zip(out_hi.chunks_exact_mut(2).rev())
+            .zip(re0.iter().zip(im0))
+            .zip(pr0)
+            .zip(pi0)
+        {
+            let (wr, wi) = (re_k * c - im_k * s, re_k * s + im_k * c);
+            // DCT-IV: c[2k] = Re, c[n-1-2k] = -Im; output j is c[n-1-j].
+            hi[1] = (wr as f32) * scale;
+            lo[0] = -(wi as f32) * scale;
         }
-        j |= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
+        for ((((hi, lo), (&re_k, &im_k)), &c), &s) in out_hi
+            .chunks_exact_mut(2)
+            .zip(out_lo.chunks_exact_mut(2).rev())
+            .zip(re1.iter().zip(im1))
+            .zip(pr1)
+            .zip(pi1)
+        {
+            let (wr, wi) = (re_k * c - im_k * s, re_k * s + im_k * c);
+            lo[1] = (wr as f32) * scale;
+            hi[0] = -(wi as f32) * scale;
+        }
+    } else {
+        let post = rotations.post_re.iter().zip(&rotations.post_im);
+        for (k, ((&re_k, &im_k), (&c, &s))) in re.iter().zip(im.iter()).zip(post).enumerate() {
+            let (wr, wi) = (re_k * c - im_k * s, re_k * s + im_k * c);
+            out[n - 1 - 2 * k] = (wr as f32) * scale;
+            out[2 * k] = -(wi as f32) * scale;
         }
     }
-    let mut len = 2;
-    while len <= n {
-        let (ws, wc) = (-2.0 * std::f64::consts::PI / len as f64).sin_cos();
-        for start in (0..n).step_by(len) {
-            let (mut cr, mut ci) = (1.0, 0.0);
-            for k in 0..len / 2 {
-                let (a, b) = (start + k, start + k + len / 2);
-                let (tr, ti) = (re[b] * cr - im[b] * ci, re[b] * ci + im[b] * cr);
-                (re[b], im[b]) = (re[a] - tr, im[a] - ti);
-                (re[a], im[a]) = (re[a] + tr, im[a] + ti);
-                (cr, ci) = (cr * wc - ci * ws, cr * ws + ci * wc);
+}
+
+// Cached pre/post-rotations and FFT twiddles for each XMA subframe size.
+struct Rotations {
+    pre_re: Vec<f64>,
+    pre_im: Vec<f64>,
+    post_re: Vec<f64>,
+    post_im: Vec<f64>,
+    reversed: Vec<usize>,
+    twiddle_re: Vec<f64>,
+    twiddle_im: Vec<f64>,
+}
+
+fn rotations() -> &'static [Rotations; BLOCK_SIZES] {
+    static PLANS: OnceLock<[Rotations; BLOCK_SIZES]> = OnceLock::new();
+    PLANS.get_or_init(|| std::array::from_fn(|i| Rotations::new(MIN_SUBFRAME << i)))
+}
+
+impl Rotations {
+    fn new(n: usize) -> Self {
+        use std::f64::consts::PI;
+
+        let m = n / 2;
+        let (pre_im, pre_re) = (0..m)
+            .map(|k| (-PI * k as f64 / n as f64).sin_cos())
+            .unzip();
+        let (post_im, post_re) = (0..m)
+            .map(|k| (-PI * (4 * k + 1) as f64 / (4 * n) as f64).sin_cos())
+            .unzip();
+        let reversed = (0..m)
+            .map(|k| {
+                k.reverse_bits()
+                    .checked_shr(usize::BITS - log2(m))
+                    .unwrap_or(0)
+            })
+            .collect();
+        let (mut twiddle_re, mut twiddle_im) =
+            (Vec::with_capacity(m - 1), Vec::with_capacity(m - 1));
+        for stage in 0..log2(m) {
+            let half = 1 << stage;
+            for k in 0..half {
+                let (sin, cos) = (-PI * k as f64 / half as f64).sin_cos();
+                twiddle_re.push(cos);
+                twiddle_im.push(sin);
             }
         }
-        len <<= 1;
+        Self {
+            pre_re,
+            pre_im,
+            post_re,
+            post_im,
+            reversed,
+            twiddle_re,
+            twiddle_im,
+        }
+    }
+
+    /// In-place radix-2 forward DFT on points in bit-reversed order.
+    fn butterflies(&self, re: &mut [f64], im: &mut [f64]) {
+        let m = re.len().min(im.len());
+        if m < 2 {
+            return;
+        }
+        let re = &mut re[..m];
+        let im = &mut im[..m];
+        // Stage len = 2 (half = 1): twiddle is (1.0, 0.0).
+        for (rc, ic) in re.chunks_exact_mut(2).zip(im.chunks_exact_mut(2)) {
+            let (ar, br) = (rc[0], rc[1]);
+            let (ai, bi) = (ic[0], ic[1]);
+            rc[0] = ar + br;
+            rc[1] = ar - br;
+            ic[0] = ai + bi;
+            ic[1] = ai - bi;
+        }
+        let mut len = 4;
+        if len <= m {
+            // Stage len = 4 (half = 2): two butterflies per block.
+            let (cr0, ci0) = (self.twiddle_re[1], self.twiddle_im[1]);
+            let (cr1, ci1) = (self.twiddle_re[2], self.twiddle_im[2]);
+            for (rc, ic) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
+                let (tr0, ti0) = (rc[2] * cr0 - ic[2] * ci0, rc[2] * ci0 + ic[2] * cr0);
+                let (tr1, ti1) = (rc[3] * cr1 - ic[3] * ci1, rc[3] * ci1 + ic[3] * cr1);
+                let (ar0, ai0) = (rc[0], ic[0]);
+                let (ar1, ai1) = (rc[1], ic[1]);
+                rc[0] = ar0 + tr0;
+                ic[0] = ai0 + ti0;
+                rc[2] = ar0 - tr0;
+                ic[2] = ai0 - ti0;
+                rc[1] = ar1 + tr1;
+                ic[1] = ai1 + ti1;
+                rc[3] = ar1 - tr1;
+                ic[3] = ai1 - ti1;
+            }
+            len = 8;
+        }
+        while len <= m {
+            let half = len / 2;
+            let wr = &self.twiddle_re[half - 1..][..half];
+            let wi = &self.twiddle_im[half - 1..][..half];
+            for (rc, ic) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+                let (are, bre) = rc.split_at_mut(half);
+                let (aim, bim) = ic.split_at_mut(half);
+                butterfly_block(are, aim, bre, bim, wr, wi);
+            }
+            len <<= 1;
+        }
+    }
+}
+
+#[inline(always)]
+fn butterfly_block(
+    are: &mut [f64],
+    aim: &mut [f64],
+    bre: &mut [f64],
+    bim: &mut [f64],
+    wr: &[f64],
+    wi: &[f64],
+) {
+    let len = are
+        .len()
+        .min(aim.len())
+        .min(bre.len())
+        .min(bim.len())
+        .min(wr.len())
+        .min(wi.len());
+    let are = &mut are[..len];
+    let aim = &mut aim[..len];
+    let bre = &mut bre[..len];
+    let bim = &mut bim[..len];
+    let wr = &wr[..len];
+    let wi = &wi[..len];
+    for k in 0..len {
+        let (ar, ai) = (are[k], aim[k]);
+        let (br, bi) = (bre[k], bim[k]);
+        let (cr, ci) = (wr[k], wi[k]);
+        let (tr, ti) = (br * cr - bi * ci, br * ci + bi * cr);
+        bre[k] = ar - tr;
+        bim[k] = ai - ti;
+        are[k] = ar + tr;
+        aim[k] = ai + ti;
     }
 }
 
@@ -1006,15 +1271,76 @@ fn windows() -> &'static [Vec<f32>; 3] {
 /// the previous block's tail, the second half the current block's head.
 fn window_overlap(block: &mut [f32], window: &[f32]) {
     let len = block.len() / 2;
-    for k in 0..len {
-        let (i, j) = (k, 2 * len - 1 - k);
-        let (s0, s1) = (block[i], block[2 * len - 1 - k]);
-        let (wi, wj) = (window[i], window[j]);
-        block[i] = s0 * wj - s1 * wi;
-        block[j] = s0 * wi + s1 * wj;
+    let (b0, b1) = block[..len * 2].split_at_mut(len);
+    let (w0, w1) = window[..len * 2].split_at(len);
+    for (((s0, s1), &wi), &wj) in b0
+        .iter_mut()
+        .zip(b1.iter_mut().rev())
+        .zip(w0.iter())
+        .zip(w1.iter().rev())
+    {
+        let (a, b) = (*s0, *s1);
+        *s0 = a * wj - b * wi;
+        *s1 = a * wi + b * wj;
     }
 }
 
 fn to_i16(v: f32) -> i16 {
     (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_scratch_crosses_a_skipped_packet_and_reuses_capacity() {
+        let mut data = vec![0; 4 * PACKET_BYTES];
+        let offset = (PACKET_BITS - HEADER_BITS - 16) as u32;
+        data[..4].copy_from_slice(&((1u32 << 26) | (offset << 11) | 1).to_be_bytes());
+        data[PACKET_BYTES - 2..PACKET_BYTES].copy_from_slice(&[0, 80]);
+        let continuation = 2 * PACKET_BYTES + 4;
+        data[continuation..continuation + 3].copy_from_slice(&[0xab, 0xcd, 0xef]);
+        let next_packet = 3 * PACKET_BYTES;
+        data[next_packet..next_packet + 4]
+            .copy_from_slice(&((1u32 << 26) | (8 << 11)).to_be_bytes());
+        data[next_packet + 5..next_packet + 7].copy_from_slice(&[0, 32]);
+
+        let mut scratch = Vec::with_capacity(16);
+        let capacity = scratch.capacity();
+        let first = read_frame_into(&data, PACKET_BITS - 16, &mut scratch).unwrap();
+        assert_eq!(first.bits, 40);
+        assert_eq!(first.next, Some(3 * PACKET_BITS + HEADER_BITS + 8));
+        assert_eq!(scratch, [0, 80, 0xab, 0xcd, 0xef]);
+        let second = read_frame_into(&data, first.next.unwrap(), &mut scratch).unwrap();
+        assert_eq!(second.bits, 16);
+        assert_eq!(second.next, None);
+        assert_eq!(scratch, [0, 32]);
+        assert_eq!(scratch.capacity(), capacity);
+    }
+
+    #[test]
+    fn imdct_matches_reversed_dct_iv_for_every_subframe_size() {
+        for n in [128, 256, 512] {
+            let input: Vec<_> = (0..n).map(|i| ((i * 17) as f32 * 0.031).sin()).collect();
+            let mut output = vec![0.0; n];
+            let scale = 0.125;
+            imdct_half(&input, &mut output, scale);
+            for (j, &sample) in output.iter().enumerate() {
+                let bin = n as f64 - j as f64 - 0.5;
+                let expected: f64 = input
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &x)| {
+                        let angle = std::f64::consts::PI / n as f64 * (k as f64 + 0.5) * bin;
+                        f64::from(x) * angle.cos()
+                    })
+                    .sum();
+                assert!(
+                    (sample - expected as f32 * scale).abs() < 1e-5,
+                    "n={n}, sample={j}"
+                );
+            }
+        }
+    }
 }

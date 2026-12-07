@@ -88,134 +88,278 @@ pub mod conv {
     /// The first word of a trailing partition that is not response.
     const MARKER: u32 = 0xFFFF_ACE1;
 
-    type C = (f32, f32);
+    const FFT_LOG2: u32 = N.trailing_zeros();
+    const IFFT_SCALE: f32 = 2.0 / N as f32;
 
-    struct Fft {
-        /// `(cos, sin)` of 2πk/N for k in 0..N/2.
-        twiddles: Vec<C>,
-        reversed: Vec<u32>,
+    struct FftPlan {
+        bit_rev: [u16; N],
+        fwd_re: Vec<f32>,
+        fwd_im: Vec<f32>,
+        inv_re: Vec<f32>,
+        inv_im: Vec<f32>,
     }
 
-    fn fft() -> &'static Fft {
-        static FFT: OnceLock<Fft> = OnceLock::new();
-        FFT.get_or_init(|| {
-            let bits = N.trailing_zeros();
-            Fft {
-                twiddles: (0..N / 2)
-                    .map(|k| {
-                        let a = 2.0 * std::f64::consts::PI * k as f64 / N as f64;
-                        (a.cos() as f32, a.sin() as f32)
-                    })
-                    .collect(),
-                reversed: (0..N as u32).map(|i| i.reverse_bits() >> (32 - bits)).collect(),
+    static FFT_PLAN: OnceLock<FftPlan> = OnceLock::new();
+
+    fn fft_plan() -> &'static FftPlan {
+        FFT_PLAN.get_or_init(|| {
+            let mut bit_rev = [0; N];
+            let shift = u16::BITS - FFT_LOG2;
+            for i in 0..N {
+                bit_rev[i] = (i as u16).reverse_bits() >> shift;
+            }
+            let mut fwd_re = Vec::with_capacity(N - 1);
+            let mut fwd_im = Vec::with_capacity(N - 1);
+            let mut inv_re = Vec::with_capacity(N - 1);
+            let mut inv_im = Vec::with_capacity(N - 1);
+            for stage in 0..FFT_LOG2 {
+                let half = 1usize << stage;
+                let len = (half << 1) as f64;
+                for k in 0..half {
+                    let angle = 2.0 * std::f64::consts::PI * (k as f64) / len;
+                    let (sin, cos) = angle.sin_cos();
+                    let (c, s) = (cos as f32, sin as f32);
+                    fwd_re.push(c);
+                    fwd_im.push(-s);
+                    inv_re.push(c);
+                    inv_im.push(s);
+                }
+            }
+            FftPlan {
+                bit_rev,
+                fwd_re,
+                fwd_im,
+                inv_re,
+                inv_im,
             }
         })
     }
 
-    impl Fft {
-        /// In place, unnormalized: forward with e^(-2πi kn/N), inverse
-        /// with e^(+2πi kn/N).
-        fn run(&self, buf: &mut [C], inverse: bool) {
-            for i in 0..N {
-                let j = self.reversed[i] as usize;
-                if i < j {
-                    buf.swap(i, j);
-                }
+    #[inline(always)]
+    fn fft_butterfly_block(
+        are: &mut [f32],
+        aim: &mut [f32],
+        bre: &mut [f32],
+        bim: &mut [f32],
+        wr: &[f32],
+        wi: &[f32],
+    ) {
+        let len = are
+            .len()
+            .min(aim.len())
+            .min(bre.len())
+            .min(bim.len())
+            .min(wr.len())
+            .min(wi.len());
+        let are = &mut are[..len];
+        let aim = &mut aim[..len];
+        let bre = &mut bre[..len];
+        let bim = &mut bim[..len];
+        let wr = &wr[..len];
+        let wi = &wi[..len];
+        for k in 0..len {
+            let (ar, ai) = (are[k], aim[k]);
+            let (br, bi) = (bre[k], bim[k]);
+            let (cr, ci) = (wr[k], wi[k]);
+            let tr = br * cr - bi * ci;
+            let ti = br * ci + bi * cr;
+            are[k] = ar + tr;
+            aim[k] = ai + ti;
+            bre[k] = ar - tr;
+            bim[k] = ai - ti;
+        }
+    }
+
+    /// In-place radix-2 DIT FFT over split real/imaginary arrays (unnormalized for
+    /// both forward and inverse) so butterfly stages auto-vectorize cleanly.
+    fn fft(re: &mut [f32; N], im: &mut [f32; N], inverse: bool) {
+        let plan = fft_plan();
+        for i in 0..N {
+            let j = plan.bit_rev[i] as usize;
+            if i < j {
+                re.swap(i, j);
+                im.swap(i, j);
             }
-            let mut len = 2;
-            while len <= N {
-                let half = len / 2;
-                let step = N / len;
-                for start in (0..N).step_by(len) {
-                    for j in 0..half {
-                        let (c, s) = self.twiddles[j * step];
-                        let (wr, wi) = if inverse { (c, s) } else { (c, -s) };
-                        let (br, bi) = buf[start + j + half];
-                        let t = (br * wr - bi * wi, br * wi + bi * wr);
-                        let a = buf[start + j];
-                        buf[start + j] = (a.0 + t.0, a.1 + t.1);
-                        buf[start + j + half] = (a.0 - t.0, a.1 - t.1);
-                    }
-                }
-                len *= 2;
+        }
+        let (tw_re, tw_im) = if inverse {
+            (plan.inv_re.as_slice(), plan.inv_im.as_slice())
+        } else {
+            (plan.fwd_re.as_slice(), plan.fwd_im.as_slice())
+        };
+        // Stage 0 (half = 1): twiddle is (1.0, 0.0).
+        for (rc, ic) in re.chunks_exact_mut(2).zip(im.chunks_exact_mut(2)) {
+            let (ar, br) = (rc[0], rc[1]);
+            let (ai, bi) = (ic[0], ic[1]);
+            rc[0] = ar + br;
+            rc[1] = ar - br;
+            ic[0] = ai + bi;
+            ic[1] = ai - bi;
+        }
+        // Stage 1 (half = 2): two butterflies per 4-element block.
+        let (c0r, c0i, c1r, c1i) = (tw_re[1], tw_im[1], tw_re[2], tw_im[2]);
+        for (rc, ic) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
+            let (t0r, t0i) = (rc[2] * c0r - ic[2] * c0i, rc[2] * c0i + ic[2] * c0r);
+            let (t1r, t1i) = (rc[3] * c1r - ic[3] * c1i, rc[3] * c1i + ic[3] * c1r);
+            let (a0r, a0i, a1r, a1i) = (rc[0], ic[0], rc[1], ic[1]);
+            rc[0] = a0r + t0r;
+            ic[0] = a0i + t0i;
+            rc[2] = a0r - t0r;
+            ic[2] = a0i - t0i;
+            rc[1] = a1r + t1r;
+            ic[1] = a1i + t1i;
+            rc[3] = a1r - t1r;
+            ic[3] = a1i - t1i;
+        }
+        for stage in 2..FFT_LOG2 {
+            let half = 1usize << stage;
+            let step = half << 1;
+            let wr = &tw_re[(half - 1)..(half - 1 + half)];
+            let wi = &tw_im[(half - 1)..(half - 1 + half)];
+            for (rc, ic) in re.chunks_exact_mut(step).zip(im.chunks_exact_mut(step)) {
+                let (are, bre) = rc.split_at_mut(half);
+                let (aim, bim) = ic.split_at_mut(half);
+                fft_butterfly_block(are, aim, bre, bim, wr, wi);
             }
         }
     }
 
     pub struct Convolver {
-        /// The response's partitions, `N` floats each.
-        ir: Vec<f32>,
-        /// The last `partitions` input spectra (bins 0..1024, interleaved),
-        /// the newest at `pos`.
-        ring: Vec<f32>,
-        pos: usize,
-        partitions: usize,
-        work: Vec<C>,
-        acc: Vec<C>,
+        ir_re: Vec<f32>,
+        ir_im: Vec<f32>,
+        num_partitions: usize,
+        ring_re: Vec<f32>,
+        ring_im: Vec<f32>,
+        ring_head: usize,
+        fft_re: Box<[f32; N]>,
+        fft_im: Box<[f32; N]>,
     }
 
     impl Convolver {
-        /// From the title's impulse response; `None` if it holds no whole
-        /// partition of response.
-        pub fn new(ir: &[f32]) -> Option<Self> {
-            let mut partitions = ir.len() / N;
-            if partitions > 0 && ir[(partitions - 1) * N].to_bits() == MARKER {
-                partitions -= 1;
+        /// From the title's impulse response, excluding its trailing marker.
+        pub fn new(ir_slice: &[f32]) -> Option<Self> {
+            let mut num_partitions = ir_slice.len() / N;
+            if num_partitions > 0 && ir_slice[(num_partitions - 1) * N].to_bits() == MARKER {
+                num_partitions -= 1;
             }
-            (partitions > 0).then(|| Self {
-                ir: ir[..partitions * N].to_vec(),
-                ring: vec![0.0; partitions * N],
-                pos: 0,
-                partitions,
-                work: vec![(0.0, 0.0); N],
-                acc: vec![(0.0, 0.0); BLOCK],
+            if num_partitions == 0 {
+                return None;
+            }
+            let mut ir_re = Vec::with_capacity(num_partitions * BLOCK);
+            let mut ir_im = Vec::with_capacity(num_partitions * BLOCK);
+            for p in 0..num_partitions {
+                let part = &ir_slice[p * N..(p + 1) * N];
+                for b in 0..BLOCK {
+                    ir_re.push(part[2 * b]);
+                    ir_im.push(part[2 * b + 1]);
+                }
+            }
+            Some(Self {
+                ir_re,
+                ir_im,
+                num_partitions,
+                ring_re: vec![0.0; num_partitions * BLOCK],
+                ring_im: vec![0.0; num_partitions * BLOCK],
+                ring_head: 0,
+                fft_re: Box::new([0.0; N]),
+                fft_im: Box::new([0.0; N]),
             })
         }
 
-        /// One block: `output` is the convolution's newest 1024 samples,
-        /// scaled by the gain ramping from `gains[0]` to `gains[1]`.
         pub fn process(&mut self, input: &[f32; BLOCK], gains: [f32; 2], output: &mut [f32]) {
-            let fft = fft();
-            let work = &mut self.work;
-            for (w, &x) in work[..BLOCK].iter_mut().zip(input) {
-                *w = (x, 0.0);
-            }
-            work[BLOCK..].fill((0.0, 0.0));
-            fft.run(work, false);
-            let slot = &mut self.ring[self.pos * N..][..N];
-            for (b, &(re, im)) in work[..BLOCK].iter().enumerate() {
-                slot[2 * b] = re;
-                slot[2 * b + 1] = im;
-            }
+            self.fft_re[..BLOCK].copy_from_slice(&input[..BLOCK]);
+            self.fft_re[BLOCK..].fill(0.0);
+            self.fft_im.fill(0.0);
 
-            self.acc.fill((0.0, 0.0));
-            for k in 0..self.partitions {
-                let t = (self.pos + self.partitions - k) % self.partitions;
-                let x = &self.ring[t * N..][..N];
-                let h = &self.ir[k * N..][..N];
-                for (b, acc) in self.acc.iter_mut().enumerate() {
-                    let (xr, xi) = (x[2 * b], x[2 * b + 1]);
-                    let (hr, hi) = (h[2 * b], h[2 * b + 1]);
-                    acc.0 += xr * hr - xi * hi;
-                    acc.1 += xr * hi + xi * hr;
+            fft(&mut self.fft_re, &mut self.fft_im, false);
+
+            let head = self.ring_head;
+            let head_offset = head * BLOCK;
+            self.ring_re[head_offset..head_offset + BLOCK].copy_from_slice(&self.fft_re[..BLOCK]);
+            self.ring_im[head_offset..head_offset + BLOCK].copy_from_slice(&self.fft_im[..BLOCK]);
+
+            let split = head_offset + BLOCK;
+            let (ring_re_first, ring_re_second) = self.ring_re.split_at(split);
+            let (ring_im_first, ring_im_second) = self.ring_im.split_at(split);
+            let (ir_re_first, ir_re_second) = self.ir_re.split_at(split);
+            let (ir_im_first, ir_im_second) = self.ir_im.split_at(split);
+
+            let acc_re = &mut self.fft_re[..BLOCK];
+            let acc_im = &mut self.fft_im[..BLOCK];
+            acc_re.fill(0.0);
+            acc_im.fill(0.0);
+            for (rr, ri, ir, ii) in [
+                (ring_re_first, ring_im_first, ir_re_first, ir_im_first),
+                (ring_re_second, ring_im_second, ir_re_second, ir_im_second),
+            ] {
+                for (((xr, xi), ir_p), ii_p) in rr
+                    .chunks_exact(BLOCK)
+                    .rev()
+                    .zip(ri.chunks_exact(BLOCK).rev())
+                    .zip(ir.chunks_exact(BLOCK))
+                    .zip(ii.chunks_exact(BLOCK))
+                {
+                    for b in 0..BLOCK {
+                        let (xr, xi, ir_v, ii_v) = (xr[b], xi[b], ir_p[b], ii_p[b]);
+                        acc_re[b] += xr * ir_v - xi * ii_v;
+                        acc_im[b] += xr * ii_v + xi * ir_v;
+                    }
                 }
             }
 
-            work[..BLOCK].copy_from_slice(&self.acc);
-            work[BLOCK] = (0.0, 0.0);
-            for b in 1..BLOCK {
-                let (re, im) = self.acc[b];
-                work[N - b] = (re, -im);
-            }
-            fft.run(work, true);
+            self.ring_head = if head + 1 == self.num_partitions {
+                0
+            } else {
+                head + 1
+            };
 
-            let scale = 2.0 / N as f32;
-            let [g0, g1] = gains;
-            for (i, out) in output[..BLOCK].iter_mut().enumerate() {
-                let g = g0 + (g1 - g0) * i as f32 / BLOCK as f32;
-                *out = work[BLOCK + i].0 * scale * g;
+            self.fft_re[BLOCK] = 0.0;
+            self.fft_im[BLOCK] = 0.0;
+            for b in 1..BLOCK {
+                self.fft_re[N - b] = self.fft_re[b];
+                self.fft_im[N - b] = -self.fft_im[b];
             }
-            self.pos = (self.pos + 1) % self.partitions;
+
+            fft(&mut self.fft_re, &mut self.fft_im, true);
+
+            let gain_start = gains[0];
+            let gain_step = (gains[1] - gains[0]) / (BLOCK as f32);
+            for (i, (dst, &re)) in output[..BLOCK]
+                .iter_mut()
+                .zip(&self.fft_re[BLOCK..N])
+                .enumerate()
+            {
+                let gain = gain_start + gain_step * (i as f32);
+                *dst = re * IFFT_SCALE * gain;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn convolution_keeps_partition_order_as_ring_wraps() {
+        let weights = [0.5, 0.25, -0.125];
+        let mut ir = vec![0.0; N * (weights.len() + 1)];
+        for (i, &weight) in weights.iter().enumerate() {
+            ir[i * N] = weight;
+        }
+        ir[weights.len() * N] = f32::from_bits(MARKER);
+        let mut convolver = Convolver::new(&ir).unwrap();
+        let inputs = [1.0, 3.0, -2.0, 0.0, 5.0, -4.0, 0.5, 1.0];
+        let mut output = [0.0; BLOCK];
+        for (i, &value) in inputs.iter().enumerate() {
+            convolver.process(&[value; BLOCK], [0.5, 1.0], &mut output);
+            let expected: f32 = weights
+                .iter()
+                .zip(inputs[..=i].iter().rev())
+                .map(|(w, x)| w * x)
+                .sum();
+            for (j, &sample) in output.iter().enumerate() {
+                let gain = 0.5 + 0.5 * j as f32 / BLOCK as f32;
+                assert!(
+                    (sample - expected * gain).abs() < 1e-5,
+                    "block {i}, sample {j}"
+                );
+            }
         }
     }
 }

@@ -3344,6 +3344,50 @@ struct Deferred {
     ends_at_write: bool,
 }
 
+/// Batched handle for deferring multiple buffer refreshes / owned holds under one
+/// [`HostList::deferred`] lock acquisition.
+pub(crate) struct DeferredRefreshBatch<'a> {
+    deferred: &'a mut Deferred,
+    held_lately: &'a [std::sync::atomic::AtomicUsize; HELD_LATELY],
+}
+
+impl DeferredRefreshBatch<'_> {
+    #[inline]
+    pub(crate) fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64, ask: Ask) {
+        let len = len.min(shadow.left(address)) as usize;
+        let address = address as usize;
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if self.deferred.refreshed.insert(key) {
+            self.deferred.copies.push(Step::Refresh(shadow.clone(), address, len, ask));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn hold_plain(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        let copy = std::sync::Arc::as_ptr(shadow) as usize;
+        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+        if lately.load(Ordering::Relaxed) == copy {
+            #[cfg(feature = "diagnostics")]
+            crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD_AGAIN, 1);
+            return;
+        }
+        let first = match self.deferred.copies_held.entry(copy) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(shadow.clone());
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        };
+        lately.store(copy, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::descriptor::host::drawstat;
+            drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
+        }
+        let _ = first;
+    }
+}
+
 impl Deferred {
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
@@ -4393,18 +4437,67 @@ const SWEEP_SETTLE_MS: u64 = 5000;
 static IN_AIR: std::sync::RwLock<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
     std::sync::RwLock::new((Vec::new(), Vec::new()));
 
+/// Lock-free seqlock bounding box over `IN_AIR` (`[min, max)` covering every
+/// range in `written` and `by_copy`; `min >= max` when empty). Recording
+/// threads test disjointness with pure read-only loads instead of contending
+/// on `IN_AIR`'s `RwLock` atomic counter across cores; concurrent updates fall
+/// back cleanly to `IN_AIR.read()`.
+static IN_AIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static IN_AIR_MIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+static IN_AIR_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn in_air_disjoint(from: usize, to: usize) -> bool {
+    let s1 = IN_AIR_SEQ.load(Ordering::Acquire);
+    if s1 & 1 != 0 {
+        return false;
+    }
+    let min = IN_AIR_MIN.load(Ordering::Acquire);
+    let max = IN_AIR_MAX.load(Ordering::Acquire);
+    // Pairs with `fence(Release)` after the writer's odd `IN_AIR_SEQ` store so
+    // the bounds loads cannot sink past the sequence re-check on weak models.
+    std::sync::atomic::fence(Ordering::Acquire);
+    if IN_AIR_SEQ.load(Ordering::Acquire) != s1 {
+        return false;
+    }
+    min >= max || to <= min || from >= max
+}
+
 /// The line's `written` and `by_copy` are these now.
 fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) {
     let mut now = IN_AIR.write().unwrap_or_else(|e| e.into_inner());
+    let mut min = usize::MAX;
+    let mut max = 0usize;
+    for &(a, b) in written {
+        if a < b {
+            min = min.min(a);
+            max = max.max(b);
+        }
+    }
+    for &(_, a, b) in by_copy {
+        if a < b {
+            min = min.min(a);
+            max = max.max(b);
+        }
+    }
+    let seq = IN_AIR_SEQ.load(Ordering::Relaxed);
+    IN_AIR_SEQ.store(seq.wrapping_add(1), Ordering::Relaxed);
+    std::sync::atomic::fence(Ordering::Release);
     now.0.clear();
     now.0.extend_from_slice(written);
     now.1.clear();
     now.1.extend_from_slice(by_copy);
+    IN_AIR_MIN.store(min, Ordering::Relaxed);
+    IN_AIR_MAX.store(max, Ordering::Relaxed);
+    IN_AIR_SEQ.store(seq.wrapping_add(2), Ordering::Release);
 }
 
 /// Whether title memory `[from, to)` lies in what flights in the air may
 /// write (with [`late`]).
 pub(crate) fn flights_write(from: usize, to: usize) -> bool {
+    if in_air_disjoint(from, to) {
+        return false;
+    }
     touches(&IN_AIR.read().unwrap_or_else(|e| e.into_inner()).0, from, to)
 }
 
@@ -4413,6 +4506,9 @@ pub(crate) fn flights_write(from: usize, to: usize) -> bool {
 /// copy's buffer; a texture read-back, or another copy over the same bytes,
 /// lands in title memory only, so `copy`'s card side would not hold it).
 pub(crate) fn flights_write_only(copy: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
+    if in_air_disjoint(from, to) {
+        return true;
+    }
     let owner = copy as *const crate::shadow::Shadow as usize;
     let now = IN_AIR.read().unwrap_or_else(|e| e.into_inner());
     now.1
@@ -9294,27 +9390,34 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
-        let mut sent_objects = std::collections::HashSet::new();
-        for l in runs.iter() {
-            // Diagnostics: the list's uses of textures against the title's
-            // barriers, in the order of submission.
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::submitted(l);
-            let used = l.take_open_uses();
-            for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
-                    continue;
-                }
-                crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
-                    crate::bufobj::sent_at_submission(object.len as u64);
-                }
-            }
-            #[cfg(feature = "diagnostics")]
-            if !used.is_empty() {
-                crate::bufobj::submitting(used);
-            }
+        thread_local! {
+            static SENT_OBJECTS: std::cell::RefCell<FastSet<usize>> =
+                std::cell::RefCell::new(FastSet::default());
         }
+        SENT_OBJECTS.with(|cell| {
+            let mut sent_objects = cell.borrow_mut();
+            sent_objects.reuse();
+            for l in runs.iter() {
+                // Diagnostics: the list's uses of textures against the title's
+                // barriers, in the order of submission.
+                #[cfg(feature = "diagnostics")]
+                crate::barriers::submitted(l);
+                let used = l.take_open_uses();
+                for object in used.iter().filter(|o| o.in_class()) {
+                    if !sent_objects.insert(std::sync::Arc::as_ptr(object) as usize) {
+                        continue;
+                    }
+                    crate::bufobj::lock_event(object);
+                    if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                        crate::bufobj::sent_at_submission(object.len as u64);
+                    }
+                }
+                #[cfg(feature = "diagnostics")]
+                if !used.is_empty() {
+                    crate::bufobj::submitting(used);
+                }
+            }
+        });
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
         // Taken buffers' and buffer objects' bytes
@@ -10873,6 +10976,13 @@ impl HostList {
         }
     }
 
+    /// Runs `f` with a [`DeferredRefreshBatch`] holding `self`'s deferred lock once.
+    pub(crate) fn defer_refresh_batch(&self, f: impl FnOnce(&mut DeferredRefreshBatch<'_>)) {
+        let mut deferred = self.deferred();
+        let mut batch = DeferredRefreshBatch { deferred: &mut deferred, held_lately: &self.held_lately };
+        f(&mut batch);
+    }
+
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
     /// to date when the list is submitted, copied whole (`Step::Exact`),
     /// once per range until a title copy intervenes; keeps the copy alive
@@ -11670,6 +11780,7 @@ const WIDE_FROM: usize = 4;
 /// over threads, their wall time (us), their jobs (a copy each), the jobs'
 /// summed time, the longest job of each flush summed, and the time the
 /// submitting thread spent in jobs itself.
+#[cfg(feature = "diagnostics")]
 static WIDE_REFRESH: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// A submission's refreshes not done yet, merged per buffer copy into the
@@ -11852,35 +11963,37 @@ impl Batch {
             // The time counted is the time it took, not the threads' sum.
             let started = std::time::Instant::now();
             let before = PREPARING[0].load(Ordering::Relaxed);
-            // Diagnostics ([`WIDE_REFRESH`]): each job's time, the longest,
-            // and the submitting thread's own share.
-            let me = std::thread::current().id();
-            let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
-            let n = self.refreshes.len() as u64;
-            let jobs: Vec<Box<dyn FnOnce() + Send>> = self
-                .refreshes
-                .drain(..)
-                .map(|gathered| {
-                    let times = times.clone();
-                    Box::new(move || {
-                        let at = std::time::Instant::now();
-                        Self::update(gathered);
-                        let us = at.elapsed().as_micros() as u64;
-                        times[0].fetch_add(us, Ordering::Relaxed);
-                        times[1].fetch_max(us, Ordering::Relaxed);
-                        if std::thread::current().id() == me {
-                            times[2].fetch_add(us, Ordering::Relaxed);
-                        }
-                    }) as Box<dyn FnOnce() + Send>
-                })
-                .collect();
-            crate::shadow::wide_run(jobs);
-            let wall = started.elapsed().as_micros() as u64;
-            for (i, v) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
-                .into_iter()
-                .enumerate()
+            #[cfg(feature = "diagnostics")]
             {
-                WIDE_REFRESH[i].fetch_add(v, Ordering::Relaxed);
+                // Diagnostics ([`WIDE_REFRESH`]): each job's time, the longest,
+                // and the submitting thread's own share.
+                let me = std::thread::current().id();
+                let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
+                let n = self.refreshes.len() as u64;
+                let items: Vec<_> = self.refreshes.drain(..).collect();
+                let times_work = times.clone();
+                crate::shadow::wide_for_each(items, move |gathered| {
+                    let at = std::time::Instant::now();
+                    Self::update(gathered);
+                    let us = at.elapsed().as_micros() as u64;
+                    times_work[0].fetch_add(us, Ordering::Relaxed);
+                    times_work[1].fetch_max(us, Ordering::Relaxed);
+                    if std::thread::current().id() == me {
+                        times_work[2].fetch_add(us, Ordering::Relaxed);
+                    }
+                });
+                let wall = started.elapsed().as_micros() as u64;
+                for (i, v) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    WIDE_REFRESH[i].fetch_add(v, Ordering::Relaxed);
+                }
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                let items: Vec<_> = self.refreshes.drain(..).collect();
+                crate::shadow::wide_for_each(items, Self::update);
             }
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
@@ -14667,3 +14780,73 @@ mod lazy_touch_and_submit_tests {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+
+#[cfg(test)]
+mod in_air_seqlock_tests {
+    use super::{flights_write, in_air_changed, in_air_disjoint};
+    use std::sync::Mutex;
+
+    /// Serializes tests that mutate the global `IN_AIR` state.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn seqlock_bounds_match_written_ranges_and_clear_to_disjoint() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        in_air_changed(&[], &[]);
+        assert!(in_air_disjoint(0x1000, 0x2000));
+        assert!(!flights_write(0x1000, 0x2000));
+
+        in_air_changed(&[(0x2000, 0x3000), (0x5000, 0x6000)], &[(1, 0x2000, 0x3000)]);
+        // Strictly outside [0x2000, 0x6000) -> lock-free disjoint fast path.
+        assert!(in_air_disjoint(0x1000, 0x2000));
+        assert!(in_air_disjoint(0x6000, 0x7000));
+        assert!(!flights_write(0x1000, 0x2000));
+        assert!(!flights_write(0x6000, 0x7000));
+
+        // Inside gap [0x3000, 0x5000) -> falls through to RwLock and returns false.
+        assert!(!in_air_disjoint(0x3000, 0x5000));
+        assert!(!flights_write(0x3000, 0x5000));
+
+        // Overlapping ranges -> returns true.
+        assert!(!in_air_disjoint(0x2800, 0x2900));
+        assert!(flights_write(0x2800, 0x2900));
+        assert!(flights_write(0x5F00, 0x6100));
+
+        // Clearing restores empty fast path.
+        in_air_changed(&[], &[]);
+        assert!(in_air_disjoint(0x2800, 0x2900));
+        assert!(!flights_write(0x2800, 0x2900));
+    }
+
+    #[test]
+    fn seqlock_handles_concurrent_readers_and_writer() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        in_air_changed(&[], &[]);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        // Far-below range must never falsely report written.
+                        assert!(!flights_write(0x100, 0x200));
+                        // Overlap query may race with writer, must never panic or hang.
+                        let _ = flights_write(0x4000, 0x4100);
+                    }
+                })
+            })
+            .collect();
+        for i in 0..2000usize {
+            if i % 2 == 0 {
+                in_air_changed(&[(0x4000, 0x5000)], &[(99, 0x4000, 0x5000)]);
+            } else {
+                in_air_changed(&[], &[]);
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for r in readers {
+            r.join().expect("reader thread panicked");
+        }
+        in_air_changed(&[], &[]);
+    }
+}

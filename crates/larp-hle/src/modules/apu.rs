@@ -137,6 +137,8 @@ struct State {
     results: VecDeque<ApuResult>,
     commands: u32,
     dequeued: u32,
+    /// Reusable Opus decode scratch buffer shared across commands on this connection.
+    pcm_scratch: Vec<f32>,
 }
 
 fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
@@ -204,6 +206,7 @@ pub extern "system" fn XApuConnect(
             results: VecDeque::new(),
             commands: 0,
             dequeued: 0,
+            pcm_scratch: Vec::new(),
         }),
     });
     // SAFETY: checked non-null.
@@ -263,7 +266,8 @@ pub extern "system" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
-    let decoder = &mut state.streams[stream];
+    let state_ref = &mut *state;
+    let decoder = &mut state_ref.streams[stream];
     match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
@@ -295,7 +299,13 @@ pub extern "system" fn XApuEnqueueCommand(
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match decoder {
-                Some(d) => process(d, connection.options, &command, &mut result),
+                Some(d) => process(
+                    d,
+                    connection.options,
+                    &command,
+                    &mut state_ref.pcm_scratch,
+                    &mut result,
+                ),
                 None => {
                     odd("Opus stream: packet for a stream not active", stream, format_args!(""));
                     result.error = INVALID_STREAM;
@@ -320,7 +330,13 @@ pub extern "system" fn XApuEnqueueCommand(
 
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+fn process(
+    decoder: &mut OpusDecoder,
+    options: u32,
+    command: &Process,
+    pcm: &mut Vec<f32>,
+    result: &mut ApuResult,
+) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -333,8 +349,11 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+    let needed = MAX_FRAMES * channels;
+    if pcm.len() < needed {
+        pcm.resize(needed, 0.0);
+    }
+    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm[..needed]) {
         Ok(n) => n,
         Err(e) => {
             odd("Opus stream: packet did not decode", command.id.stream as usize, format_args!("bytes={input_length} {e:?}"));
@@ -347,14 +366,24 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
         .min(command.frame_count as usize)
         .min(output_length as usize / (4 * channels));
     let kept = &pcm[first * channels..(first + frames) * channels];
-    // SAFETY: the title's output buffer holds `output_length` bytes.
-    let out = unsafe { std::slice::from_raw_parts_mut(output.cast::<f32>(), frames * channels) };
+    // SAFETY: `frames` is capped by the output byte length, and the guest
+    // buffer can be unaligned.
+    let write = |at: usize, value: f32| unsafe {
+        output
+            .add(at * 4)
+            .cast::<[u8; 4]>()
+            .write_unaligned(value.to_le_bytes());
+    };
     if options & DEINTERLEAVED_OUTPUT != 0 && channels == 2 {
         for (i, frame) in kept.as_chunks::<2>().0.iter().enumerate() {
-            (out[i], out[frames + i]) = (frame[0], frame[1]);
+            write(i, frame[0]);
+            write(frames + i, frame[1]);
         }
     } else {
-        out.copy_from_slice(kept);
+        // SAFETY: PCM and guest output are disjoint, with room for the kept samples.
+        unsafe {
+            std::ptr::copy_nonoverlapping(kept.as_ptr().cast::<u8>(), output, kept.len() * 4)
+        };
     }
     result.frames = frames as u32;
     result.output_length = (frames * channels * 4) as u32;

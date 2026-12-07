@@ -167,7 +167,8 @@ float3 octahedral(float x, float y)
     float y2 = ((0.0f <= y) ? -t : t) + y;
     float x2 = ((0.0f <= x) ? -t : t) + x;
     float l = mad(z, z, mad(x2, x2, mul_legacy(y2, y2)));
-    float r = rsqrt(l);
+    float r = (l > 0.0f && isfinite(l)) ? rsqrt(l) : 0.0f;
+    if (!isfinite(r)) r = 0.0f;
     return float3(mul_legacy(x2, r), mul_legacy(y2, r), mul_legacy(r, z));
 }
 
@@ -195,7 +196,8 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
     // 0xec: the visibility texel: x the triangle (19 bits), y the instance (high 16) and object + 1
     // (low 16), z and w two barycentrics (24 bits each).
     uint4 vis = asuint(tex(tile_texture).Load(int3(px, py, 0)));
-    if (vis.y == 0u) return false;
+    bool has_obj = (vis.y & 0xffffu) != 0u;
+    if (vis.y == 0u || !has_obj) return false;
 
     // 0x110-0x1b8.
     uint obj = (vis.y & 0xffffu) - 1u;
@@ -265,7 +267,8 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
             int bx = int(asfloat(decals.Load(at(g.decals, r))));
             uint half_word = decals.Load(at(g.decals, r + part));
             float scale = asfloat(decals.Load(at(g.decals, r + 12u)));
-            float inv = 1.0f / mad(f16tof32(half_word), scale, 0.0f);   // v_fma_mix_f32, v_rcp_f32
+            float rad = mad(f16tof32(half_word), scale, 0.0f);
+            float inv = (rad == 0.0f) ? asfloat(0x7f800000u) : (1.0f / rad);   // v_fma_mix_f32, v_rcp_f32
             uint box = asuint(boxes.Load(int3(bx, view, 0)).x);
             float dy = mul_legacy(mad(float((box >> 11u) & 0x3ffu) + 0.5f, -cell.y, rel.y), inv);
             float dx = mul_legacy(mad(float(box >> 21u) + 0.5f, -cell.x, rel.x), inv);
