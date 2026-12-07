@@ -211,34 +211,24 @@ mod sampler {
         if bytes >= 1 << 30 { format!("{:.1} GB", gb(bytes)) } else { format!("{} MB", bytes >> 20) }
     }
 
-    /// A pool's colour, distinct from the others' on the panel's dark
-    /// ground.
+    /// A pool's colour, harmonized with the VODKA launcher theme palette.
     fn colour(pool: Pool) -> [u8; 3] {
         match pool {
-            Pool::Streamed => [86, 156, 255],
-            Pool::Textures => [255, 146, 72],
-            Pool::Copies => [96, 206, 124],
-            Pool::FedHeap => [236, 206, 76],
-            Pool::Geometry => [184, 124, 255],
-            Pool::RayTracing => [255, 98, 124],
-            Pool::Bind => [80, 214, 214],
-            Pool::FrameGen => [244, 124, 206],
-            Pool::Sharpen => [140, 232, 176],
-            Pool::Upload => [168, 196, 92],
-            Pool::ReadBack => [204, 164, 126],
-            Pool::Diagnostics => [164, 164, 196],
-            Pool::AliasPool => [226, 232, 120],
+            Pool::Streamed => [0xf9, 0x73, 0x16],   // Ember orange
+            Pool::Textures => [0xfb, 0xbf, 0x24],   // Warm amber
+            Pool::Copies => [0x4a, 0xde, 0x80],     // Ready green
+            Pool::FedHeap => [0x38, 0xbd, 0xf8],    // Crisp sky
+            Pool::Geometry => [0xc0, 0x84, 0xfc],   // Soft violet
+            Pool::RayTracing => [0xf8, 0x71, 0x71], // Coral red
+            Pool::Bind => [0x2d, 0xd4, 0xbf],       // Teal
+            Pool::FrameGen => [0xf4, 0x72, 0xb6],   // Rose
+            Pool::Sharpen => [0x86, 0xef, 0xac],    // Mint
+            Pool::Upload => [0xa3, 0xe6, 0x35],     // Lime
+            Pool::ReadBack => [0xd6, 0xb2, 0x8a],   // Sand
+            Pool::Diagnostics => [0xa8, 0x9f, 0x96],// Warm stone
+            Pool::AliasPool => [0xfd, 0xe0, 0x47],  // Bright gold
         }
     }
-
-    /// The rate frame generation presents at, in the head.
-    const GENERATED: [u8; 3] = [132, 204, 148];
-
-    /// The free space of the layer's heaps, what is under [`ROW_LEAST`]
-    /// together, and the card's memory no pool names.
-    const FREE: [u8; 3] = [112, 132, 162];
-    const OTHER: [u8; 3] = [136, 140, 150];
-    const UNNAMED: [u8; 3] = [84, 92, 110];
 
     /// A pool with less than this on the card has no row of its own.
     const ROW_LEAST: u64 = 64 << 20;
@@ -252,11 +242,14 @@ mod sampler {
     /// colour and its size, with a bar of its share of the same scale
     /// under it; the smaller ones, whatever they are, in one row.
     fn memory(rows: &mut Vec<Row>, budget: u64, used: u64) {
+        let free = super::super::free_rgb();
+        let other = super::super::other_rgb();
+        let unnamed_c = super::super::unnamed_rgb();
         let a = crate::hostmem::now();
         let mut parts: Vec<(&str, u64, [u8; 3])> =
             a.largest(Place::Card).into_iter().map(|(p, bytes)| (p.name(), bytes, colour(p))).collect();
         if a.free[Place::Card as usize] > 0 {
-            parts.push(("heaps' free space", a.free[Place::Card as usize], FREE));
+            parts.push(("heaps' free space", a.free[Place::Card as usize], free));
         }
         parts.sort_by_key(|&(_, bytes, _)| std::cmp::Reverse(bytes));
         let named = a.total(Place::Card);
@@ -267,21 +260,21 @@ mod sampler {
             band: Band::Meter { parts, mark, thick },
             spans: Vec::new(),
         };
-        let stacked = parts.iter().map(|&(_, bytes, c)| (share(bytes), c)).chain([(share(unnamed), UNNAMED)]).collect();
+        let stacked = parts.iter().map(|&(_, bytes, c)| (share(bytes), c)).chain([(share(unnamed), unnamed_c)]).collect();
         rows.push(meter(stacked, Some(share(budget)), 4));
         if unnamed > 0 {
             let at = parts.iter().position(|p| p.1 < unnamed).unwrap_or(parts.len());
-            parts.insert(at, ("named by no pool", unnamed, UNNAMED));
+            parts.insert(at, ("named by no pool", unnamed, unnamed_c));
         }
         let small: u64 = parts.iter().filter(|p| p.1 < ROW_LEAST).map(|p| p.1).sum();
         parts.retain(|p| p.1 >= ROW_LEAST);
         if small > 0 {
-            parts.push(("the smaller ones", small, OTHER));
+            parts.push(("the smaller ones", small, other));
         }
         for (name, bytes, c) in parts {
             // The remainder's name in the panel's dim tone: its colour is
             // dimmer, as its bar's place is.
-            let tone = if c == UNNAMED { Tone::Dim } else { Tone::Rgb(c) };
+            let tone = if c == unnamed_c { Tone::Dim } else { Tone::Rgb(c) };
             let spans = vec![span(0, name, tone), right(size(bytes), Tone::Text)];
             rows.push(Row { band: Band::Plain, spans });
             rows.push(meter(vec![(share(bytes), c)], None, 2));
@@ -316,7 +309,7 @@ mod sampler {
                 if let Some(shown) = shown {
                     let shown = format!("({shown:.0})");
                     let width = shown.chars().count() as u16;
-                    head.push(span(after, shown, Tone::Rgb(GENERATED)));
+                    head.push(span(after, shown, Tone::Rgb(super::super::ok_rgb())));
                     after += width + 1;
                 }
                 head.push(span(after, "fps", Tone::Dim));

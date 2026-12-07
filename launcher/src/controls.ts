@@ -112,7 +112,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'lazyPipelines',
     label: 'Lazy Pipeline Compilation',
-    description: 'Compiles GPU pipelines on first draw for faster boot times.',
+    description: 'Developer/benchmark shortcut — keep Off for normal gameplay to avoid 2–8s single-threaded compile freezes.',
     control: 'toggle',
   },
   {
@@ -186,8 +186,78 @@ export const launchFields: LaunchFieldMeta[] = [
 export const settingsTabs: { id: SettingsTab; label: string }[] = [
   { id: 'graphics', label: 'Graphics' },
   { id: 'upscaling', label: 'Upscaling & Frame Gen' },
+  { id: 'keybinds', label: 'Keybinds' },
   { id: 'game', label: 'Game & Paths' },
   { id: 'advanced', label: 'Advanced' },
+]
+
+export interface KeybindActionMeta {
+  key: string
+  label: string
+  pad: string
+  description: string
+}
+
+export interface KeybindGroupMeta {
+  title: string
+  collapsible?: boolean
+  actions: KeybindActionMeta[]
+}
+
+export const sprintModeOptions: SegmentedOption[] = [
+  { value: 'click', label: 'Click' },
+  { value: 'hold', label: 'Hold LS' },
+  { value: 'tap', label: 'Tap A' },
+  { value: 'holda', label: 'Hold A' },
+]
+
+export const keybindGroups: KeybindGroupMeta[] = [
+  {
+    title: 'Movement & Sprint',
+    actions: [
+      { key: 'MoveUp', label: 'Move Forward', pad: 'LS Up', description: 'Walk, run, or steer forward.' },
+      { key: 'MoveDown', label: 'Move Backward', pad: 'LS Down', description: 'Walk or move backward.' },
+      { key: 'MoveLeft', label: 'Move Left', pad: 'LS Left', description: 'Strafe or steer left.' },
+      { key: 'MoveRight', label: 'Move Right', pad: 'LS Right', description: 'Strafe or steer right.' },
+      { key: 'Sprint', label: 'Sprint', pad: 'Sprint', description: 'Held while moving using the Sprint Mode above.' },
+    ],
+  },
+  {
+    title: 'Combat & Actions',
+    actions: [
+      { key: 'RT', label: 'Fire / Accelerate', pad: 'RT', description: 'Primary trigger (shoot on foot, gas in vehicles).' },
+      { key: 'LT', label: 'Aim / Brake & Reverse', pad: 'LT', description: 'Left trigger (aim on foot, brake/reverse in vehicles).' },
+      { key: 'A', label: 'Confirm / Sprint Tap', pad: 'A', description: 'Accept in menus, sprint tap, or alternate action.' },
+      { key: 'B', label: 'Reload / Cancel / Melee', pad: 'B', description: 'Reload weapon, melee, or go back in menus.' },
+      { key: 'X', label: 'Jump / Climb', pad: 'X', description: 'Jump, vault, or climb.' },
+      { key: 'Y', label: 'Enter / Exit Vehicle', pad: 'Y', description: 'Enter or exit vehicles and interact.' },
+      { key: 'LB', label: 'Weapon Wheel / Drive-By', pad: 'LB', description: 'Hold for weapon wheel or fire from vehicles.' },
+      { key: 'RB', label: 'Cover / Handbrake', pad: 'RB', description: 'Take cover on foot or handbrake in vehicles.' },
+      { key: 'LS', label: 'Crouch / Stealth / Horn', pad: 'LS', description: 'Left stick click (stealth mode or vehicle horn).' },
+      { key: 'RS', label: 'Look Behind / Special', pad: 'RS', description: 'Right stick click (look behind or special ability).' },
+    ],
+  },
+  {
+    title: 'Menus & D-Pad',
+    actions: [
+      { key: 'Menu', label: 'Pause Menu', pad: 'Menu', description: 'Opens the game pause menu and map.' },
+      { key: 'View', label: 'Change Camera', pad: 'View', description: 'Cycles camera distance and first-person view.' },
+      { key: 'DpadUp', label: 'D-Pad Up', pad: 'D-Up', description: 'Phone / quick action up.' },
+      { key: 'DpadDown', label: 'D-Pad Down', pad: 'D-Down', description: 'Character switch / radar zoom.' },
+      { key: 'DpadLeft', label: 'D-Pad Left', pad: 'D-Left', description: 'Left contextual action / radio.' },
+      { key: 'DpadRight', label: 'D-Pad Right', pad: 'D-Right', description: 'Context interact / headlights.' },
+    ],
+  },
+  {
+    title: 'Keyboard Camera Look (Optional)',
+    collapsible: true,
+    actions: [
+      { key: 'LookUp', label: 'Look Up', pad: 'RS Up', description: 'Optional key to push the right stick up (mouse still looks).' },
+      { key: 'LookDown', label: 'Look Down', pad: 'RS Down', description: 'Optional key to push the right stick down.' },
+      { key: 'LookLeft', label: 'Look Left', pad: 'RS Left', description: 'Optional key to push the right stick left.' },
+      { key: 'LookRight', label: 'Look Right', pad: 'RS Right', description: 'Optional key to push the right stick right.' },
+    ],
+  },
 ]
 
 /** Player-facing primary Graphics tab fields (in clean player priority order). */

@@ -1,7 +1,8 @@
 export type Values = Record<string, string>
 export type Tab = 'Play' | 'Settings' | 'Runtimes' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab = 'graphics' | 'upscaling' | 'game' | 'advanced'
+export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
+export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type LogFilter = 'all' | 'game' | 'shaders'
 export type PresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk' | 'ink'
 export type BackendPresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk'
@@ -142,4 +143,20 @@ export interface LiveTelemetry {
   startedAt: number | null
   fps: number | null
   frameMs: number | null
+}
+
+export interface Bindings {
+  sensitivity: number
+  nativeAim: boolean
+  aimSensitivity: number
+  invertY: boolean
+  menuMouse: boolean
+  sprintMode: SprintMode
+  keys: Record<string, string[]>
+}
+
+export interface BindingsPayload {
+  path: string
+  exists: boolean
+  bindings: Bindings
 }

@@ -155,6 +155,15 @@ fn resolve_mfg_unlocker(
     .find(|file| file.is_file()))
 }
 
+fn overlay_theme_env(theme: &config::Theme) -> String {
+    let mut parts = Vec::with_capacity(1 + theme.colors.len());
+    parts.push(theme.preset.clone());
+    for (key, value) in &theme.colors {
+        parts.push(format!("{key}={value}"));
+    }
+    parts.join(";")
+}
+
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let paths = &config.paths;
     let mut child = command(&paths.larp_exe);
@@ -218,9 +227,16 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if let Some(ref dir) = streamline_dir {
         child.env("LARP_STREAMLINE_DIR", dir);
     }
-    if !paths.bindings.as_os_str().is_empty() {
-        child.env("LARP_MNK_BINDINGS", &paths.bindings);
+    let bindings_file = if !paths.bindings.as_os_str().is_empty() {
+        Some(paths.bindings.clone())
+    } else {
+        let candidate = paths.game_dir.join("bindings.ini");
+        candidate.is_file().then_some(candidate)
+    };
+    if let Some(bindings) = bindings_file {
+        child.env("LARP_MNK_BINDINGS", bindings);
     }
+    child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
 
     let launch = &config.launch;
     if let Some(mfg) = resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?

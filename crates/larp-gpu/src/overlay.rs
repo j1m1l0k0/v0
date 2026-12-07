@@ -17,7 +17,7 @@
 mod font;
 pub mod perf;
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The colour of a span of text.
@@ -197,9 +197,9 @@ impl Look {
         Look { scale: scale as f32, margin: MARGIN, row: ROW_H, border: true }
     }
 
-    /// The corner panel's: closer set, with no line around it.
+    /// The corner and top banner panels: closer set, with a crisp launcher card border.
     fn corner(scale: f32) -> Look {
-        Look { scale, margin: 12, row: 22, border: false }
+        Look { scale, margin: 12, row: 22, border: true }
     }
 
     /// A length before scaling, in the picture's pixels.
@@ -208,22 +208,235 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [16, 18, 24];
-const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
-const RULE: [u8; 3] = [46, 54, 70];
-const MARK: [u8; 3] = [238, 241, 246];
+/// Theme palette for all in-game overlays (F9 performance HUD, F10 settings
+/// menu, and pipeline compilation banner). Mirrors the VODKA launcher's CSS
+/// design tokens (`launcher/src/theme.css`), defaulting to **Ember** (dark
+/// volcanic charcoal & orange) and overridable via `LARP_OVERLAY_THEME`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OverlayPalette {
+    bg: [u8; 3],
+    bg_elevated: [u8; 3],
+    surface: [u8; 3],
+    surface_hover: [u8; 3],
+    border: [u8; 3],
+    border_strong: [u8; 3],
+    fg: [u8; 3],
+    fg_muted: [u8; 3],
+    fg_subtle: [u8; 3],
+    accent: [u8; 3],
+    ok: [u8; 3],
+    warn: [u8; 3],
+    danger: [u8; 3],
+}
 
-fn tone(tone: Tone) -> [u8; 3] {
-    match tone {
-        Tone::Heading => [238, 241, 246],
-        Tone::Text => [214, 220, 230],
-        Tone::Dim => [128, 138, 152],
-        Tone::Value => [146, 210, 255],
-        Tone::Fixed => [228, 182, 100],
-        Tone::Now => [132, 204, 148],
-        Tone::Later => [212, 170, 112],
+fn blend(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    std::array::from_fn(|i| (f32::from(a[i]) + (f32::from(b[i]) - f32::from(a[i])) * t).round().clamp(0.0, 255.0) as u8)
+}
+
+fn parse_hex_rgb(value: &str) -> Option<[u8; 3]> {
+    let hex = value.trim().strip_prefix('#').unwrap_or(value.trim());
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+impl OverlayPalette {
+    const EMBER: Self = Self {
+        bg: [0x0c, 0x0b, 0x0a],
+        bg_elevated: [0x14, 0x12, 0x10],
+        surface: [0x1c, 0x19, 0x17],
+        surface_hover: [0x26, 0x22, 0x1f],
+        border: [0x2a, 0x25, 0x22],
+        border_strong: [0x43, 0x3b, 0x35],
+        fg: [0xf5, 0xf2, 0xee],
+        fg_muted: [0xa8, 0x9f, 0x96],
+        fg_subtle: [0x73, 0x6a, 0x62],
+        accent: [0xf9, 0x73, 0x16],
+        ok: [0x4a, 0xde, 0x80],
+        warn: [0xfb, 0xbf, 0x24],
+        danger: [0xf8, 0x71, 0x71],
+    };
+
+    const OBSIDIAN: Self = Self {
+        bg: [0x0c, 0x0c, 0x0c],
+        bg_elevated: [0x12, 0x12, 0x12],
+        surface: [0x18, 0x18, 0x18],
+        surface_hover: [0x22, 0x22, 0x22],
+        border: [0x26, 0x26, 0x26],
+        border_strong: [0x3e, 0x3e, 0x3e],
+        fg: [0xf2, 0xf2, 0xf2],
+        fg_muted: [0xa3, 0xa3, 0xa3],
+        fg_subtle: [0x6e, 0x6e, 0x6e],
+        accent: [0xf5, 0xf5, 0xf5],
+        ok: [0x7f, 0xa6, 0x8a],
+        warn: [0xbf, 0xa0, 0x6c],
+        danger: [0xbf, 0x75, 0x75],
+    };
+
+    const PAPER: Self = Self {
+        bg: [0xf7, 0xf6, 0xf3],
+        bg_elevated: [0xfd, 0xfd, 0xfc],
+        surface: [0xef, 0xed, 0xe8],
+        surface_hover: [0xe5, 0xe2, 0xdb],
+        border: [0xde, 0xdb, 0xd4],
+        border_strong: [0xb5, 0xb0, 0xa6],
+        fg: [0x14, 0x14, 0x13],
+        fg_muted: [0x52, 0x50, 0x4c],
+        fg_subtle: [0x82, 0x7f, 0x78],
+        accent: [0x14, 0x14, 0x13],
+        ok: [0x3f, 0x6b, 0x4b],
+        warn: [0x8f, 0x6c, 0x2e],
+        danger: [0x94, 0x3d, 0x3d],
+    };
+
+    const ZINC: Self = Self {
+        bg: [0x18, 0x18, 0x1b],
+        bg_elevated: [0x1f, 0x1f, 0x23],
+        surface: [0x27, 0x27, 0x2c],
+        surface_hover: [0x31, 0x31, 0x38],
+        border: [0x32, 0x32, 0x3a],
+        border_strong: [0x4d, 0x4d, 0x59],
+        fg: [0xf4, 0xf4, 0xf6],
+        fg_muted: [0xa1, 0xa1, 0xaa],
+        fg_subtle: [0x71, 0x71, 0x7a],
+        accent: [0xf4, 0xf4, 0xf6],
+        ok: [0x7e, 0xa6, 0x8d],
+        warn: [0xc2, 0xa4, 0x6e],
+        danger: [0xc2, 0x78, 0x7c],
+    };
+
+    const CHALK: Self = Self {
+        bg: [0xe6, 0xe6, 0xe4],
+        bg_elevated: [0xf0, 0xf0, 0xee],
+        surface: [0xdc, 0xdc, 0xd9],
+        surface_hover: [0xd0, 0xd0, 0xcc],
+        border: [0xc4, 0xc4, 0xc0],
+        border_strong: [0x92, 0x92, 0x8d],
+        fg: [0x17, 0x17, 0x17],
+        fg_muted: [0x4a, 0x4a, 0x48],
+        fg_subtle: [0x72, 0x72, 0x6f],
+        accent: [0x1a, 0x1a, 0x1a],
+        ok: [0x38, 0x61, 0x44],
+        warn: [0x87, 0x64, 0x28],
+        danger: [0x8c, 0x38, 0x38],
+    };
+
+    const INK: Self = Self {
+        bg: [0x00, 0x00, 0x00],
+        bg_elevated: [0x08, 0x08, 0x08],
+        surface: [0x11, 0x11, 0x11],
+        surface_hover: [0x1d, 0x1d, 0x1d],
+        border: [0x2c, 0x2c, 0x2c],
+        border_strong: [0x68, 0x68, 0x68],
+        fg: [0xff, 0xff, 0xff],
+        fg_muted: [0xc2, 0xc2, 0xc2],
+        fg_subtle: [0x80, 0x80, 0x80],
+        accent: [0xff, 0xff, 0xff],
+        ok: [0xff, 0xff, 0xff],
+        warn: [0xb8, 0xb8, 0xb8],
+        danger: [0xff, 0xff, 0xff],
+    };
+
+    fn from_preset(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "ember" => Some(Self::EMBER),
+            "obsidian" => Some(Self::OBSIDIAN),
+            "paper" => Some(Self::PAPER),
+            "zinc" => Some(Self::ZINC),
+            "chalk" => Some(Self::CHALK),
+            "ink" => Some(Self::INK),
+            _ => None,
+        }
+    }
+
+    fn parse(spec: &str) -> Self {
+        let mut p = Self::EMBER;
+        for part in spec.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((key, val)) = part.split_once('=') {
+                if key.eq_ignore_ascii_case("preset") {
+                    if let Some(preset) = Self::from_preset(val) {
+                        p = preset;
+                    }
+                    continue;
+                }
+                let Some(rgb) = parse_hex_rgb(val) else { continue };
+                match key.trim().to_ascii_lowercase().as_str() {
+                    "bg" => p.bg = rgb,
+                    "bg-elevated" => p.bg_elevated = rgb,
+                    "surface" => p.surface = rgb,
+                    "surface-hover" => p.surface_hover = rgb,
+                    "border" => p.border = rgb,
+                    "border-strong" => p.border_strong = rgb,
+                    "fg" => p.fg = rgb,
+                    "fg-muted" => p.fg_muted = rgb,
+                    "fg-subtle" => p.fg_subtle = rgb,
+                    "accent" => p.accent = rgb,
+                    "ok" => p.ok = rgb,
+                    "warn" => p.warn = rgb,
+                    "danger" => p.danger = rgb,
+                    _ => {}
+                }
+            } else if let Some(preset) = Self::from_preset(part) {
+                p = preset;
+            }
+        }
+        p
+    }
+
+    fn selected_band(&self) -> [u8; 3] {
+        blend(self.surface, self.accent, 0.20)
+    }
+
+    fn text(&self) -> [u8; 3] {
+        blend(self.fg, self.fg_muted, 0.12)
+    }
+}
+
+fn palette() -> &'static OverlayPalette {
+    static PALETTE: OnceLock<OverlayPalette> = OnceLock::new();
+    PALETTE.get_or_init(|| {
+        std::env::var("LARP_OVERLAY_THEME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| OverlayPalette::parse(&s))
+            .unwrap_or(OverlayPalette::EMBER)
+    })
+}
+
+pub(crate) fn accent_rgb() -> [u8; 3] {
+    palette().accent
+}
+
+pub(crate) fn ok_rgb() -> [u8; 3] {
+    palette().ok
+}
+
+pub(crate) fn free_rgb() -> [u8; 3] {
+    palette().border_strong
+}
+
+pub(crate) fn other_rgb() -> [u8; 3] {
+    palette().fg_subtle
+}
+
+pub(crate) fn unnamed_rgb() -> [u8; 3] {
+    palette().surface_hover
+}
+
+fn tone(t: Tone) -> [u8; 3] {
+    let p = palette();
+    match t {
+        Tone::Heading => p.fg,
+        Tone::Text => p.text(),
+        Tone::Dim => p.fg_muted,
+        Tone::Value => p.accent,
+        Tone::Fixed => p.warn,
+        Tone::Now => p.ok,
+        Tone::Later => p.warn,
         Tone::Rgb(colour) => colour,
     }
 }
@@ -275,11 +488,12 @@ pub(crate) struct Picture {
 /// text keeps its shape at a scale that is not whole; at a whole scale
 /// every pixel is covered wholly or not at all.
 fn raster(panel: &Panel, look: Look) -> Picture {
+    let p = palette();
     let (w, h) = size(panel, &look);
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));
     let one = px(1).max(1);
-    let mut pixels = vec![BACKGROUND; (width * height) as usize];
+    let mut pixels = vec![p.bg; (width * height) as usize];
     let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 3]| {
         let (x0, x1) = (x0.min(width), x1.min(width));
         for y in y0..y1.min(height) {
@@ -290,10 +504,10 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         }
     };
     if look.border {
-        fill(0, 0, width, one, BORDER);
-        fill(0, height - one, width, height, BORDER);
-        fill(0, 0, one, height, BORDER);
-        fill(width - one, 0, width, height, BORDER);
+        fill(0, 0, width, one, p.border_strong);
+        fill(0, height - one, width, height, p.border_strong);
+        fill(0, 0, one, height, p.border_strong);
+        fill(width - one, 0, width, height, p.border_strong);
     }
     let mut y = top(panel, &look);
     // Text, drawn once the bands are down: column, top before scaling, the
@@ -303,18 +517,26 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
         match &row.band {
-            Band::Title => fill(one, y0, width - one, y1, TITLE_BAND),
-            Band::Selected => fill(px(look.margin / 2), y0, width - px(look.margin / 2), y1, SELECTED_BAND),
+            Band::Title => {
+                fill(one, y0, width - one, y1, p.bg_elevated);
+                fill(one, y1.saturating_sub(one), width - one, y1, p.border);
+            }
+            Band::Selected => {
+                let left = px(look.margin / 2);
+                let right = width.saturating_sub(left);
+                fill(left, y0, right, y1, p.selected_band());
+                fill(left, y0, left + px(3).max(1), y1, p.accent);
+            }
             Band::Rule => {
                 let line = px(y + rh / 2);
-                fill(px(look.margin), line, width - px(look.margin), line + one, RULE);
+                fill(px(look.margin), line, width - px(look.margin), line + one, p.border);
             }
             Band::Bars(bars) => {
                 // A baseline, and the bars standing on it in slots of three
                 // (two of bar, one of gap) before scaling.
                 let (left, right) = (look.margin, w - look.margin);
                 let base = y + rh - 1;
-                fill(px(left), px(base), px(right), y1, RULE);
+                fill(px(left), px(base), px(right), y1, p.border);
                 let shown = bars.len().min(((right - left) / 3) as usize);
                 let mut x = right - shown as u32 * 3;
                 for &(tall, tone_of) in &bars[bars.len() - shown..] {
@@ -329,7 +551,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let (left, right) = (px(look.margin), px(w - look.margin));
                 let (top, bottom) = (px(y + 1), px(y + 1 + u32::from(*thick)));
                 let bottom = bottom.max(top + 1);
-                fill(left, top, right, bottom, RULE);
+                fill(left, top, right, bottom, p.surface);
                 let along = |at: u64| left + (at * u64::from(right - left) / u64::from(u16::MAX)) as u32;
                 let mut at = 0u64;
                 for &(len, colour) in parts {
@@ -339,7 +561,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 }
                 if let Some(mark) = mark {
                     let x = along(u64::from(*mark)).min(right - one);
-                    fill(x, y0, x + one, y1, MARK);
+                    fill(x, y0, x + one, y1, p.fg);
                 }
                 y += rh;
                 continue;
@@ -360,6 +582,10 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             texts.push((u32::from(span.column), at, big, span.text.as_str(), tone(span.tone)));
         }
         y += rh;
+    }
+    if look.border {
+        let stripe = px(2).max(1);
+        fill(one, one, width.saturating_sub(one), (one + stripe).min(height), p.accent);
     }
     for (column, top, big, text, colour) in texts {
         for (i, c) in text.chars().enumerate() {
@@ -655,5 +881,24 @@ mod copy {
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
         Some(buffer.clone())
+    }
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::OverlayPalette;
+
+    #[test]
+    fn overlay_palette_parses_presets_and_token_overrides() {
+        assert_eq!(OverlayPalette::parse("ember"), OverlayPalette::EMBER);
+        assert_eq!(OverlayPalette::parse("paper"), OverlayPalette::PAPER);
+        assert_eq!(OverlayPalette::parse("ink"), OverlayPalette::INK);
+        assert_eq!(OverlayPalette::parse("unknown"), OverlayPalette::EMBER);
+
+        let custom = OverlayPalette::parse("obsidian;accent=#ff5500;bg=#101010;ok=#00ff88");
+        assert_eq!(custom.bg, [0x10, 0x10, 0x10]);
+        assert_eq!(custom.accent, [0xff, 0x55, 0x00]);
+        assert_eq!(custom.ok, [0x00, 0xff, 0x88]);
+        assert_eq!(custom.fg, OverlayPalette::OBSIDIAN.fg);
     }
 }

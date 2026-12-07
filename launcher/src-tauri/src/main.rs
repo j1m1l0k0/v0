@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bindings;
 mod config;
 mod hardware;
 mod process;
@@ -86,6 +87,40 @@ fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values>
 fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config::data_dir(&data_dir).and_then(|dir| settings::save(&dir, &changes)))
+}
+
+#[tauri::command]
+fn load_bindings(
+    state: State<'_, Launcher>,
+    bindings_path: PathBuf,
+    game_dir: PathBuf,
+) -> Reply<bindings::BindingsPayload> {
+    let _lock = state.settings_io.lock().unwrap();
+    let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
+    reply(bindings::load(&target))
+}
+
+#[tauri::command]
+fn save_bindings(
+    state: State<'_, Launcher>,
+    bindings_path: PathBuf,
+    game_dir: PathBuf,
+    bindings: bindings::Bindings,
+) -> Reply<bindings::BindingsPayload> {
+    let _lock = state.settings_io.lock().unwrap();
+    let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
+    reply(bindings::save(&target, bindings))
+}
+
+#[tauri::command]
+fn reset_bindings(
+    state: State<'_, Launcher>,
+    bindings_path: PathBuf,
+    game_dir: PathBuf,
+) -> Reply<bindings::BindingsPayload> {
+    let _lock = state.settings_io.lock().unwrap();
+    let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
+    reply(bindings::save(&target, bindings::Bindings::default()))
 }
 
 #[tauri::command]
@@ -263,6 +298,9 @@ fn main() {
             save_config,
             load_settings,
             save_settings,
+            load_bindings,
+            save_bindings,
+            reset_bindings,
             start_process,
             stop_process,
             runtime_status,

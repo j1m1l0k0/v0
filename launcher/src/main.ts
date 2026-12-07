@@ -13,12 +13,14 @@ import {
   graphicsTabFields,
   icons,
   isBinarySwitchDef,
+  keybindGroups,
   launchFields,
   pathFields,
   postfxFields,
   runtimeHighlights,
   segmentedTitleControls,
   settingsTabs,
+  sprintModeOptions,
   upscalingTabFields,
   type LaunchFieldMeta,
   type SegmentedOption,
@@ -39,6 +41,8 @@ import {
   THEME_TOKENS,
 } from './palette'
 import type {
+  Bindings,
+  BindingsPayload,
   Bootstrap,
   Config,
   Definition,
@@ -56,6 +60,7 @@ import type {
   RuntimeProgress,
   SettingsTab,
   ShaderStats,
+  SprintMode,
   StoredLogLine,
   Tab,
   UpdateInfo,
@@ -146,6 +151,14 @@ let paletteOpen = false
 let tokensOpen = false
 let colorSaveTimer: number | undefined
 let copyFeedbackTimer: number | undefined
+let bindingsState: Bindings | undefined
+let bindingsPath = ''
+let bindingsExists = false
+let bindingsLoading = false
+let bindingsError: string | undefined
+let bindingsSaveTimer: number | undefined
+let capturingBind: { action: string; index: number | null } | null = null
+let lookKeysOpen = false
 
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
 let shaderStats: ShaderStats = { translated: null, total: null, cached: null, pipelines: null }
@@ -538,17 +551,21 @@ function updateTopbarLiveChip(): void {
 }
 
 function updatePaletteTrigger(): void {
-  const nameEl = el('palette-trigger-name')
-  const swatchesEl = el('palette-trigger-swatches')
-  if (!nameEl || !swatchesEl) return
   const active = detectActivePreset(config.theme)
   const custom = hasCustomTokenOverrides(config.theme)
   const preset = getPreset(active)
   const resolved = resolveEffectiveTokens(config.theme)
-  nameEl.textContent = custom ? `${preset.name} *` : preset.name
-  swatchesEl.innerHTML = [resolved.bg, resolved.surface, resolved.accent]
-    .map(c => `<span class="swatch-dot" style="background:${c}"></span>`)
-    .join('')
+  const nameEl = el('palette-trigger-name')
+  const swatchesEl = el('palette-trigger-swatches')
+  if (nameEl) nameEl.textContent = custom ? `${preset.name} (Custom)` : preset.name
+  if (swatchesEl) {
+    swatchesEl.innerHTML = [resolved.bg, resolved.surface, resolved.accent]
+      .map(c => `<span class="swatch-dot" style="background:${c}"></span>`)
+      .join('')
+  }
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('.theme-chip[data-preset]')) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.preset === active && !custom))
+  }
 }
 
 function updateChrome(): void {
@@ -1372,6 +1389,445 @@ function renderUpscalingCallout(): string {
     </div>`
 }
 
+function formatKeyLabel(token: string): string {
+  const map: Record<string, string> = {
+    Mouse1: 'LMB',
+    Mouse2: 'RMB',
+    Mouse3: 'MMB',
+    Mouse4: 'MB4',
+    Mouse5: 'MB5',
+    WheelUp: 'Wheel ↑',
+    WheelDown: 'Wheel ↓',
+    Backspace: 'Bksp',
+    Left: '←',
+    Up: '↑',
+    Right: '→',
+    Down: '↓',
+  }
+  if (map[token]) return map[token]
+  if (/^0x[0-9a-f]{2}$/i.test(token)) {
+    const code = Number.parseInt(token.slice(2), 16)
+    if (code >= 0x70 && code <= 0x7b) return `F${code - 0x6f}`
+    if (code >= 0x60 && code <= 0x69) return `Num${code - 0x60}`
+    const vkNames: Record<number, string> = {
+      0x14: 'Caps',
+      0x21: 'PgUp',
+      0x22: 'PgDn',
+      0x23: 'End',
+      0x24: 'Home',
+      0x2d: 'Ins',
+      0x2e: 'Del',
+      0xa0: 'LShift',
+      0xa1: 'RShift',
+      0xa2: 'LCtrl',
+      0xa3: 'RCtrl',
+      0xa4: 'LAlt',
+      0xa5: 'RAlt',
+      0xba: ';',
+      0xbb: '=',
+      0xbc: ',',
+      0xbd: '-',
+      0xbe: '.',
+      0xbf: '/',
+      0xc0: '`',
+      0xdb: '[',
+      0xdc: '\\',
+      0xdd: ']',
+      0xde: "'",
+    }
+    if (vkNames[code]) return vkNames[code]
+  }
+  return token
+}
+
+function domKeyToToken(event: KeyboardEvent): string | null {
+  const { code, key } = event
+  if (/^Key([A-Z])$/.test(code)) return code.slice(3)
+  if (/^Digit([0-9])$/.test(code)) return code.slice(5)
+  if (key.length === 1 && /^[a-z0-9]$/i.test(key)) return key.toUpperCase()
+  const named: Record<string, string> = {
+    Backspace: 'Backspace',
+    Tab: 'Tab',
+    Enter: 'Enter',
+    NumpadEnter: 'Enter',
+    ShiftLeft: 'Shift',
+    ShiftRight: 'Shift',
+    ControlLeft: 'Ctrl',
+    ControlRight: 'Ctrl',
+    AltLeft: 'Alt',
+    AltRight: 'Alt',
+    Space: 'Space',
+    ArrowLeft: 'Left',
+    ArrowUp: 'Up',
+    ArrowRight: 'Right',
+    ArrowDown: 'Down',
+  }
+  if (named[code]) return named[code]
+  if (/^F([1-9]|1[0-2])$/.test(code)) {
+    const n = Number.parseInt(code.slice(1), 10)
+    return '0x' + (0x6f + n).toString(16).toUpperCase().padStart(2, '0')
+  }
+  if (/^Numpad([0-9])$/.test(code)) {
+    const n = Number.parseInt(code.slice(6), 10)
+    return '0x' + (0x60 + n).toString(16).toUpperCase().padStart(2, '0')
+  }
+  const extraVk: Record<string, number> = {
+    CapsLock: 0x14,
+    PageUp: 0x21,
+    PageDown: 0x22,
+    End: 0x23,
+    Home: 0x24,
+    Insert: 0x2d,
+    Delete: 0x2e,
+    Semicolon: 0xba,
+    Equal: 0xbb,
+    Comma: 0xbc,
+    Minus: 0xbd,
+    Period: 0xbe,
+    Slash: 0xbf,
+    Backquote: 0xc0,
+    BracketLeft: 0xdb,
+    Backslash: 0xdc,
+    BracketRight: 0xdd,
+    Quote: 0xde,
+  }
+  if (extraVk[code] != null) {
+    return '0x' + extraVk[code].toString(16).toUpperCase().padStart(2, '0')
+  }
+  return null
+}
+
+function mouseButtonToToken(button: number): string | null {
+  switch (button) {
+    case 0:
+      return 'Mouse1'
+    case 2:
+      return 'Mouse2'
+    case 1:
+      return 'Mouse3'
+    case 3:
+      return 'Mouse4'
+    case 4:
+      return 'Mouse5'
+    default:
+      return null
+  }
+}
+
+async function refreshBindings(notify = false): Promise<void> {
+  bindingsLoading = true
+  bindingsError = undefined
+  try {
+    const payload = await invoke<BindingsPayload>('load_bindings', {
+      bindingsPath: config.paths.bindings,
+      gameDir: config.paths.gameDir,
+    })
+    bindingsState = payload.bindings
+    bindingsPath = payload.path
+    bindingsExists = payload.exists
+    if (notify) setNotice('Reloaded bindings.ini from disk.')
+  } catch (error) {
+    bindingsError = error instanceof Error ? error.message : String(error)
+    if (notify) setNotice(error, true)
+  } finally {
+    bindingsLoading = false
+    if (tab === 'Settings' && settingsTab === 'keybinds') drawSettingsTabContent()
+  }
+}
+
+async function persistBindings(label = 'Saved'): Promise<void> {
+  if (!bindingsState) return
+  savingCount++
+  updateSyncPill()
+  try {
+    const payload = await invoke<BindingsPayload>('save_bindings', {
+      bindingsPath: config.paths.bindings,
+      gameDir: config.paths.gameDir,
+      bindings: bindingsState,
+    })
+    bindingsState = payload.bindings
+    bindingsPath = payload.path
+    bindingsExists = payload.exists
+    bindingsError = undefined
+    if (!config.paths.bindings && payload.path) {
+      config.paths.bindings = payload.path
+      await invoke<void>('save_config', { config })
+    }
+    flashSaved(label)
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    savingCount = Math.max(0, savingCount - 1)
+    updateSyncPill()
+  }
+}
+
+function scheduleBindingsSave(label = 'Saved', delay = 180): void {
+  window.clearTimeout(bindingsSaveTimer)
+  bindingsSaveTimer = window.setTimeout(() => {
+    void persistBindings(label)
+  }, delay)
+}
+
+function commitCapturedKey(token: string): void {
+  if (!capturingBind || !bindingsState) return
+  const { action, index } = capturingBind
+  capturingBind = null
+  const current = [...(bindingsState.keys[action] ?? [])]
+  const existingIdx = current.findIndex(k => k.toLowerCase() === token.toLowerCase())
+  if (index === null) {
+    if (existingIdx === -1) current.push(token)
+  } else {
+    if (existingIdx !== -1 && existingIdx !== index) {
+      current.splice(existingIdx, 1)
+    }
+    const targetIdx = Math.min(index, current.length)
+    if (targetIdx < current.length) current[targetIdx] = token
+    else current.push(token)
+  }
+  bindingsState.keys[action] = current
+  drawSettingsTabContent()
+  void persistBindings('Keybind saved')
+}
+
+function renderAppearanceSection(): string {
+  const active = detectActivePreset(config.theme)
+  const custom = hasCustomTokenOverrides(config.theme)
+  const preset = getPreset(active)
+  const resolved = resolveEffectiveTokens(config.theme)
+  const chips = PALETTE_PRESETS.map(p => {
+    const pressed = p.id === active && !custom
+    return `<button type="button" class="theme-chip" data-preset="${p.id}" aria-pressed="${pressed}" title="${esc(p.tagline)}">
+      <span class="theme-chip-dots" aria-hidden="true">
+        <span style="background:${p.tokens.bg}"></span>
+        <span style="background:${p.tokens.surface}"></span>
+        <span style="background:${p.tokens.accent}"></span>
+      </span>
+      <span>${esc(p.name)}</span>
+    </button>`
+  }).join('')
+
+  return `
+    <div class="adv-section">
+      <h3 class="adv-section-title">Appearance &amp; Theme</h3>
+      <div class="flat-rows">
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <span class="setting-label">Color Theme</span>
+            </div>
+            <p class="setting-desc">Applies to the VODKA launcher and all in-game overlays (F9 performance HUD, F10 menu, pipeline progress). Default: Ember.</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="theme-presets-inline">${chips}</div>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <span class="setting-label">Palette Studio</span>
+            </div>
+            <p class="setting-desc">Fine-tune individual background, surface, text, and accent colors for both launcher and overlays.</p>
+          </div>
+          <div class="setting-control-cell">
+            <button type="button" class="palette-trigger" id="palette-trigger"
+              data-action="open-palette" aria-haspopup="dialog" aria-expanded="${paletteOpen}" aria-controls="palette-drawer">
+              <span class="swatch-trio" id="palette-trigger-swatches" aria-hidden="true">
+                ${[resolved.bg, resolved.surface, resolved.accent].map(c => `<span class="swatch-dot" style="background:${c}"></span>`).join('')}
+              </span>
+              <span id="palette-trigger-name">${esc(custom ? `${preset.name} (Custom)` : preset.name)}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>`
+}
+
+function renderKeybindsTab(): string {
+  if (bindingsLoading && !bindingsState) {
+    return `<div class="empty-state">Loading bindings.ini…</div>`
+  }
+  if (!bindingsState) {
+    return `<div class="empty-state">${esc(bindingsError || 'Could not load bindings.ini.')}
+      <div style="margin-top:10px"><button type="button" class="btn sm" data-action="reload-bindings">${icons.refresh}<span>Retry</span></button></div>
+    </div>`
+  }
+  const b = bindingsState
+  const aimSliderPct = Math.max(0, Math.min(100, ((b.aimSensitivity - 0.0001) / (0.01 - 0.0001)) * 100))
+  const stickSliderPct = Math.max(0, Math.min(100, ((b.sensitivity - 0.01) / (0.5 - 0.01)) * 100))
+
+  const groupsHtml = keybindGroups
+    .map(group => {
+      const rowsHtml = group.actions
+        .map(action => {
+          const bound = b.keys[action.key] ?? []
+          const isCapturingHere = capturingBind?.action === action.key
+          const pillsHtml = bound
+            .map((token, idx) => {
+              if (isCapturingHere && capturingBind?.index === idx) {
+                return `<span class="kb-capture-box">
+                  <span class="kb-capture-prompt">Press key / mouse…</span>
+                  <button type="button" class="btn sm ghost" data-kb-bind-esc="1" title="Bind Escape key">Esc</button>
+                  <button type="button" class="btn sm ghost" data-kb-cancel="1">Cancel</button>
+                </span>`
+              }
+              return `<span class="kb-pill">
+                <button type="button" class="kb-pill-key" data-kb-capture="${esc(action.key)}" data-kb-index="${idx}" title="Click to rebind (${esc(token)})">${esc(formatKeyLabel(token))}</button>
+                <button type="button" class="kb-pill-remove" data-kb-remove="${esc(action.key)}" data-kb-index="${idx}" aria-label="Remove ${esc(token)} from ${esc(action.label)}">${icons.close}</button>
+              </span>`
+            })
+            .join('')
+
+          const addCaptureHtml =
+            isCapturingHere && capturingBind?.index === null
+              ? `<span class="kb-capture-box">
+                  <span class="kb-capture-prompt">Press key / mouse…</span>
+                  <button type="button" class="btn sm ghost" data-kb-bind-esc="1" title="Bind Escape key">Esc</button>
+                  <button type="button" class="btn sm ghost" data-kb-cancel="1">Cancel</button>
+                </span>`
+              : `<button type="button" class="kb-add-btn" data-kb-capture="${esc(action.key)}">${bound.length ? '+ Add' : '+ Bind'}</button>`
+
+          return `
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-label-row">
+                  <span class="setting-label">${esc(action.label)}</span>
+                  <span class="kb-pad-tag">${esc(action.pad)}</span>
+                </div>
+                <p class="setting-desc">${esc(action.description)}</p>
+              </div>
+              <div class="setting-control-cell">
+                <div class="kb-pills">${pillsHtml}${addCaptureHtml}</div>
+              </div>
+            </div>`
+        })
+        .join('')
+
+      if (group.collapsible) {
+        return `
+          <details class="card adv-disclosure" id="kb-look-disclosure"${lookKeysOpen ? ' open' : ''}>
+            <summary>
+              <span class="card-head-left">
+                <span class="card-title">${esc(group.title)}</span>
+                <span class="card-subtitle">Optional keyboard camera controls · unbound by default</span>
+              </span>
+              <span class="chevron">${icons.chevron}</span>
+            </summary>
+            <div class="flat-rows inset">${rowsHtml}</div>
+          </details>`
+      }
+
+      return `
+        <div class="adv-section">
+          <h3 class="adv-section-title">${esc(group.title)}</h3>
+          <div class="flat-rows">${rowsHtml}</div>
+        </div>`
+    })
+    .join('')
+
+  return `
+    <div class="kb-toolbar">
+      <div class="kb-toolbar-meta">
+        <span class="kb-toolbar-path" title="${esc(bindingsPath)}">${esc(bindingsPath || 'bindings.ini')}${bindingsExists ? '' : ' (will be created on edit)'}</span>
+        <span class="kb-toolbar-hint">Click any binding to rebind with keyboard, mouse buttons (LMB–MB5), or scroll wheel. Esc cancels capture.</span>
+      </div>
+      <button type="button" class="btn sm ghost" data-action="reload-bindings" title="Reload bindings.ini from disk">
+        ${icons.refresh}<span>Reload</span>
+      </button>
+    </div>
+
+    <div class="adv-section">
+      <h3 class="adv-section-title">Mouse, Aim &amp; Sprint</h3>
+      <div class="flat-rows">
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">Native 1:1 Mouse Aim</span></div>
+            <p class="setting-desc">Hooks the game camera for raw 1:1 mouse input without stick acceleration.</p>
+          </div>
+          <div class="setting-control-cell">
+            <label class="switch">
+              <input type="checkbox" data-kb-bool="nativeAim"${b.nativeAim ? ' checked' : ''}>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">1:1 Aim Sensitivity</span></div>
+            <p class="setting-desc">Radians per mouse count when Native 1:1 Aim is enabled (default 0.0015).</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="kb-sens-control">
+              <input type="range" class="range" data-kb-range="aimSensitivity" min="0.0001" max="0.01" step="0.0001"
+                value="${Math.min(0.01, Math.max(0.0001, b.aimSensitivity))}" style="--fill:${aimSliderPct}%">
+              <input type="number" class="input num" data-kb-num="aimSensitivity" min="0.00005" max="0.05" step="0.0001"
+                value="${b.aimSensitivity}">
+            </div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">Stick Look Sensitivity</span></div>
+            <p class="setting-desc">Fallback right-stick deflection per pixel when Native Aim is off or in weapon wheel (default 0.135).</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="kb-sens-control">
+              <input type="range" class="range" data-kb-range="sensitivity" min="0.01" max="0.5" step="0.005"
+                value="${Math.min(0.5, Math.max(0.01, b.sensitivity))}" style="--fill:${stickSliderPct}%">
+              <input type="number" class="input num" data-kb-num="sensitivity" min="0.005" max="5" step="0.005"
+                value="${b.sensitivity}">
+            </div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">Invert Y-Axis</span></div>
+            <p class="setting-desc">Swaps vertical up and down look direction for 1:1 mouse aim.</p>
+          </div>
+          <div class="setting-control-cell">
+            <label class="switch">
+              <input type="checkbox" data-kb-bool="invertY"${b.invertY ? ' checked' : ''}>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">Menu &amp; Map Mouse Cursor</span></div>
+            <p class="setting-desc">Enables hover selection, left/right click, wheel scroll, and map dragging with the mouse.</p>
+          </div>
+          <div class="setting-control-cell">
+            <label class="switch">
+              <input type="checkbox" data-kb-bool="menuMouse"${b.menuMouse ? ' checked' : ''}>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">Sprint Mode</span></div>
+            <p class="setting-desc">How holding the Sprint key triggers sprinting while moving (Click LS, Hold LS, Tap A, or Hold A).</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="segmented" role="radiogroup" aria-label="Sprint Mode">${sprintModeOptions
+              .map(
+                opt =>
+                  `<button type="button" class="seg-btn" data-kb-sprint="${esc(opt.value)}" aria-pressed="${b.sprintMode === opt.value}">${esc(opt.label)}</button>`,
+              )
+              .join('')}</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    ${groupsHtml}`
+}
+
 function drawSettingsTabContent(): void {
   const host = el('settings-content')
   if (!host) return
@@ -1405,20 +1861,34 @@ function drawSettingsTabContent(): void {
     return
   }
 
+  if (settingsTab === 'keybinds') {
+    if (!bindingsState && !bindingsLoading && !bindingsError) {
+      void refreshBindings()
+    }
+    host.innerHTML = renderKeybindsTab()
+    return
+  }
+
   if (settingsTab === 'game') {
     host.innerHTML = `
       <div class="flat-rows">
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
-        ${gameTabPathKeys.map(renderPathSettingRow).join('')}
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row">
-              <span class="setting-label">NVIDIA Driver Shader Profile</span>
+      </div>
+      ${renderAppearanceSection()}
+      <div class="adv-section">
+        <h3 class="adv-section-title">Paths &amp; Driver Profile</h3>
+        <div class="flat-rows">
+          ${gameTabPathKeys.map(renderPathSettingRow).join('')}
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
+                <span class="setting-label">NVIDIA Driver Shader Profile</span>
+              </div>
+              <p class="setting-desc">Applies NVIDIA driver profile tweaks via <code>vodka nvprofile</code> (may ask for admin rights).</p>
             </div>
-            <p class="setting-desc">Applies NVIDIA driver profile tweaks via <code>larp nvprofile</code> (may ask for admin rights).</p>
-          </div>
-          <div class="setting-control-cell">
-            <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>Apply NV Profile</span></button>
+            <div class="setting-control-cell">
+              <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>Apply NV Profile</span></button>
+            </div>
           </div>
         </div>
       </div>`
@@ -2147,6 +2617,10 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
       values = {}
       await refreshSettings()
     }
+    if (key === 'bindings' || key === 'gameDir') {
+      bindingsState = undefined
+      await refreshBindings()
+    }
     if (key === 'larpExe') {
       packages = []
       runtimesChecked = false
@@ -2416,6 +2890,34 @@ function applyBestPreset(): void {
 }
 
 async function resetActiveSettingsTab(): Promise<void> {
+  if (settingsTab === 'keybinds') {
+    capturingBind = null
+    savingCount++
+    updateSyncPill()
+    try {
+      const payload = await invoke<BindingsPayload>('reset_bindings', {
+        bindingsPath: config.paths.bindings,
+        gameDir: config.paths.gameDir,
+      })
+      bindingsState = payload.bindings
+      bindingsPath = payload.path
+      bindingsExists = payload.exists
+      bindingsError = undefined
+      if (!config.paths.bindings && payload.path) {
+        config.paths.bindings = payload.path
+        await invoke<void>('save_config', { config })
+      }
+      drawSettingsTabContent()
+      flashSaved('Keybinds reset')
+    } catch (error) {
+      setNotice(error, true)
+    } finally {
+      savingCount = Math.max(0, savingCount - 1)
+      updateSyncPill()
+    }
+    return
+  }
+
   const resetKeys = (keys: string[]) => {
     let launchChanged = false
     for (const key of keys) {
@@ -2556,6 +3058,10 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     }
     case 'reload-settings':
       await refreshSettings(true)
+      break
+    case 'reload-bindings':
+      capturingBind = null
+      await refreshBindings(true)
       break
     case 'reset-tab':
       await resetActiveSettingsTab()
@@ -2764,12 +3270,44 @@ function wireEvents(): void {
     if (!button) return
 
     try {
-      if (button.dataset.jumpSettings) {
+      if (button.dataset.kbCancel) {
+        capturingBind = null
+        drawSettingsTabContent()
+        return
+      } else if (button.dataset.kbBindEsc) {
+        commitCapturedKey('Esc')
+        return
+      } else if (button.dataset.kbCapture) {
+        const action = button.dataset.kbCapture
+        const index = button.dataset.kbIndex !== undefined ? Number.parseInt(button.dataset.kbIndex, 10) : null
+        capturingBind = { action, index: Number.isNaN(index as number) ? null : index }
+        drawSettingsTabContent()
+        return
+      } else if (button.dataset.kbRemove && button.dataset.kbIndex !== undefined && bindingsState) {
+        const action = button.dataset.kbRemove
+        const idx = Number.parseInt(button.dataset.kbIndex, 10)
+        const list = [...(bindingsState.keys[action] ?? [])]
+        if (idx >= 0 && idx < list.length) {
+          list.splice(idx, 1)
+          bindingsState.keys[action] = list
+          drawSettingsTabContent()
+          void persistBindings('Keybind removed')
+        }
+        return
+      } else if (button.dataset.kbSprint && bindingsState) {
+        bindingsState.sprintMode = button.dataset.kbSprint as SprintMode
+        drawSettingsTabContent()
+        void persistBindings('Sprint mode saved')
+        return
+      } else if (button.dataset.jumpSettings) {
+        capturingBind = null
         settingsTab = button.dataset.jumpSettings as SettingsTab
         selectTab('Settings')
       } else if (button.dataset.tab) {
+        capturingBind = null
         selectTab(button.dataset.tab as Tab)
       } else if (button.dataset.settingsTab) {
+        capturingBind = null
         settingsTab = button.dataset.settingsTab as SettingsTab
         drawSettingsTabContent()
         const canvas = el('canvas')
@@ -2836,6 +3374,23 @@ function wireEvents(): void {
       refreshSettingsViewPreservingFocus()
     } else if (target.dataset.option) {
       handleLaunchInput(target, target.dataset.option as keyof LaunchOptions)
+    } else if (target.dataset.kbBool && bindingsState) {
+      const key = target.dataset.kbBool as 'nativeAim' | 'invertY' | 'menuMouse'
+      bindingsState[key] = (target as HTMLInputElement).checked
+      void persistBindings('Saved')
+    } else if (target.dataset.kbNum && bindingsState) {
+      const key = target.dataset.kbNum as 'aimSensitivity' | 'sensitivity'
+      const parsed = Number.parseFloat(target.value)
+      if (Number.isFinite(parsed) && parsed > 0) {
+        bindingsState[key] =
+          key === 'aimSensitivity'
+            ? Math.min(0.05, Math.max(0.00005, parsed))
+            : Math.min(5, Math.max(0.005, parsed))
+        drawSettingsTabContent()
+        void persistBindings('Sensitivity saved')
+      } else {
+        target.value = String(bindingsState[key])
+      }
     } else if (target.dataset.swatchHex) {
       const token = target.dataset.swatchHex
       if (!isValidHex(target.value)) {
@@ -2870,10 +3425,40 @@ function wireEvents(): void {
         saveTitleSetting(key, String(idx), undefined, 180)
         syncSliderInPlace(key)
       }
+    } else if (target.dataset.kbRange && bindingsState) {
+      const key = target.dataset.kbRange as 'aimSensitivity' | 'sensitivity'
+      const parsed = Number.parseFloat(target.value)
+      if (Number.isFinite(parsed) && parsed > 0) {
+        bindingsState[key] = parsed
+        const min = Number.parseFloat(target.min)
+        const max = Number.parseFloat(target.max)
+        const pct = Math.max(0, Math.min(100, ((parsed - min) / (max - min)) * 100))
+        target.style.setProperty('--fill', `${pct}%`)
+        const numInput = document.querySelector<HTMLInputElement>(`input[data-kb-num="${key}"]`)
+        if (numInput) numInput.value = String(parsed)
+        scheduleBindingsSave('Sensitivity saved')
+      }
     } else if (target.dataset.swatchPicker) {
       const key = target.dataset.swatchPicker
       const isCore = CORE_TOKEN_KEYS.includes(key as (typeof CORE_TOKEN_KEYS)[number])
       applyTokenColorChange(key, target.value, isCore)
+    } else if (target.dataset.kbBool && bindingsState) {
+      const key = target.dataset.kbBool as 'nativeAim' | 'invertY' | 'menuMouse'
+      bindingsState[key] = (target as HTMLInputElement).checked
+      void persistBindings('Saved')
+    } else if (target.dataset.kbNum && bindingsState) {
+      const key = target.dataset.kbNum as 'aimSensitivity' | 'sensitivity'
+      const parsed = Number.parseFloat(target.value)
+      if (Number.isFinite(parsed) && parsed > 0) {
+        bindingsState[key] =
+          key === 'aimSensitivity'
+            ? Math.min(0.05, Math.max(0.00005, parsed))
+            : Math.min(5, Math.max(0.005, parsed))
+        drawSettingsTabContent()
+        void persistBindings('Sensitivity saved')
+      } else {
+        target.value = String(bindingsState[key])
+      }
     } else if (target.dataset.swatchHex) {
       const key = target.dataset.swatchHex
       if (isValidHex(target.value)) {
@@ -2893,17 +3478,33 @@ function wireEvents(): void {
         tokensOpen = (target as HTMLDetailsElement).open
       } else if (target.id === 'advanced-disclosure') {
         untestedOpen = (target as HTMLDetailsElement).open
+      } else if (target.id === 'kb-look-disclosure') {
+        lookKeysOpen = (target as HTMLDetailsElement).open
       }
     },
     true,
   )
 
-  document.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && paletteOpen) {
-      event.preventDefault()
-      setPaletteOpen(false)
-      return
-    }
+  document.addEventListener(
+    'keydown',
+    event => {
+      if (capturingBind) {
+        event.preventDefault()
+        event.stopPropagation()
+        if (event.key === 'Escape') {
+          capturingBind = null
+          drawSettingsTabContent()
+          return
+        }
+        const token = domKeyToToken(event)
+        if (token) commitCapturedKey(token)
+        return
+      }
+      if (event.key === 'Escape' && paletteOpen) {
+        event.preventDefault()
+        setPaletteOpen(false)
+        return
+      }
 
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
       event.preventDefault()
@@ -2936,7 +3537,42 @@ function wireEvents(): void {
         return
     }
     event.preventDefault()
-  })
+  }, true)
+
+  document.addEventListener(
+    'mousedown',
+    event => {
+      if (!capturingBind) return
+      const target = event.target as HTMLElement | null
+      if (target?.closest('[data-kb-cancel], [data-kb-bind-esc]')) return
+      event.preventDefault()
+      event.stopPropagation()
+      const token = mouseButtonToToken(event.button)
+      if (token) commitCapturedKey(token)
+    },
+    true,
+  )
+
+  document.addEventListener(
+    'contextmenu',
+    event => {
+      if (capturingBind) {
+        event.preventDefault()
+      }
+    },
+    true,
+  )
+
+  document.addEventListener(
+    'wheel',
+    event => {
+      if (!capturingBind || event.deltaY === 0) return
+      event.preventDefault()
+      event.stopPropagation()
+      commitCapturedKey(event.deltaY < 0 ? 'WheelUp' : 'WheelDown')
+    },
+    { capture: true, passive: false },
+  )
 
   window.addEventListener('focus', () => {
     void refreshSettings()
@@ -3035,11 +3671,6 @@ function mountShell(): void {
                 <span class="dot live"></span>
                 <span class="live-chip-label" id="topbar-live-label"></span>
               </button>
-              <button type="button" class="palette-trigger" id="palette-trigger"
-                data-action="open-palette" aria-haspopup="dialog" aria-expanded="false" aria-controls="palette-drawer">
-                <span class="swatch-trio" id="palette-trigger-swatches" aria-hidden="true"></span>
-                <span id="palette-trigger-name">Ember</span>
-              </button>
               <button type="button" class="btn primary sm" id="topbar-launch" data-action="topbar-launch" hidden>
                 ${icons.play}<span>Play</span>
               </button>
@@ -3136,6 +3767,7 @@ async function main(): Promise<void> {
 
   void refreshReady()
   void refreshSettings()
+  void refreshBindings()
   if (config.paths.larpExe) {
     void refreshRuntimes(false)
   }
