@@ -359,7 +359,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     start(p, REQUESTED);
     if waits_for_all() {
-        if !p.is_async_geometry() || wait_all_graphics() {
+        // Non-lasting quad mask variants seamlessly fall back to their base
+        // pipeline (`draw::State::quad_pipeline`) while workers finish building
+        // them (#1640), eliminating multi-second title-thread stalls.
+        let skip_quad = p.base.is_some() && !p.lasting() && !quad_variant_waits();
+        if !skip_quad && (!p.is_async_geometry() || wait_all_graphics()) {
             wait_for(p, frame);
         }
     } else {
@@ -376,6 +380,20 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 fn wait_all_graphics() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_WAIT_PIPELINES").is_some_and(|v| v == "1"))
+}
+
+/// `LARP_QUAD_VARIANT_WAIT=1` restores synchronous waiting on non-lasting quad
+/// mask PSO variants (#1640). Off by default so draws fall back to the base PSO
+/// while background workers compile unseen variants.
+fn quad_variant_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_QUAD_VARIANT_WAIT").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("pipelines: draws wait for their quad mask variant being made (LARP_QUAD_VARIANT_WAIT)");
+        }
+        on
+    })
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
