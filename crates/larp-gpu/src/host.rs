@@ -16,11 +16,15 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
+
+mod cardwait;
+mod sweepfree;
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -626,6 +630,7 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
+    crate::drivercache::start();
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
     let finished = finished();
@@ -911,22 +916,32 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
-    let started = STARTED.load(Ordering::Acquire);
-    if started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+    let Some(object) = sweepfree::capture(object) else { return };
+    let started = started();
+    if started > finished() {
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        // The last flight can finish between the first check and the lock.
+        // Its bury pass either sees this entry or already published FINISHED.
+        if started > finished() {
+            RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+            retired.push((started, Retired(Box::new(object))));
+            return;
+        }
+    }
+    RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+    if crate::renderopt::release_held()
+        && std::any::TypeId::of::<T>() == std::any::TypeId::of::<ID3D12Resource>()
+    {
+        drop_retired([Retired(Box::new(object))]);
+    } else {
         invalidate_target_views();
         drop(object);
-        return;
     }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((started, Retired(Box::new(object))));
 }
 
 /// Drops what waited for submissions up to `finished`.
 fn bury(finished: u64) {
+    sweepfree::bury(finished);
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -938,10 +953,21 @@ fn bury(finished: u64) {
         *retired = keep;
         done
     };
-    if !done.is_empty() {
-        invalidate_target_views();
+    drop_retired(done.into_iter().map(|(_, object)| object));
+}
+
+/// Called after the submission tags for these objects have completed.
+fn drop_retired(objects: impl IntoIterator<Item = Retired>) {
+    let mut objects = objects.into_iter().peekable();
+    if objects.peek().is_none() {
+        return;
     }
-    drop(done);
+    invalidate_target_views();
+    if crate::renderopt::release_held() {
+        crate::renderopt::reap(objects.filter_map(|object| object.0.downcast::<ID3D12Resource>().ok().map(|r| *r)));
+    } else {
+        objects.for_each(drop);
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -7821,7 +7847,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                WaitForSingleObject(event, INFINITE);
+                wait_card(event, "a mip level read back");
                 Ok(())
             })()
         };
@@ -7977,7 +8003,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                WaitForSingleObject(event, INFINITE);
+                wait_card(event, "card copies fetched");
                 drop(waiting);
                 Ok(after)
             })()
@@ -9088,7 +9114,9 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
+        if sweepfree::enabled() {
+            sweepfree::sweep();
+        } else if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
@@ -9595,33 +9623,35 @@ impl Host {
                 match waited {
                     Ok(()) => {
                         working(false);
-                        #[cfg(feature = "diagnostics")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                        // A submission the card has not finished in 5 s is
-                        // named with what it holds, then waited for as
-                        // before: a title that waits on it gives up
-                        // (the title's watchdog after about 30 s)
-                        // and nothing said which lists were on the card.
-                        #[cfg(feature = "diagnostics")]
-                        if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
-                            let held = if timing() { &runs[i..=i] } else { &runs[..] };
-                            tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
-                            for (n, run) in held.iter().enumerate() {
-                                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                                let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
-                                tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
-                                // (all of them: the one the card stopped in may be the
-                                // list's first, as vkd3d-proton's breadcrumbs showed)
-                                for note in notes.iter().take(400) {
-                                    tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                        let _noted = crate::stall::doing(crate::stall::Doing::CardWait, this_submission);
+                        let on_slow = || {
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                let held = if timing() { &runs[i..=i] } else { &runs[..] };
+                                tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
+                                for (n, run) in held.iter().enumerate() {
+                                    let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                    let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
+                                    tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
+                                    // (all of them: the one the card stopped in may be the
+                                    // list's first, as vkd3d-proton's breadcrumbs showed)
+                                    for note in notes.iter().take(400) {
+                                        tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                                    }
                                 }
                             }
-                            wait_long(self.event, "a host submission");
-                            tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
-                        }
-                        #[cfg(not(feature = "diagnostics"))]
-                        {
-                            let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
+                        };
+                        if cardwait::mode() != cardwait::Mode::Off {
+                            cardwait::wait(self.event, "a synchronous submission", on_slow);
+                        } else {
+                            #[cfg(feature = "diagnostics")]
+                            if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
+                                on_slow();
+                                wait_long(self.event, "a host submission");
+                                tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
+                            }
+                            #[cfg(not(feature = "diagnostics"))]
                             WaitForSingleObject(self.event, INFINITE);
                         }
                         stood(started);
@@ -12230,7 +12260,10 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
 /// when a wait for the card does not end ([`wait_card`]).
 #[cfg(feature = "diagnostics")]
 fn unfinished_flights() {
-    let line = line();
+    let Ok(line) = LINE.try_lock() else {
+        tracing::warn!("unfinished: the line of flights is locked");
+        return;
+    };
     let flights = flights_of(&line);
     if flights.is_empty() {
         tracing::warn!("unfinished: no flight in the line");
@@ -12268,6 +12301,13 @@ fn wait_long(event: HANDLE, what: &str) {
 /// after that ends the run ([`wait_long`]).
 fn wait_card(event: HANDLE, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
+    if cardwait::mode() != cardwait::Mode::Off {
+        cardwait::wait(event, what, || {
+            #[cfg(feature = "diagnostics")]
+            unfinished_flights();
+        });
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     {
         let started = std::time::Instant::now();

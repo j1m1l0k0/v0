@@ -331,7 +331,67 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
+    // `LARP_OPT_RELEASE_HELD`: passes that do not wait for another.
+    if crate::renderopt::release_held() {
+        release_held_flagged(all, by);
+        return;
+    }
     let _one = releasing(by);
+    drain_held(all);
+}
+
+/// `LARP_OPT_RELEASE_HELD` (ported from the newer source tree): set by a
+/// pass that found [`RELEASING`] held and left; the holder, having let the
+/// lock go, finds it and runs one more pass (not forced).
+///
+/// Nothing is lost: the flag is set (sequentially consistent) before the
+/// failed try-lock, so the holder that made it fail lets the lock go after
+/// the set, and every holder reads the flag after letting the lock go; a
+/// holder clears it only right before a pass, which then sees what the
+/// flag was set for. A holder that finds the flag but cannot take the lock
+/// again leaves it to the thread that has the lock, which reads the flag
+/// in its turn. Every holder of [`RELEASING`] does so ([`release`] too).
+static RECHECK: AtomicBool = AtomicBool::new(false);
+
+/// [`release_held`] with `LARP_OPT_RELEASE_HELD`: a title queue call, the
+/// helper and the value watcher, not forcing, leave at a held lock (the
+/// flag set); a fence signal and the present wait for it as before.
+fn release_held_flagged(all: bool, by: Releaser) {
+    let speculative = !all && matches!(by, Releaser::Queue | Releaser::Helper | Releaser::Watcher);
+    let mut one = if speculative {
+        RECHECK.store(true, Ordering::SeqCst);
+        match RELEASING.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return;
+            }
+        }
+    } else {
+        releasing(by)
+    };
+    let mut all = all;
+    loop {
+        RECHECK.store(false, Ordering::SeqCst);
+        drain_held(all);
+        drop(one);
+        if !RECHECK.load(Ordering::SeqCst) {
+            break;
+        }
+        // A rerun never forces: what was left for it is a speculative pass.
+        all = false;
+        one = match RELEASING.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                break;
+            }
+        };
+    }
+}
+
+/// One pass over the waiting queues, [`RELEASING`] held by the caller.
+fn drain_held(all: bool) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
@@ -613,12 +673,18 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 /// one finds it there freed. A release that leaves a reference takes
 /// neither.
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed_held::<Queue, _>(this, || {
+    let left = object::release_boxed_held::<Queue, _>(this, || {
         let one = releasing(Releaser::Queue);
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
         (one, waiting)
-    })
+    });
+    // `LARP_OPT_RELEASE_HELD`: a holder of `RELEASING` too, so it reads the
+    // flag a pass that left it set ([`RECHECK`]).
+    if crate::renderopt::release_held() && RECHECK.load(Ordering::SeqCst) {
+        release_held(false, Releaser::Queue);
+    }
+    left
 }
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue

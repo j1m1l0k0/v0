@@ -132,6 +132,7 @@ pub struct Connection {
 
 struct State {
     streams: Vec<Option<OpusDecoder>>,
+    spare: Vec<OpusDecoder>,
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
     results: VecDeque<ApuResult>,
@@ -202,11 +203,13 @@ pub extern "system" fn XApuConnect(
         per_stream: input.commands_per_stream,
         state: Mutex::new(State {
             streams: (0..streams).map(|_| None).collect(),
+            // Each stream may leave a mono and a stereo decoder in the pool.
+            spare: Vec::with_capacity(streams * 2),
             queued: vec![0; streams],
-            results: VecDeque::new(),
+            results: VecDeque::with_capacity(streams * input.commands_per_stream as usize),
             commands: 0,
             dequeued: 0,
-            pcm_scratch: Vec::new(),
+            pcm_scratch: vec![0.0; MAX_FRAMES * 2],
         }),
     });
     // SAFETY: checked non-null.
@@ -266,8 +269,8 @@ pub extern "system" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
-    let state_ref = &mut *state;
-    let decoder = &mut state_ref.streams[stream];
+    let State { streams, spare, pcm_scratch, .. } = &mut *state;
+    let decoder = &mut streams[stream];
     match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
@@ -275,6 +278,11 @@ pub extern "system" fn XApuEnqueueCommand(
             tracing::trace!(stream, channels, "Opus stream: activated");
             result.error = if decoder.is_some() {
                 ALREADY_ACTIVE
+            } else if let Some(at) = spare.iter().rposition(|d| d.channels() == channels as usize) {
+                let mut reused = spare.swap_remove(at);
+                let _ = reused.reset_state();
+                *decoder = Some(reused);
+                S_OK
             } else {
                 match OpusDecoder::new(48_000, channels as usize) {
                     Ok(d) if (1..=2).contains(&channels) => {
@@ -288,7 +296,11 @@ pub extern "system" fn XApuEnqueueCommand(
                 }
             };
         }
-        DEACTIVATE => *decoder = None,
+        DEACTIVATE => {
+            if let Some(d) = decoder.take() {
+                spare.push(d);
+            }
+        }
         RESET => {
             if let Some(d) = decoder {
                 let _ = d.reset_state();
@@ -303,7 +315,7 @@ pub extern "system" fn XApuEnqueueCommand(
                     d,
                     connection.options,
                     &command,
-                    &mut state_ref.pcm_scratch,
+                    pcm_scratch,
                     &mut result,
                 ),
                 None => {
