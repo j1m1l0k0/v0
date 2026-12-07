@@ -53,6 +53,7 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+pub(crate) mod mip_bias;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;

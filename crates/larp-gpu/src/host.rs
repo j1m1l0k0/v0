@@ -335,9 +335,7 @@ fn keep_copy(number: u64, (lease, list): Small) {
     COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list));
 }
 
-/// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence
-/// is not yet signalled behind: signalled where the next host submission's
-/// queue goes behind them ([`Host::behind_copies`]).
+/// Copy-queue work still needs a fence signal ([`Host::signal_copies`]).
 static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Since the last frame line: host submissions whose queue was to go behind
@@ -382,6 +380,8 @@ pub(crate) struct CopyUp<R = ID3D12Resource> {
     pub(crate) at: u64,
     pub(crate) len: u64,
 }
+
+mod copy_stream;
 
 /// One upload's surviving destination bytes, `[from, to)`.
 #[derive(Clone, Copy)]
@@ -5493,6 +5493,81 @@ pub(crate) fn settle_for_fence() {
 /// microseconds from a flight's landing to the reset of its lists.
 static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+type AvSetMmThreadCharacteristicsWFn =
+    unsafe extern "system" fn(*const u16, *mut u32) -> *mut std::ffi::c_void;
+type AvRevertMmThreadCharacteristicsFn =
+    unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
+
+struct AvrtFns {
+    set: AvSetMmThreadCharacteristicsWFn,
+    revert: AvRevertMmThreadCharacteristicsFn,
+}
+
+/// Dynamically resolves `avrt.dll` MMCSS entry points (`LoadLibraryW` +
+/// `GetProcAddress`) so `avrt.dll` never becomes a static PE import.
+fn avrt_fns() -> Option<&'static AvrtFns> {
+    static FNS: OnceLock<Option<AvrtFns>> = OnceLock::new();
+    FNS.get_or_init(|| {
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows::core::s;
+        // SAFETY: `avrt.dll` stays loaded for process lifetime; both symbol
+        // signatures match Win32 MMCSS (`AvSetMmThreadCharacteristicsW` /
+        // `AvRevertMmThreadCharacteristics`).
+        unsafe {
+            let module = LoadLibraryW(w!("avrt.dll")).ok()?;
+            let set_sym = GetProcAddress(module, s!("AvSetMmThreadCharacteristicsW"))?;
+            let revert_sym = GetProcAddress(module, s!("AvRevertMmThreadCharacteristics"))?;
+            Some(AvrtFns {
+                set: std::mem::transmute::<_, AvSetMmThreadCharacteristicsWFn>(set_sym),
+                revert: std::mem::transmute::<_, AvRevertMmThreadCharacteristicsFn>(revert_sym),
+            })
+        }
+    })
+    .as_ref()
+}
+
+/// RAII guard reverting dynamic `"Games"` MMCSS thread registration on drop.
+#[must_use]
+struct MmcssGuard {
+    task_handle: Option<*mut std::ffi::c_void>,
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        if let (Some(handle), Some(fns)) = (self.task_handle.take(), avrt_fns()) {
+            // SAFETY: `handle` came from `AvSetMmThreadCharacteristicsW` on this thread.
+            unsafe {
+                let _ = (fns.revert)(handle);
+            }
+        }
+    }
+}
+
+/// Elevates the current worker thread via dynamic `avrt.dll` MMCSS `"Games"`
+/// when natively available, falling back to `THREAD_PRIORITY_ABOVE_NORMAL`.
+fn boost_mmcss_games() -> MmcssGuard {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    if !on_wine()
+        && let Some(fns) = avrt_fns()
+    {
+        let mut task_index = 0u32;
+        // SAFETY: `w!("Games")` is null-terminated UTF-16 and `task_index` is valid.
+        let handle = unsafe { (fns.set)(w!("Games").as_ptr(), &mut task_index) };
+        if !handle.is_null() {
+            return MmcssGuard {
+                task_handle: Some(handle),
+            };
+        }
+    }
+    // SAFETY: valid pseudo-handle to the current thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+    MmcssGuard { task_handle: None }
+}
+
 /// The lander ([`late`]): resets the host lists of landed flights and keeps
 /// them for reuse, as a queue does for the lists it ran
 /// (`crate::list::recycle`: descriptor slots, scratch chunks, allocator
@@ -5506,6 +5581,7 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// process ends it.
 fn lander() {
     frame_thread();
+    let _mmcss = boost_mmcss_games();
     loop {
         let landed = {
             let mut line = line();
@@ -5616,6 +5692,7 @@ struct RelayFetch {
 /// [`late_helper`].
 fn relay_worker() {
     frame_thread();
+    let _mmcss = boost_mmcss_games();
     let Some(host) = host() else {
         return;
     };
@@ -6652,9 +6729,8 @@ impl Host {
     /// `copies` go to the copy queue in one list. For each destination byte
     /// only the last upload wins ([`copy_spans`]), so the list has disjoint
     /// writes. Separate sends keep their execution boundaries and order.
-    /// The copy queue's fence is signalled behind them where the next host
-    /// submission's queue goes behind them ([`Host::behind_copies`]), so
-    /// that one submission's sends of every class take one signal. The lists
+    /// Submission preparation signals the copy queue's fence once behind
+    /// uploads of all classes ([`Host::signal_copies`]). The lists
     /// are used again once submission `number` has finished; what they read
     /// and write (the upload buffers and the destinations) is the caller's
     /// to keep until then.
@@ -6663,8 +6739,19 @@ impl Host {
         if copies.is_empty() {
             return;
         }
-        let spans = copy_spans(copies.iter().map(|c| (c.to.borrow().as_raw() as usize, c.at, c.len)));
-        if spans.is_empty() {
+        let upload = |index: usize| {
+            let copy = &copies[index];
+            copy_stream::Upload {
+                to: copy.to.borrow().as_raw() as usize,
+                from: copy.from.borrow().as_raw() as usize,
+                at: copy.at,
+                offset: copy.offset,
+                len: copy.len,
+                class: copy.class as usize,
+            }
+        };
+        let plan = copy_stream::prepare(copies.len(), upload);
+        if plan.is_empty() {
             return;
         }
         let Some((lease, list)) = self.copy_list() else {
@@ -6675,30 +6762,12 @@ impl Host {
         // source and destination buffers alive until this one finishes.
         let sent = unsafe {
             crate::submitzones::host(|| -> windows::core::Result<()> {
-                let mut spans = spans.into_iter().peekable();
-                while let Some(span) = spans.next() {
-                    let copy = &copies[span.copy];
-                    let (dst, src) = (copy.to.borrow(), copy.from.borrow());
-                    let offset = copy.offset + (span.from - copy.at);
-                    let mut end = span.to;
-                    while let Some(next) = spans.peek() {
-                        let other = &copies[next.copy];
-                        if next.from != end
-                            || other.class != copy.class
-                            || other.to.borrow().as_raw() != dst.as_raw()
-                            || other.from.borrow().as_raw() != src.as_raw()
-                            || other.offset + (next.from - other.at) != offset + (end - span.from)
-                        {
-                            break;
-                        }
-                        end = next.to;
-                        spans.next();
-                    }
-                    let len = end - span.from;
-                    list.CopyBufferRegion(dst, span.from, src, offset, len);
+                plan.emit(upload, |index, at, offset, len| {
+                    let copy = &copies[index];
+                    list.CopyBufferRegion(copy.to.borrow(), at, copy.from.borrow(), offset, len);
                     counts[2 * copy.class as usize] += 1;
                     counts[2 * copy.class as usize + 1] += len;
-                }
+                });
                 list.Close()?;
                 self.copy_queue.ExecuteCommandLists(&[Some((*list).clone())]);
                 Ok(())
@@ -6717,6 +6786,22 @@ impl Host {
         COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
     }
 
+    /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
+    /// work so [`Host::copy_queue`] can advance and signal concurrently with
+    /// CPU submission preparation. Called under the submission lock, as
+    /// [`Host::copy_send`] is.
+    fn signal_copies(&self) {
+        if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
+            let value = self.copy_sent.load(Ordering::Acquire) + 1;
+            // SAFETY: our queue and its fence.
+            if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
+                fail(format_args!("the copy queue's fence could not be signalled ({e})"));
+            }
+            self.copy_sent.store(value, Ordering::Release);
+            COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Host queue `queue` runs nothing sent to it from here on before the
     /// copy queue has run everything sent to it so far ([`Host::copy_send`]):
     /// the copy queue's fence signalled behind what it was sent since its
@@ -6727,15 +6812,7 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
-        if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
-            let value = self.copy_sent.load(Ordering::Acquire) + 1;
-            // SAFETY: our queue and its fence.
-            if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
-                fail(format_args!("the copy queue's fence could not be signalled ({e})"));
-            }
-            self.copy_sent.store(value, Ordering::Release);
-            COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
-        }
+        self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
         if value <= waited[queue] {
@@ -9487,6 +9564,9 @@ impl Host {
         if crate::heapfeed::queued() {
             crate::heapfeed::send(self, this_submission);
         }
+        // Signal after the copy uploads so the fence can complete during
+        // tile mapping and the rest of submission preparation.
+        self.signal_copies();
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -10545,6 +10625,23 @@ impl HostList {
         for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             copy.stated(*sub, *layout);
         }
+    }
+
+    /// The host layout of flattened subresource `subresource` of `copy` at
+    /// this point of the list's recording: the submitted layout with this
+    /// list's own barrier entries covering `subresource` applied in order.
+    pub(crate) fn layout_of_now(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+    ) -> Option<u32> {
+        let initial = copy.layout_of(subresource)?;
+        let shape = copy.shape();
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let relevant = entries.iter().filter_map(|(held, sub, stated)| {
+            std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
+        });
+        crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
