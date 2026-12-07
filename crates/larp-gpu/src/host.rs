@@ -6918,7 +6918,11 @@ impl Host {
             }
         }
         for handle in drained.mirrors {
-            crate::descriptor::mirror_now(handle);
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+        }
+        // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
+        for handle in drained.remakes {
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
         }
     }
 
