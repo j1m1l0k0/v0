@@ -573,14 +573,15 @@ mod count {
     pub(super) static PASS_US: AtomicU64 = AtomicU64::new(0);
     pub(super) static REST_US: AtomicU64 = AtomicU64::new(0);
     /// Contexts enabled at the decoder's last pass.
-    pub(super) static ACTIVE: AtomicU64 = AtomicU64::new(0);
+    pub(super) static ACTIVE: [AtomicU64; super::XMA_WORKERS] =
+        [const { AtomicU64::new(0) }; super::XMA_WORKERS];
 
     /// The report's line (`larp_gpu::on_report`); none while no context is
     /// enabled and no command came.
     pub(super) fn report() {
         let [enables, disables, reads, drained, wait, pass, rest] =
             [&ENABLES, &DISABLES, &READS, &DRAINED, &WAIT_US, &PASS_US, &REST_US].map(|n| n.swap(0, Relaxed));
-        let active = ACTIVE.load(Relaxed);
+        let active: u64 = ACTIVE.iter().map(|slots| slots.load(Relaxed)).sum();
         if active + enables + disables + reads == 0 {
             return;
         }
@@ -663,7 +664,7 @@ impl Xma {
         drop(voice);
         #[cfg(feature = "diagnostics")]
         count::ENABLES.fetch_add(1, Ordering::Relaxed);
-        wake_decoder();
+        wake_decoder_slot(index);
     }
 
     fn disable(&self, index: u32) {
@@ -750,17 +751,17 @@ impl Xma {
             }
         }
         drop(taken);
-        wake_decoder();
+        wake_decoder_slot(index);
     }
 
-    /// Fills every enabled context's output as far as it has room, going
-    /// round the contexts a block at a time (the locks' text above).
+    /// Fills this worker's contexts one block at a time. Each context
+    /// belongs to exactly one decoder worker.
     /// `busy` is the caller's list, kept between calls for its memory.
     /// Returns how many contexts are enabled.
-    fn pump(&self, busy: &mut Vec<u32>) -> u32 {
+    fn pump_partition(&self, busy: &mut Vec<u32>, worker: usize, workers: usize) -> u32 {
         let start = Instant::now();
         busy.clear();
-        busy.extend(0..self.slots.len() as u32);
+        busy.extend((worker..self.slots.len()).step_by(workers).map(|index| index as u32));
         let mut active = 0;
         let mut first = true;
         let tuning = tuning();
@@ -790,7 +791,7 @@ impl Xma {
         #[cfg(feature = "diagnostics")]
         {
             count::PASS_US.fetch_max(took.as_micros() as u64, Ordering::Relaxed);
-            count::ACTIVE.store(u64::from(active), Ordering::Relaxed);
+            count::ACTIVE[worker].store(u64::from(active), Ordering::Relaxed);
         }
         active
     }
@@ -1022,37 +1023,53 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
     true
 }
 
-/// Starts the decoding thread on the first enabled voice, and has it fill
-/// rings now: a voice just enabled or read from.
-fn wake_decoder() {
-    static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            std::thread::Builder::new()
-                .name("larp XMA decoder".into())
-                .spawn(|| {
+const XMA_WORKERS: usize = 2;
+static DECODERS: OnceLock<Vec<std::thread::Thread>> = OnceLock::new();
+
+/// Starts the workers on the first enabled voice and wakes the owner of this
+/// context. An unpark token also covers notifications that arrive before park.
+fn wake_decoder_slot(index: u32) {
+    let threads = DECODERS.get_or_init(|| {
+        let mut threads = Vec::with_capacity(XMA_WORKERS);
+        for attempt in 0..XMA_WORKERS {
+            // Number successful starts consecutively so a single worker owns
+            // every context even if the first spawn fails.
+            let worker = threads.len();
+            let spawned = std::thread::Builder::new()
+                .name(format!("larp XMA decoder {worker}"))
+                .spawn(move || {
+                    let workers = DECODERS.wait().len();
                     super::placement::console_float_mode();
                     if tuning().priority {
                         raise_for_audio();
                     }
                     #[cfg(feature = "diagnostics")]
-                    larp_gpu::on_report(count::report);
+                    if worker == 0 {
+                        larp_gpu::on_report(count::report);
+                    }
                     let mut busy = Vec::new();
                     loop {
-                        let _active = xma().pump(&mut busy);
+                        let _active = xma().pump_partition(&mut busy, worker, workers);
                         #[cfg(feature = "diagnostics")]
                         let rested = Instant::now();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        std::thread::park_timeout(Duration::from_millis(2));
                         #[cfg(feature = "diagnostics")]
                         if _active > 0 {
                             count::REST_US.fetch_max(rested.elapsed().as_micros() as u64, Ordering::Relaxed);
                         }
                     }
-                })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
-        })
-        .unpark();
+                });
+            match spawned {
+                Ok(handle) => threads.push(handle.thread().clone()),
+                Err(error) => tracing::warn!(attempt, %error, "XMA decoder: worker failed to spawn"),
+            }
+        }
+        threads
+    });
+    if !threads.is_empty() {
+        threads[index as usize % threads.len()].unpark();
+    }
 }
 
 /// Runs an XMA command; false for one this does not know.

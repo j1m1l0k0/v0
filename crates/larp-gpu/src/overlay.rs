@@ -12,7 +12,8 @@
 //! (`CopyTextureRegion`), on either path a picture reaches the swap chain
 //! by (`Host::present`, and frame generation's own presents). With none
 //! shown, the present reads one flag and nothing else is done; nothing runs
-//! on the recording threads.
+//! on the recording threads. The performance panel is rasterized and
+//! uploaded by its own worker, so a present only records the copy.
 
 mod font;
 pub mod perf;
@@ -118,6 +119,11 @@ fn put(place: Place, panel: Panel) {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
+    mark_shown(place);
+}
+
+fn mark_shown(place: Place) {
+    let slot = &SLOTS[place as usize];
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     slot.shown.store(true, Ordering::Release);
     SHOWN.store(true, Ordering::Release);
@@ -730,6 +736,7 @@ fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look
 }
 
 pub(crate) use copy::record;
+use copy::{CornerOutput, Prepared, prepare_corner};
 
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
@@ -738,7 +745,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, scale, size};
+    use super::{Look, PLACES, Panel, Picture, Place, SLOTS, Texel, encode, perf, picture, raster, scale, size};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -746,10 +753,16 @@ mod copy {
     /// on with the lists that copy from it.
     struct Drawn {
         output: (u32, u32, i32),
-        buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        panel: Option<Prepared>,
         number: u64,
-        /// How far the picture stands in from the output's edges (the
-        /// corner's panel).
+    }
+
+    pub(super) type CornerOutput = (u32, u32, DXGI_FORMAT);
+
+    #[derive(Clone)]
+    pub(super) struct Prepared {
+        buffer: ID3D12Resource,
+        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         inset: u32,
     }
 
@@ -779,6 +792,44 @@ mod copy {
             DXGI_FORMAT_R16G16B16A16_FLOAT => Texel::Rgba16f,
             _ => return None,
         })
+    }
+
+    fn corner_look(panel: &Panel, width: u32, height: u32) -> Option<Look> {
+        let look = Look::corner(corner_scale(height));
+        let (w, h) = size(panel, &look);
+        (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
+    }
+
+    fn prepare(
+        host: &crate::host::Host,
+        picture: &Picture,
+        format: DXGI_FORMAT,
+        texel: Texel,
+        inset: u32,
+    ) -> Option<Prepared> {
+        let pitch = (u64::from(picture.width) * texel.bytes() as u64)
+            .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: format,
+                Width: picture.width,
+                Height: picture.height,
+                Depth: 1,
+                RowPitch: pitch as u32,
+            },
+        };
+        // SAFETY: the new mapped buffer holds pitch bytes for each row.
+        unsafe { encode(picture, texel, data, pitch as usize) };
+        Some(Prepared { buffer, footprint, inset })
+    }
+
+    pub(super) fn prepare_corner(panel: &Panel, (width, height, format): CornerOutput) -> Option<Prepared> {
+        let host = crate::host::host()?;
+        let look = corner_look(panel, width, height)?;
+        let picture = raster(panel, look);
+        prepare(host, &picture, format, texel(format)?, look.px(CORNER_INSET))
     }
 
     /// Records into `list` the copies of the panels shown into `back` (in
@@ -815,47 +866,42 @@ mod copy {
         height: u32,
         place: Place,
     ) -> Option<ID3D12Resource> {
+        if place == Place::Corner && perf::off_present() {
+            let ready = perf::drawn((width, height, format))?;
+            return record_prepared(list, back, width, height, place, &ready);
+        }
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let output = (width, height, format.0);
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0 });
+        let d = drawn.get_or_insert_with(|| Drawn { output, panel: None, number: 0 });
         let look_of = |panel: &Panel| match place {
             Place::Middle => {
                 let s = scale(panel, width, height);
                 (s > 0).then(|| Look::menu(s))
             }
-            Place::Corner | Place::Top => {
-                let look = Look::corner(corner_scale(height));
-                let (w, h) = size(panel, &look);
-                (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
-            }
+            Place::Corner | Place::Top => corner_look(panel, width, height),
         };
         if let Some((number, picture, look)) = picture(place, d.number, look_of) {
-            let pitch = (picture.width as u64 * texel.bytes() as u64)
-                .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
-            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                Offset: 0,
-                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                    Format: format,
-                    Width: picture.width,
-                    Height: picture.height,
-                    Depth: 1,
-                    RowPitch: pitch as u32,
-                },
-            };
-            // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
-            // picture's rows, and nothing reads it yet.
-            unsafe { encode(&picture, texel, data, pitch as usize) };
-            d.buffer = Some((resource, footprint));
+            let inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
+            d.panel = Some(prepare(host, &picture, format, texel, inset)?);
             d.number = number;
-            d.inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
         }
-        let (buffer, footprint) = d.buffer.as_ref()?;
+        record_prepared(list, back, width, height, place, d.panel.as_ref()?)
+    }
+
+    fn record_prepared(
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        width: u32,
+        height: u32,
+        place: Place,
+        panel: &Prepared,
+    ) -> Option<ID3D12Resource> {
+        let Prepared { buffer, footprint, inset } = panel;
+        let inset = *inset;
         let f = footprint.Footprint;
-        let inset = d.inset;
         if f.Width + inset > width || f.Height + inset > height {
             return None;
         }

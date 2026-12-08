@@ -383,6 +383,23 @@ pub(crate) struct Input {
     pub(crate) per_instance: bool,
 }
 
+/// Groups per-vertex inputs by slot in layout order. D3D12 input layouts
+/// have at most 32 elements, so both endpoints fit in a byte.
+fn input_layout(mut inputs: Vec<Input>) -> (Arc<[Input]>, [(u8, u8); 32]) {
+    inputs.retain(|input| !input.per_instance);
+    inputs.sort_by_key(|input| input.slot);
+    let mut ranges = [(0, 0); 32];
+    let mut cursor = 0;
+    for (slot, range) in ranges.iter_mut().enumerate() {
+        let start = cursor;
+        while cursor < inputs.len() && inputs[cursor].slot == slot as u32 {
+            cursor += 1;
+        }
+        *range = (start as u8, cursor as u8);
+    }
+    (inputs.into(), ranges)
+}
+
 /// The console's own primitive topology types.
 const RECTANGLES: i32 = 19;
 const QUADS: i32 = 32;
@@ -708,7 +725,8 @@ pub(crate) struct HostPipeline {
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
-    pub(crate) inputs: Vec<Input>,
+    pub(crate) inputs: Arc<[Input]>,
+    pub(crate) input_ranges: [(u8, u8); 32],
     /// How `RECTANGLES` (`TOPO(19)`) draws are completed on the host:
     /// geometry stage (`rect_list_gs`), zero-GS vertex expansion
     /// (`ExpandTriangles`), or CPU fallback (`None`).
@@ -1083,7 +1101,8 @@ impl HostPipeline {
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
-                inputs: Vec::new(),
+                inputs: Arc::from([]),
+                input_ranges: [(0, 0); 32],
                 rects: RectMode::None,
                 state: String::new(),
                 samples: 1,
@@ -1150,7 +1169,8 @@ impl HostPipeline {
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
-                inputs: Vec::new(),
+                inputs: Arc::from([]),
+                input_ranges: [(0, 0); 32],
                 rects: RectMode::None,
                 state: String::new(),
                 samples: g.samples.Count.max(1),
@@ -1285,6 +1305,7 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        let (inputs, input_ranges) = input_layout(if zero_gs_rect { Vec::new() } else { g.elements() });
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -1293,7 +1314,8 @@ impl HostPipeline {
             stages: bound,
             name: format!("{shaders:?}"),
             slots: if zero_gs_rect { 0 } else { g.slots() },
-            inputs: if zero_gs_rect { Vec::new() } else { g.elements() },
+            inputs,
+            input_ranges,
             rects: if zero_gs_rect {
                 RectMode::ExpandTriangles
             } else if rect_gs.is_some() {

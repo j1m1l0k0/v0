@@ -14,9 +14,8 @@
 //!
 //! Hidden, a present reads one atomic here. Shown, each of the title's
 //! frames at the host's present notes its time ([`frame`]), and four times a
-//! second the panel is made anew from counts kept elsewhere: atomics, the
-//! frame line's per-second figures ([`second`]) and the system's memory
-//! queries; no lock of the submission path is taken.
+//! second a worker makes and draws the panel from the recorded times, the
+//! frame line's figures ([`second`]), and the system's memory queries.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -43,6 +42,7 @@ pub fn toggle() {
     // is not shown after.
     let _sampler = sampler::lock();
     if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 2 == 0 {
+        sampler::clear();
         super::hide_corner();
     }
 }
@@ -75,6 +75,7 @@ pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
 }
 
 pub(crate) use sampler::frame;
+pub(super) use sampler::{drawn, off_present};
 
 /// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Uses
 /// `select_nth_unstable_by` for the mean duration of the slowest fraction.
@@ -115,10 +116,10 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
 
 mod sampler {
     use std::collections::VecDeque;
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
     use std::time::{Duration, Instant};
 
-    use super::super::{Band, Panel, Row, Span, Tone};
+    use super::super::{Band, CornerOutput, Panel, Place as OverlayPlace, Prepared, Row, Span, Tone, mark_shown, prepare_corner};
     use crate::hostmem::{Place, Pool};
     use super::{BUSY, COPIED, Ordering, PRESENTS, TOGGLES, toggles};
 
@@ -152,10 +153,155 @@ mod sampler {
         presents: VecDeque<(Instant, u64)>,
     }
 
+    impl Sampler {
+        fn new(toggles: u32, now: Instant) -> Self {
+            Self {
+                toggles,
+                last: now,
+                times: VecDeque::with_capacity(GRAPH + 1),
+                minute: VecDeque::new(),
+                minute_ms: 0.0,
+                refreshed: None,
+                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+            }
+        }
+
+        /// Copies into previously used buffers when the worker has returned them.
+        fn copy_from(&mut self, from: &Self) {
+            self.toggles = from.toggles;
+            self.last = from.last;
+            self.minute_ms = from.minute_ms;
+            self.refreshed = from.refreshed;
+            self.times.clone_from(&from.times);
+            self.minute.clone_from(&from.minute);
+            self.presents.clone_from(&from.presents);
+        }
+    }
+
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
 
     pub(super) fn lock() -> MutexGuard<'static, Option<Sampler>> {
         SAMPLER.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The latest work and last prepared upload for the current show of F9.
+    /// Rasterization, memory queries, and D3D12 allocation all run outside
+    /// this lock.
+    #[derive(Default)]
+    struct Work {
+        session: u32,
+        output: Option<CornerOutput>,
+        pending: Option<Sampler>,
+        spare: Option<Sampler>,
+        drawn: Option<Prepared>,
+        changed: bool,
+    }
+
+    static WORK: Mutex<Work> = Mutex::new(Work {
+        session: 0,
+        output: None,
+        pending: None,
+        spare: None,
+        drawn: None,
+        changed: false,
+    });
+    static WAKE: Condvar = Condvar::new();
+    static WORKER: OnceLock<bool> = OnceLock::new();
+
+    pub(in crate::overlay) fn off_present() -> bool {
+        WORKER.get().copied().unwrap_or(false)
+    }
+
+    fn start_worker() -> bool {
+        *WORKER.get_or_init(|| {
+            match std::thread::Builder::new().name("larp-perf-overlay".into()).spawn(draw_panels) {
+                Ok(_) => true,
+                Err(error) => {
+                    tracing::warn!(%error, "performance overlay: falling back to drawing on present");
+                    false
+                }
+            }
+        })
+    }
+
+    pub(in crate::overlay) fn drawn(output: CornerOutput) -> Option<Prepared> {
+        let mut work = WORK.lock().unwrap_or_else(|e| e.into_inner());
+        if work.session % 2 == 0 {
+            return None;
+        }
+        if work.output == Some(output) {
+            return work.drawn.clone();
+        }
+        work.output = Some(output);
+        let previous = work.drawn.take();
+        work.changed = true;
+        WAKE.notify_one();
+        drop(work);
+        drop(previous);
+        None
+    }
+
+    pub(super) fn clear() {
+        let previous = {
+            let mut work = WORK.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *work)
+        };
+        drop(previous);
+    }
+
+    fn stage(sampler: &Sampler) {
+        let mut work = WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let new_session = work.session != sampler.toggles;
+        work.session = sampler.toggles;
+        let mut figures = work.pending.take().or_else(|| work.spare.take())
+            .unwrap_or_else(|| Sampler::new(sampler.toggles, sampler.last));
+        figures.copy_from(sampler);
+        work.pending = Some(figures);
+        work.changed = true;
+        WAKE.notify_one();
+        drop(work);
+        if new_session {
+            mark_shown(OverlayPlace::Corner);
+        }
+    }
+
+    fn draw_panels() {
+        let mut panel = None;
+        loop {
+            let (session, output, figures) = {
+                let work = WORK.lock().unwrap_or_else(|e| e.into_inner());
+                let mut work = WAKE.wait_while(work, |work| !work.changed).unwrap_or_else(|e| e.into_inner());
+                work.changed = false;
+                (work.session, work.output, work.pending.take())
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(figures) = &figures {
+                    panel = Some((session, figures.panel()));
+                }
+                let (made_for, panel) = panel.as_ref()?;
+                if *made_for != session {
+                    return None;
+                }
+                prepare_corner(panel, output?)
+            }));
+            let ready = result.unwrap_or_else(|_| {
+                tracing::warn!("performance overlay: drawing panicked");
+                None
+            });
+            let previous = {
+                let mut work = WORK.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(figures) = figures
+                    && work.spare.is_none()
+                {
+                    work.spare = Some(figures);
+                }
+                match ready {
+                    Some(ready) if work.session == session && work.output == output => work.drawn.replace(ready),
+                    other => other,
+                }
+            };
+            drop(previous);
+        }
     }
 
     /// One of the title's frames reached the host's present (on either
@@ -171,15 +317,7 @@ mod sampler {
         }
         let now = Instant::now();
         if held.as_ref().is_none_or(|s| s.toggles != t) {
-            *held = Some(Sampler {
-                toggles: t,
-                last: now,
-                times: VecDeque::with_capacity(GRAPH + 1),
-                minute: VecDeque::new(),
-                minute_ms: 0.0,
-                refreshed: None,
-                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
-            });
+            *held = Some(Sampler::new(t, now));
         }
         let s = held.as_mut().expect("made above");
         if s.refreshed.is_some() {
@@ -203,7 +341,11 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        super::super::show_in_corner(s.panel());
+        if start_worker() {
+            stage(s);
+        } else {
+            super::super::show_in_corner(s.panel());
+        }
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
