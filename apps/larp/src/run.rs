@@ -119,6 +119,43 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // On-screen button prompts (PC keyboard key caps, PlayStation, or stock Xbox):
+    //   LARP_PROMPTS env var overrides; otherwise `Prompts` in `bindings.ini`
+    //   (`auto` selects PC keyboard key caps whenever `bindings.ini` is active).
+    {
+        use larp_game::prompts::Style;
+        use larp_hle::modules::gameinput::mnk::{self, PromptMode};
+        let env_style = std::env::var("LARP_PROMPTS")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase());
+        let style = match env_style.as_deref() {
+            Some("xbox") => None,
+            Some("playstation" | "ps" | "dualsense") => Some(Style::PlayStation),
+            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(Style::KeyCaps),
+            _ => match (mnk::enabled(), mnk::prompt_mode()) {
+                (true, PromptMode::Auto | PromptMode::Keys) => Some(Style::KeyCaps),
+                (true, PromptMode::PlayStation) => Some(Style::PlayStation),
+                (true, PromptMode::Xbox) => None,
+                (false, _) => None,
+            },
+        };
+        if let Some(style) = style {
+            let label = match style {
+                Style::PlayStation => "PlayStation symbols",
+                Style::KeyCaps => "Keyboard key caps",
+            };
+            if style == Style::KeyCaps && mnk::enabled() {
+                larp_game::prompts::use_bound_keys(mnk::bound_keys());
+            }
+            if let Some(b) = larp_game::identify(&hash) {
+                // SAFETY: image is mapped and no title threads run yet.
+                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
+                    Ok(()) => println!("prompts        {label}: hook placed"),
+                    Err(refused) => println!("prompts        {label}: {refused}"),
+                }
+            }
+        }
+    }
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
@@ -142,6 +179,8 @@ pub fn run(
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::mouselook::install_for(&hash, image.base());
+    larp_hle::vehicle::install_for(&hash, image.base());
+    larp_hle::native_actions::install_for(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());

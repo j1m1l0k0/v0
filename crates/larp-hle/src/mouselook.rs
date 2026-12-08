@@ -54,14 +54,21 @@ const DEFAULT_SENS: f32 = 0.0015;
 /// Counts older than this when the look runs again are dropped: the
 /// cameras did not run (a map, a cut-scene), and the camera must not jump.
 const STALE_US: u64 = 100_000;
+/// If `look_pull` has not run for this long while captured in-world, the title
+/// has locked the gameplay camera (e.g. hotwiring, lockpicking, fishing).
+const MINIGAME_LOCK_US: u64 = 250_000;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
+static RIGHT_STICK_OVERRIDE: AtomicBool = AtomicBool::new(false);
+static STICK_ROUTED: AtomicBool = AtomicBool::new(false);
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
+static STICK_DX: AtomicI32 = AtomicI32::new(0);
+static STICK_DY: AtomicI32 = AtomicI32::new(0);
 /// When the look last ran (µs since start), and the block and counts it
 /// took: a second camera blending in within 1.5 ms gets the same counts.
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
@@ -76,7 +83,7 @@ thread_local! {
 
 fn now_us() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
 }
 
 fn ptr_ok(at: u64) -> bool {
@@ -199,7 +206,11 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
 fn take_delta(block: usize) -> (i32, i32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    if !CAPTURED.load(Ordering::Relaxed) || radial_wheel_active() || now.saturating_sub(last) > STALE_US {
+    if !CAPTURED.load(Ordering::Relaxed)
+        || RIGHT_STICK_OVERRIDE.load(Ordering::Relaxed)
+        || radial_wheel_active()
+        || now.saturating_sub(last) > STALE_US
+    {
         RAW_DX.store(0, Ordering::Relaxed);
         RAW_DY.store(0, Ordering::Relaxed);
         return (0, 0);
@@ -213,6 +224,85 @@ fn take_delta(block: usize) -> (i32, i32) {
     let dy = RAW_DY.swap(0, Ordering::AcqRel);
     *latch = (block, now, dx, dy);
     (dx, dy)
+}
+
+/// Temporarily yields 1:1 mouse camera look to the analog right stick
+/// (e.g. while holding `RightStickMouse` for carjacking/lockpicking/fishing).
+pub(crate) fn set_right_stick_override(on: bool) {
+    if RIGHT_STICK_OVERRIDE.swap(on, Ordering::Relaxed) != on {
+        clear_motion();
+    }
+}
+
+/// Routes raw `WM_INPUT` mouse deltas to the positional right stick (Weapon Wheel,
+/// `Alt` RightStickMouse, or locked-camera minigames) instead of 1:1 camera look.
+pub(crate) fn set_stick_routed(on: bool) {
+    if STICK_ROUTED.swap(on, Ordering::Relaxed) != on {
+        clear_motion();
+    }
+}
+
+/// Returns and clears raw mouse deltas accumulated while [`set_stick_routed`] is active.
+pub(crate) fn take_stick_delta() -> [i32; 2] {
+    [
+        STICK_DX.swap(0, Ordering::AcqRel),
+        STICK_DY.swap(0, Ordering::AcqRel),
+    ]
+}
+
+/// True when the gameplay look camera (`look_pull`) has gone idle while the mouse
+/// is captured in-world, indicating a locked-camera minigame (hotwiring, lockpicking, fishing).
+pub(crate) fn camera_locked_for_minigame() -> bool {
+    if !installed() || !CAPTURED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let last = LAST_LOOK_US.load(Ordering::Relaxed);
+    last != 0 && now_us().saturating_sub(last) >= MINIGAME_LOCK_US
+}
+
+/// Discards accumulated raw mouse counts so camera transitions do not jump.
+pub(crate) fn clear_motion() {
+    RAW_DX.store(0, Ordering::Relaxed);
+    RAW_DY.store(0, Ordering::Relaxed);
+    STICK_DX.store(0, Ordering::Relaxed);
+    STICK_DY.store(0, Ordering::Relaxed);
+}
+
+/// Returns the current live 1:1 `AimSensitivity` (radians per mouse count).
+pub(crate) fn sensitivity() -> f32 {
+    let bits = SENS_BITS.load(Ordering::Relaxed);
+    if bits == 0 { DEFAULT_SENS } else { f32::from_bits(bits) }
+}
+
+/// Sets the live 1:1 `AimSensitivity` (clamped to `0.00005..=0.05` rad/count).
+pub(crate) fn set_sensitivity(rad: f32) -> f32 {
+    let clamped = if rad.is_finite() { rad } else { DEFAULT_SENS }.clamp(0.00005, 0.05);
+    SENS_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    clamped
+}
+
+/// Updates live vertical look inversion (`InvertY`).
+pub(crate) fn set_invert_y(on: bool) {
+    INVERT_Y.store(on, Ordering::Relaxed);
+}
+
+/// Scales the live 1:1 `AimSensitivity` multiplier by `factor` (clamped to
+/// `0.00005..=0.05` radians/count) and returns the new value.
+pub(crate) fn adjust_sensitivity(factor: f32) -> f32 {
+    let mut cur = SENS_BITS.load(Ordering::Relaxed);
+    loop {
+        let base = if cur == 0 { DEFAULT_SENS } else { f32::from_bits(cur) };
+        let next = (base * factor).clamp(0.00005, 0.05);
+        match SENS_BITS.compare_exchange_weak(
+            cur,
+            next.to_bits(),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(observed) => cur = observed,
+        }
+    }
 }
 
 /// Whether the mouse is captured for the look now.
@@ -231,6 +321,8 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
     if !on {
         RAW_DX.store(0, Ordering::Relaxed);
         RAW_DY.store(0, Ordering::Relaxed);
+        STICK_DX.store(0, Ordering::Relaxed);
+        STICK_DY.store(0, Ordering::Relaxed);
         if was {
             // SAFETY: releases the clip.
             unsafe { ClipCursor(std::ptr::null()) };
@@ -307,8 +399,16 @@ fn raw_input(lparam: isize) {
     let mouse = unsafe { &raw.data.mouse };
     // Relative motion only (a tablet's absolute positions are left out).
     if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
-        RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
-        RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+        if mouse.lLastX != 0 || mouse.lLastY != 0 {
+            crate::vehicle::note_mouse_motion();
+        }
+        if STICK_ROUTED.load(Ordering::Relaxed) {
+            STICK_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
+            STICK_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+        } else {
+            RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
+            RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+        }
     }
 }
 
@@ -961,7 +1061,51 @@ fn consider(best: &mut Option<(f32, Hover)>, area: f32, hover: Hover) {
     }
 }
 
-unsafe fn hovered_list_item(base: usize, root: u64, px: f32, py: f32, depth: usize) -> Option<(i32, f32)> {
+/// Highlight background vtable present as a direct child of selectable Pause and
+/// Settings list rows on build `1.0.2.1` (Settings group headers and separators
+/// omit it; focusing a header snaps list selection back to item 0).
+const ROW_HIGHLIGHT_VTABLE: u64 = 0x061a_0f90;
+
+/// Whether `r` lies entirely inside `clip` (with a 2 px tolerance); no clip = yes.
+/// Prevents hovering a partially scrolled row at a list's edge from causing the
+/// game to auto-scroll and oscillate between two rows under a still cursor.
+fn rect_inside(r: [f32; 4], clip: Option<[f32; 4]>) -> bool {
+    let Some([cx, cy, cw, ch]) = clip else { return true };
+    let [x, y, w, h] = r;
+    const SLACK: f32 = 2.0;
+    x >= cx - SLACK && y >= cy - SLACK && x + w <= cx + cw + SLACK && y + h <= cy + ch + SLACK
+}
+
+unsafe fn row_has_highlight(base: usize, row: u64) -> bool {
+    if !ptr_ok(row) {
+        return false;
+    }
+    let target = (base as u64).wrapping_add(ROW_HIGHLIGHT_VTABLE);
+    // SAFETY: live widget checked with `ptr_ok`; child count/array at +0x16c/+0x170.
+    unsafe {
+        let count = ((row + 0x16c) as *const i32).read_unaligned();
+        let children = ((row + 0x170) as *const u64).read_unaligned();
+        if !(1..=64).contains(&count) || !ptr_ok(children) {
+            return false;
+        }
+        for i in 0..count as usize {
+            let child = ((children + (i * 8) as u64) as *const u64).read_unaligned();
+            if ptr_ok(child) && (child as *const u64).read_unaligned() == target {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+unsafe fn hovered_list_item(
+    base: usize,
+    root: u64,
+    px: f32,
+    py: f32,
+    depth: usize,
+    clip: Option<[f32; 4]>,
+) -> Option<(i32, f32)> {
     // SAFETY: live widgets; the prologues checked.
     unsafe {
         if depth > 5 || !widget_visible(root) {
@@ -975,19 +1119,29 @@ unsafe fn hovered_list_item(base: usize, root: u64, px: f32, py: f32, depth: usi
         let dyn_list: unsafe extern "C" fn(u64) -> u64 = std::mem::transmute(base + FWUI_DYN_LIST_WIDGET);
         let item_id0: unsafe extern "C" fn(u64, i32) -> i32 = std::mem::transmute(base + FWUI_LIST_ITEM_ID0);
         let is_list = dyn_list(root) != 0;
+        // Only filter out non-highlight rows (Settings headers/separators) when the
+        // list actually uses the selectable highlight child vtable; other lists keep
+        // normal fallback hover behavior.
+        let filter_highlight = is_list
+            && (0..count as usize).any(|i| {
+                let c = ((children + (i * 8) as u64) as *const u64).read_unaligned();
+                widget_visible(c) && row_has_highlight(base, c)
+            });
         let mut best: Option<(i32, f32)> = None;
         for i in 0..count as usize {
             let child = ((children + (i * 8) as u64) as *const u64).read_unaligned();
             if !widget_visible(child) {
                 continue;
             }
-            if let Some((id, area)) = hovered_list_item(base, child, px, py, depth + 1)
+            if let Some((id, area)) = hovered_list_item(base, child, px, py, depth + 1, clip)
                 && best.is_none_or(|(_, a)| area < a)
             {
                 best = Some((id, area));
             }
             if is_list
+                && (!filter_highlight || row_has_highlight(base, child))
                 && let Some(bounds) = widget_bounds(base, child)
+                && rect_inside(bounds, clip)
                 && let Some(area) = rect_area_at(bounds, px, py)
                 && best.is_none_or(|(_, a)| area < a)
             {
@@ -1043,7 +1197,8 @@ unsafe fn walk_focus(
                     continue;
                 }
                 if ((child + list_at) as *const u32).read_unaligned() != 0 {
-                    if let Some((id0, area)) = hovered_list_item(base, w, px, py, 0) {
+                    let clip = widget_bounds(base, w);
+                    if let Some((id0, area)) = hovered_list_item(base, w, px, py, 0, clip) {
                         consider(best, area, Hover::ListItem { mgr, root, list: child, list_widget: w, id0 });
                     }
                 } else if sub == 0
@@ -1056,7 +1211,7 @@ unsafe fn walk_focus(
         } else if ((node + list_at) as *const u32).read_unaligned() != 0
             && focusable(node) != 0
             && let Some(w) = widget_from_holder(((node + 0x30) as *const u64).read_unaligned())
-            && let Some((id0, area)) = hovered_list_item(base, w, px, py, 0)
+            && let Some((id0, area)) = hovered_list_item(base, w, px, py, 0, widget_bounds(base, w))
         {
             consider(best, area, Hover::ListItem { mgr, root, list: node, list_widget: w, id0 });
         }
@@ -1219,5 +1374,20 @@ unsafe fn install_menus(base: usize) {
             Ok(()) => tracing::info!("menu mouse: hover-to-select on the title's menus hooked"),
             Err(e) => tracing::warn!("menu mouse: no hover-to-select ({e})"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rect_inside;
+
+    #[test]
+    fn rect_inside_clips_partially_scrolled_rows_with_slack() {
+        let clip = Some([100.0, 200.0, 400.0, 300.0]);
+        assert!(rect_inside([100.0, 200.0, 400.0, 40.0], clip));
+        assert!(rect_inside([99.0, 198.5, 401.5, 40.0], clip)); // within 2 px slack
+        assert!(!rect_inside([100.0, 190.0, 400.0, 40.0], clip)); // clipped at top edge
+        assert!(!rect_inside([100.0, 470.0, 400.0, 40.0], clip)); // clipped at bottom edge
+        assert!(rect_inside([100.0, 190.0, 400.0, 40.0], None));
     }
 }

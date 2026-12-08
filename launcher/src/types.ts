@@ -3,6 +3,8 @@ export type Tab = 'Play' | 'Settings' | 'Runtimes' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
+export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
+export type AutoCenterMode = 'auto' | 'off' | 'on'
 export type LogFilter = 'all' | 'game' | 'shaders'
 export type PresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk' | 'ink'
 export type BackendPresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk'
@@ -152,6 +154,11 @@ export interface Bindings {
   aimSensitivity: number
   invertY: boolean
   menuMouse: boolean
+  prompts: PromptStyle
+  keyboardDriving: boolean
+  vehicleAutoCenter: AutoCenterMode
+  nativeActions: boolean
+  wheelWeaponSwitch: boolean
   sprintMode: SprintMode
   keys: Record<string, string[]>
 }

@@ -33,6 +33,9 @@ pub enum UiMode {
 
 /// Drag past this (squared pixels) before the map pans.
 const DRAG_THRESHOLD_SQ: i32 = 16;
+/// Client-pixel motion squared required on the open map before mouse takes over the map cursor
+/// (ignores stationary/synthetic `WM_MOUSEMOVE` messages when a gamepad user opens the map).
+const MAP_CURSOR_ACTIVATE_SQ: i32 = 4;
 /// How long a click's button is pressed.
 const PULSE: Duration = Duration::from_millis(80);
 /// A wheel notch on a menu: pressed this long, then let go this long.
@@ -96,6 +99,20 @@ fn clear_map_inputs() {
     *lock(&DRAG) = None;
 }
 
+/// Real host gamepad input arrived: yield the map cursor back to the controller
+/// immediately so a resting Windows cursor never blocks gamepad map navigation.
+pub(crate) fn on_pad_activity() {
+    let was_cursor = MAP_CURSOR_ACTIVE.swap(false, Ordering::Relaxed);
+    let had_wheel = ZOOM_WHEEL.swap(0, Ordering::Relaxed) != 0;
+    if !was_cursor && !had_wheel {
+        return;
+    }
+    let mut ui = lock(&UI);
+    let mode = ui.mode;
+    *ui = Ui { mode, ..Default::default() };
+    *lock(&DRAG) = None;
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Held {
     down: bool,
@@ -135,6 +152,7 @@ impl Held {
 #[derive(Debug, Default)]
 struct Ui {
     mode: UiMode,
+    last_xy: Option<(i32, i32)>,
     lmb: Held,
     mmb: Held,
     rmb: bool,
@@ -150,6 +168,7 @@ struct Ui {
 
 static UI: Mutex<Ui> = Mutex::new(Ui {
     mode: UiMode::None,
+    last_xy: None,
     lmb: Held { down: false, origin: (0, 0), last: (0, 0), origin_norm: [0.5; 2], last_norm: [0.5; 2], dragged: false },
     mmb: Held { down: false, origin: (0, 0), last: (0, 0), origin_norm: [0.5; 2], last_norm: [0.5; 2], dragged: false },
     rmb: false,
@@ -163,6 +182,24 @@ static UI: Mutex<Ui> = Mutex::new(Ui {
 });
 
 impl Ui {
+    fn note_move_xy(&mut self, x: i32, y: i32) -> bool {
+        match self.last_xy {
+            None => {
+                self.last_xy = Some((x, y));
+                false
+            }
+            Some((lx, ly)) => {
+                let (dx, dy) = (x - lx, y - ly);
+                if dx * dx + dy * dy >= MAP_CURSOR_ACTIVATE_SQ {
+                    self.last_xy = Some((x, y));
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
     fn pulse(&mut self, button: u32) {
         self.pulses.retain(|(b, _)| *b != button);
         self.pulses.push((button, Instant::now()));
@@ -215,10 +252,15 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
     let map = mode == UiMode::Map;
     match message {
         wm::WM_MOUSEMOVE => {
-            if size.is_some() {
-                place(norm);
-            }
             if map {
+                let already_active = map_cursor_active();
+                let moved_enough = ui.note_move_xy(at.0, at.1);
+                if !already_active && !moved_enough && !ui.lmb.down && !ui.mmb.down {
+                    return false;
+                }
+                if size.is_some() {
+                    place(norm);
+                }
                 set_map_cursor_active(true);
                 let step = ui.lmb.moved(at, norm).or_else(|| ui.mmb.moved(at, norm));
                 if let Some(((dx, dy), prev)) = step {
@@ -232,12 +274,15 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
                         None => *drag = Some(DragStep { prev_norm: prev, cur_norm: norm, dx_px: dx, dy_px: dy }),
                     }
                 }
+            } else if size.is_some() {
+                place(norm);
             }
         }
         wm::WM_LBUTTONDOWN => {
             place(norm);
             ui.lmb.press(at, norm);
             if map {
+                ui.last_xy = Some(at);
                 set_map_cursor_active(true);
             } else {
                 ui.pulse(A);
@@ -251,6 +296,7 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
         }
         wm::WM_MBUTTONDOWN if map => {
             place(norm);
+            ui.last_xy = Some(at);
             set_map_cursor_active(true);
             ui.mmb.press(at, norm);
         }
@@ -362,4 +408,24 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
         }
     }
     pad
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stationary_mouse_does_not_steal_map_cursor_and_pad_yields_it_back() {
+        let mut ui = Ui::default();
+        assert!(!ui.note_move_xy(500, 300));
+        assert!(!ui.note_move_xy(500, 300));
+        assert!(!ui.note_move_xy(501, 300));
+        assert!(ui.note_move_xy(503, 300));
+
+        set_map_cursor_active(true);
+        ZOOM_WHEEL.store(120, Ordering::Relaxed);
+        on_pad_activity();
+        assert!(!map_cursor_active());
+        assert_eq!(ZOOM_WHEEL.load(Ordering::Relaxed), 0);
+    }
 }

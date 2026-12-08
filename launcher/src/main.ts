@@ -7,6 +7,7 @@ import {
   advancedGroup,
   advancedGroups,
   advancedOverrideFields,
+  autoCenterOptions,
   friendlyDescriptions,
   gameTabLaunchFields,
   gameTabPathKeys,
@@ -17,6 +18,7 @@ import {
   launchFields,
   pathFields,
   postfxFields,
+  promptStyleOptions,
   runtimeHighlights,
   segmentedTitleControls,
   settingsTabs,
@@ -41,6 +43,7 @@ import {
   THEME_TOKENS,
 } from './palette'
 import type {
+  AutoCenterMode,
   Bindings,
   BindingsPayload,
   Bootstrap,
@@ -57,6 +60,7 @@ import type {
   PresetId,
   ProcessKind,
   ProcessStatus,
+  PromptStyle,
   RuntimeProgress,
   SettingsTab,
   ShaderStats,
@@ -83,6 +87,8 @@ const TITLE_CASE: Values = {
   windowed: 'Windowed',
   dlss: 'DLSS',
   fsr: 'FSR',
+  rcas: 'RCAS',
+  cas: 'CAS',
   off: 'Off',
   on: 'On',
   boost: 'Boost',
@@ -294,6 +300,15 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
     if (up === 'off' || up === 'fsr') {
       return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto.' }
+    }
+  }
+  if (key === 'upscaler_sharpener') {
+    if (up === 'off' || up === 'fsr') {
+      return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto (FSR uses built-in RCAS).' }
+    }
+    const sharp = settingValue('upscaler_sharpening')
+    if (sharp === 'off') {
+      return { disabled: true, offHint: 'Turn on Upscaler Sharpening above to choose RCAS or CAS.' }
     }
   }
   if (key === 'frame_generator') {
@@ -696,8 +711,8 @@ function formatSliderReadout(
   val: string,
 ): { text: string; isDefault: boolean; index: number; min: number; max: number; pct: number } {
   if (key === 'upscaler_sharpening') {
-    const steps = ['default', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']
-    if (val === 'default') return { text: 'Auto', isDefault: true, index: 0, min: 0, max: 10, pct: 0 }
+    const steps = ['off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']
+    if (val === 'default') return { text: 'Auto (0.2)', isDefault: true, index: 2, min: 0, max: 10, pct: 20 }
     if (val === 'off') return { text: 'Off', isDefault: false, index: 0, min: 0, max: 10, pct: 0 }
     const idx = Math.max(0, steps.indexOf(val))
     const numeric = Number.parseFloat(val)
@@ -1425,6 +1440,7 @@ function formatKeyLabel(token: string): string {
     Mouse5: 'MB5',
     WheelUp: 'Wheel ↑',
     WheelDown: 'Wheel ↓',
+    CapsLock: 'Caps',
     Backspace: 'Bksp',
     Left: '←',
     Up: '↑',
@@ -1483,6 +1499,7 @@ function domKeyToToken(event: KeyboardEvent): string | null {
     ControlRight: 'Ctrl',
     AltLeft: 'Alt',
     AltRight: 'Alt',
+    CapsLock: 'CapsLock',
     Space: 'Space',
     ArrowLeft: 'Left',
     ArrowUp: 'Up',
@@ -1491,12 +1508,10 @@ function domKeyToToken(event: KeyboardEvent): string | null {
   }
   if (named[code]) return named[code]
   if (/^F([1-9]|1[0-2])$/.test(code)) {
-    const n = Number.parseInt(code.slice(1), 10)
-    return '0x' + (0x6f + n).toString(16).toUpperCase().padStart(2, '0')
+    return code
   }
   if (/^Numpad([0-9])$/.test(code)) {
-    const n = Number.parseInt(code.slice(6), 10)
-    return '0x' + (0x60 + n).toString(16).toUpperCase().padStart(2, '0')
+    return 'Num' + code.slice(6)
   }
   const extraVk: Record<string, number> = {
     CapsLock: 0x14,
@@ -1736,7 +1751,7 @@ function renderKeybindsTab(): string {
             <summary>
               <span class="card-head-left">
                 <span class="card-title">${esc(group.title)}</span>
-                <span class="card-subtitle">Optional keyboard camera controls · unbound by default</span>
+                <span class="card-subtitle">Hold Alt + mouse or use I/J/K/L for 360° minigames (hotwiring, lockpicking, fishing)</span>
               </span>
               <span class="chevron">${icons.chevron}</span>
             </summary>
@@ -1761,6 +1776,13 @@ function renderKeybindsTab(): string {
       <button type="button" class="btn sm ghost" data-action="reload-bindings" title="Reload bindings.ini from disk">
         ${icons.refresh}<span>Reload</span>
       </button>
+    </div>
+
+    <div class="callout">
+      <div class="callout-body">
+        <span class="callout-icon">${icons.info}</span>
+        <span class="callout-text"><strong>In-game preset: Classic.</strong> Make sure GTA VI's in-game controller scheme (<strong>Pause → Settings → Controls</strong>) is set to <strong>Classic</strong> so <strong>Shift</strong> sprints, <strong>Ctrl</strong> crouches, <strong>Space</strong> jumps, and PC key prompts match your bindings.</span>
+      </div>
     </div>
 
     <div class="adv-section">
@@ -1837,8 +1859,77 @@ function renderKeybindsTab(): string {
 
         <div class="setting-row">
           <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">On-Screen Button Prompts</span></div>
+            <p class="setting-desc">Shows PC keyboard key caps matching your bindings.ini, PlayStation symbols, or Xbox icons (applies on next launch).</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="segmented" role="radiogroup" aria-label="Button Prompts">${promptStyleOptions
+              .map(
+                opt =>
+                  `<button type="button" class="seg-btn" data-kb-prompts="${esc(opt.value)}" aria-pressed="${b.prompts === opt.value}">${esc(opt.label)}</button>`,
+              )
+              .join('')}</div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">Native PC Actions</span></div>
+            <p class="setting-desc">Hooks GTA VI's native control system for H headlights, G quick-throw, X shoulder swap, Ctrl dive, RMB drive-by aim, and 0 ms minigame detection.</p>
+          </div>
+          <div class="setting-control-cell">
+            <label class="switch">
+              <input type="checkbox" data-kb-bool="nativeActions"${b.nativeActions ? ' checked' : ''}>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">Scroll-Wheel Weapon Switch</span></div>
+            <p class="setting-desc">Scroll wheel cycles weapons on foot and items inside the Weapon Wheel (Map zoom and Menus unaffected).</p>
+          </div>
+          <div class="setting-control-cell">
+            <label class="switch">
+              <input type="checkbox" data-kb-bool="wheelWeaponSwitch"${b.wheelWeaponSwitch ? ' checked' : ''}>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">Per-Seat Keyboard Driving &amp; Aircraft</span></div>
+            <p class="setting-desc">W/S gas &amp; brake, Space handbrake (cars) / boat jump (boats) / Auto Drive (Cinematic), Q/E aircraft yaw. F5 toggles off live.</p>
+          </div>
+          <div class="setting-control-cell">
+            <label class="switch">
+              <input type="checkbox" data-kb-bool="keyboardDriving"${b.keyboardDriving ? ' checked' : ''}>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">Vehicle Camera Auto-Center</span></div>
+            <p class="setting-desc">Auto holds the camera free for 1.5s after mouse motion (GTA V PC feel). F8 cycles live in-game.</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="segmented" role="radiogroup" aria-label="Vehicle Camera Auto-Center">${autoCenterOptions
+              .map(
+                opt =>
+                  `<button type="button" class="seg-btn" data-kb-autocenter="${esc(opt.value)}" aria-pressed="${b.vehicleAutoCenter === opt.value}">${esc(opt.label)}</button>`,
+              )
+              .join('')}</div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
             <div class="setting-label-row"><span class="setting-label">Sprint Mode</span></div>
-            <p class="setting-desc">How holding the Sprint key triggers sprinting while moving (Click LS, Hold LS, Tap A, or Hold A).</p>
+            <p class="setting-desc">Only used if you bind an extra Auto-Sprint key (Shift already sprints on Classic via A).</p>
           </div>
           <div class="setting-control-cell">
             <div class="segmented" role="radiogroup" aria-label="Sprint Mode">${sprintModeOptions
@@ -3327,6 +3418,16 @@ function wireEvents(): void {
         drawSettingsTabContent()
         void persistBindings('Sprint mode saved')
         return
+      } else if (button.dataset.kbPrompts && bindingsState) {
+        bindingsState.prompts = button.dataset.kbPrompts as PromptStyle
+        drawSettingsTabContent()
+        void persistBindings('Button prompts saved')
+        return
+      } else if (button.dataset.kbAutocenter && bindingsState) {
+        bindingsState.vehicleAutoCenter = button.dataset.kbAutocenter as AutoCenterMode
+        drawSettingsTabContent()
+        void persistBindings('Vehicle auto-center saved')
+        return
       } else if (button.dataset.jumpSettings) {
         capturingBind = null
         settingsTab = button.dataset.jumpSettings as SettingsTab
@@ -3403,7 +3504,13 @@ function wireEvents(): void {
     } else if (target.dataset.option) {
       handleLaunchInput(target, target.dataset.option as keyof LaunchOptions)
     } else if (target.dataset.kbBool && bindingsState) {
-      const key = target.dataset.kbBool as 'nativeAim' | 'invertY' | 'menuMouse'
+      const key = target.dataset.kbBool as
+        | 'nativeAim'
+        | 'invertY'
+        | 'menuMouse'
+        | 'keyboardDriving'
+        | 'nativeActions'
+        | 'wheelWeaponSwitch'
       bindingsState[key] = (target as HTMLInputElement).checked
       void persistBindings('Saved')
     } else if (target.dataset.kbNum && bindingsState) {
@@ -3446,7 +3553,7 @@ function wireEvents(): void {
       const key = target.dataset.slider
       const idx = Number.parseInt(target.value, 10)
       if (key === 'upscaler_sharpening') {
-        const steps = ['default', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']
+        const steps = ['off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']
         saveTitleSetting(key, steps[idx] ?? 'default', undefined, 180)
         syncSliderInPlace(key)
       } else if (key === 'gamma') {
@@ -3471,7 +3578,13 @@ function wireEvents(): void {
       const isCore = CORE_TOKEN_KEYS.includes(key as (typeof CORE_TOKEN_KEYS)[number])
       applyTokenColorChange(key, target.value, isCore)
     } else if (target.dataset.kbBool && bindingsState) {
-      const key = target.dataset.kbBool as 'nativeAim' | 'invertY' | 'menuMouse'
+      const key = target.dataset.kbBool as
+        | 'nativeAim'
+        | 'invertY'
+        | 'menuMouse'
+        | 'keyboardDriving'
+        | 'nativeActions'
+        | 'wheelWeaponSwitch'
       bindingsState[key] = (target as HTMLInputElement).checked
       void persistBindings('Saved')
     } else if (target.dataset.kbNum && bindingsState) {

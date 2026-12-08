@@ -220,36 +220,68 @@ export interface KeybindGroupMeta {
 }
 
 export const sprintModeOptions: SegmentedOption[] = [
-  { value: 'click', label: 'Click' },
-  { value: 'hold', label: 'Hold LS' },
   { value: 'tap', label: 'Tap A' },
   { value: 'holda', label: 'Hold A' },
+  { value: 'click', label: 'Click LS' },
+  { value: 'hold', label: 'Hold LS' },
+]
+
+export const promptStyleOptions: SegmentedOption[] = [
+  { value: 'auto', label: 'Auto (PC)' },
+  { value: 'keys', label: 'PC Keys' },
+  { value: 'xbox', label: 'Xbox' },
+  { value: 'playstation', label: 'PlayStation' },
+]
+
+export const autoCenterOptions: SegmentedOption[] = [
+  { value: 'auto', label: 'Auto (1.5s)' },
+  { value: 'off', label: 'Off' },
+  { value: 'on', label: 'Stock' },
 ]
 
 export const keybindGroups: KeybindGroupMeta[] = [
   {
+    title: 'Native PC Actions',
+    actions: [
+      { key: 'Headlights', label: 'Headlights', pad: 'Native', description: 'Toggles vehicle headlights without ducking (H by default).' },
+      { key: 'QuickThrow', label: 'Quick Throw / Detonate', pad: 'Native', description: 'Throws equipped throwable while aiming and detonates explosives (G by default).' },
+      { key: 'SwitchShoulder', label: 'Swap Camera Shoulder', pad: 'Native', description: 'Swaps left/right aiming shoulder without jumping (X by default).' },
+      { key: 'Dive', label: 'Dive Underwater', pad: 'Native', description: 'Dives underwater while swimming (Ctrl by default).' },
+      { key: 'VehicleAim', label: 'Drive-By Aim', pad: 'Native', description: 'Aims from cars and boats without braking or opening the Weapon Wheel (RMB by default).' },
+      { key: 'Focus', label: 'Focus / Special Ability', pad: 'LS+RS', description: 'Single-button Focus / Special trigger (CapsLock or Mouse4 by default).' },
+    ],
+  },
+  {
+    title: 'Vehicles & Aircraft',
+    actions: [
+      { key: 'Handbrake', label: 'Handbrake', pad: 'Car A', description: 'Car handbrake while driving; Space stays Jump on foot and boats.' },
+      { key: 'AircraftYawLeft', label: 'Aircraft Yaw Left', pad: 'Air X', description: 'Rudder yaw left while flying planes, helicopters, or blimps (Q by default).' },
+      { key: 'AircraftYawRight', label: 'Aircraft Yaw Right', pad: 'Air B', description: 'Rudder yaw right while flying planes, helicopters, or blimps (E by default).' },
+    ],
+  },
+  {
     title: 'Movement & Sprint',
     actions: [
-      { key: 'MoveUp', label: 'Move Forward', pad: 'LS Up', description: 'Walk, run, or steer forward.' },
-      { key: 'MoveDown', label: 'Move Backward', pad: 'LS Down', description: 'Walk or move backward.' },
-      { key: 'MoveLeft', label: 'Move Left', pad: 'LS Left', description: 'Strafe or steer left.' },
-      { key: 'MoveRight', label: 'Move Right', pad: 'LS Right', description: 'Strafe or steer right.' },
-      { key: 'Sprint', label: 'Sprint', pad: 'Sprint', description: 'Held while moving using the Sprint Mode above.' },
+      { key: 'MoveUp', label: 'Move Forward / Accelerate', pad: 'LS Up', description: 'Walk, run, or accelerate vehicles forward.' },
+      { key: 'MoveDown', label: 'Move Backward / Brake', pad: 'LS Down', description: 'Walk backward or brake/reverse vehicles.' },
+      { key: 'MoveLeft', label: 'Move Left / Steer Left', pad: 'LS Left', description: 'Strafe or steer left.' },
+      { key: 'MoveRight', label: 'Move Right / Steer Right', pad: 'LS Right', description: 'Strafe or steer right.' },
+      { key: 'Sprint', label: 'Auto-Sprint Key (Optional)', pad: 'Sprint', description: 'Optional extra auto-sprint key (Shift already sprints via A on Classic scheme).' },
     ],
   },
   {
     title: 'Combat & Actions',
     actions: [
-      { key: 'RT', label: 'Fire / Accelerate', pad: 'RT', description: 'Primary trigger (shoot on foot, gas in vehicles).' },
-      { key: 'LT', label: 'Aim / Brake & Reverse', pad: 'LT', description: 'Left trigger (aim on foot, brake/reverse in vehicles).' },
-      { key: 'A', label: 'Confirm / Sprint Tap', pad: 'A', description: 'Accept in menus, sprint tap, or alternate action.' },
+      { key: 'RT', label: 'Fire / Attack', pad: 'RT', description: 'Primary trigger (shoot on foot, fire in vehicles).' },
+      { key: 'LT', label: 'Aim / Brake', pad: 'LT', description: 'Left trigger (aim on foot, cinematic speed down).' },
+      { key: 'A', label: 'Run / Sprint / Confirm', pad: 'A', description: 'Hold Shift to run/sprint on Classic scheme; Enter confirms menus.' },
       { key: 'B', label: 'Reload / Cancel / Melee', pad: 'B', description: 'Reload weapon, melee, or go back in menus.' },
-      { key: 'X', label: 'Jump / Climb', pad: 'X', description: 'Jump, vault, or climb.' },
-      { key: 'Y', label: 'Enter / Exit Vehicle', pad: 'Y', description: 'Enter or exit vehicles and interact.' },
-      { key: 'LB', label: 'Weapon Wheel / Drive-By', pad: 'LB', description: 'Hold for weapon wheel or fire from vehicles.' },
-      { key: 'RB', label: 'Cover / Handbrake', pad: 'RB', description: 'Take cover on foot or handbrake in vehicles.' },
-      { key: 'LS', label: 'Crouch / Stealth / Horn', pad: 'LS', description: 'Left stick click (stealth mode or vehicle horn).' },
-      { key: 'RS', label: 'Look Behind / Special', pad: 'RS', description: 'Right stick click (look behind or special ability).' },
+      { key: 'X', label: 'Jump / Climb / Boat Jump', pad: 'X', description: 'Jump, climb, boat jump, or Cinematic Auto Drive.' },
+      { key: 'Y', label: 'Enter / Exit Vehicle', pad: 'Y', description: 'Enter, hijack, or exit vehicles.' },
+      { key: 'LB', label: 'Weapon Wheel', pad: 'LB', description: 'Hold Tab for Weapon Wheel (mouse selects; scroll cycles items).' },
+      { key: 'RB', label: 'Cover / Car Fire', pad: 'RB', description: 'Take cover on foot or fire from vehicles.' },
+      { key: 'LS', label: 'Crouch / Horn / Gear', pad: 'LS', description: 'Crouch on foot, horn in cars, landing gear in aircraft.' },
+      { key: 'RS', label: 'Look Behind', pad: 'RS', description: 'Look behind on foot and in vehicles (C or Middle Click).' },
     ],
   },
   {
@@ -257,20 +289,21 @@ export const keybindGroups: KeybindGroupMeta[] = [
     actions: [
       { key: 'Menu', label: 'Pause Menu', pad: 'Menu', description: 'Opens the game pause menu and map.' },
       { key: 'View', label: 'Change Camera', pad: 'View', description: 'Cycles camera distance and first-person view.' },
-      { key: 'DpadUp', label: 'D-Pad Up', pad: 'D-Up', description: 'Phone / quick action up.' },
-      { key: 'DpadDown', label: 'D-Pad Down', pad: 'D-Down', description: 'Character switch / radar zoom.' },
+      { key: 'DpadUp', label: 'D-Pad Up / Phone', pad: 'D-Up', description: 'Opens phone / navigates up.' },
+      { key: 'DpadDown', label: 'D-Pad Down', pad: 'D-Down', description: 'Character wheel / radar zoom.' },
       { key: 'DpadLeft', label: 'D-Pad Left', pad: 'D-Left', description: 'Left contextual action / radio.' },
-      { key: 'DpadRight', label: 'D-Pad Right', pad: 'D-Right', description: 'Context interact / headlights.' },
+      { key: 'DpadRight', label: 'Interact / D-Pad Right', pad: 'D-Right', description: 'Context interact, partner menu, and headlights fallback (E or Right).' },
     ],
   },
   {
-    title: 'Keyboard Camera Look (Optional)',
+    title: 'Minigame Right-Stick Controls',
     collapsible: true,
     actions: [
-      { key: 'LookUp', label: 'Look Up', pad: 'RS Up', description: 'Optional key to push the right stick up (mouse still looks).' },
-      { key: 'LookDown', label: 'Look Down', pad: 'RS Down', description: 'Optional key to push the right stick down.' },
-      { key: 'LookLeft', label: 'Look Left', pad: 'RS Left', description: 'Optional key to push the right stick left.' },
-      { key: 'LookRight', label: 'Look Right', pad: 'RS Right', description: 'Optional key to push the right stick right.' },
+      { key: 'RightStickMouse', label: 'Hold for Mouse Right-Stick', pad: '360° RS', description: 'Hold Alt to steer the 360° Right Stick with mouse during hotwiring, lockpicking, or fishing (auto-activates in detected minigames).' },
+      { key: 'LookUp', label: 'Right Stick Up', pad: 'RS Up', description: 'Keyboard Right Stick up fallback (I by default).' },
+      { key: 'LookDown', label: 'Right Stick Down', pad: 'RS Down', description: 'Keyboard Right Stick down fallback (K by default).' },
+      { key: 'LookLeft', label: 'Right Stick Left', pad: 'RS Left', description: 'Keyboard Right Stick left fallback (J by default).' },
+      { key: 'LookRight', label: 'Right Stick Right', pad: 'RS Right', description: 'Keyboard Right Stick right fallback (L by default).' },
     ],
   },
 ]
@@ -305,6 +338,7 @@ export const upscalingTabFields: string[] = [
   'ray_reconstruction',
   'dlssInt8',
   'upscaler_sharpening',
+  'upscaler_sharpener',
   'frame_generation',
   'frame_generator',
   'useMfgUnlocker',
@@ -340,7 +374,8 @@ export const friendlyDescriptions: Record<string, string> = {
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS or FSR.',
   upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS.',
   ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.',
-  upscaler_sharpening: 'Post-upscale sharpening strength.',
+  upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR).',
+  upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',
   frame_generation: 'Inserts generated frames between rendered frames for smoother motion.',
   frame_generator: 'DLSS uses NVIDIA Streamline (highest image quality); FSR works on any GPU.',
   reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
@@ -380,6 +415,10 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   ray_reconstruction: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
     { value: 'on', label: 'On' },
+  ],
+  upscaler_sharpener: [
+    { value: 'default', label: 'RCAS', matches: ['default', 'rcas'] },
+    { value: 'cas', label: 'CAS' },
   ],
   frame_generation: [
     { value: 'default', label: 'Off', matches: ['default', 'off'] },
