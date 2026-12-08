@@ -203,6 +203,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
         },
+        Target::DisplayMode => match text.trim().to_ascii_lowercase().as_str() {
+            "windowed" | "window" | "0" => Some(0.0),
+            "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" | "1" => {
+                Some(1.0)
+            }
+            _ => None,
+        },
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -245,6 +252,8 @@ fn ours(target: Target, value: Option<f64>) {
                 ScreenEffect::AimVignette => {}
             }
         }
+        // Borderless fullscreen by default unless windowed is chosen.
+        Target::DisplayMode => larp_gpu::ask_display_mode(value.is_none_or(|v| v >= 0.5)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -260,6 +269,7 @@ fn ours_status(target: Target) -> String {
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
+        Target::DisplayMode => larp_gpu::display_mode_status(),
         Target::FirstPerson | Target::ScreenEffect(_) | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -582,7 +592,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FirstPerson
-            | Target::ScreenEffect(_) => None,
+            | Target::ScreenEffect(_)
+            | Target::DisplayMode => None,
         }
     }
 }
@@ -611,7 +622,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FirstPerson
-            | Target::ScreenEffect(_) => {}
+            | Target::ScreenEffect(_)
+            | Target::DisplayMode => {}
         }
     }
 }

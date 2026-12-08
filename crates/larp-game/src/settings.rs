@@ -58,6 +58,9 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// How the presentation window is shown (`larp_gpu::ask_display_mode`):
+    /// 0 windowed, 1 borderless fullscreen (default; Alt+Enter toggles).
+    DisplayMode,
 }
 
 impl Target {
@@ -76,6 +79,7 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::ScreenEffect(_) => Some("on"),
+            Target::DisplayMode => Some("borderless"),
         }
     }
 
@@ -93,7 +97,8 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FirstPerson
-            | Target::ScreenEffect(_) => false,
+            | Target::ScreenEffect(_)
+            | Target::DisplayMode => false,
         }
     }
 }
@@ -262,6 +267,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("LARP_RESOLUTION"),
+    },
+    Setting {
+        key: "display_mode",
+        page: Page::Picture,
+        label: "Window mode",
+        about: "Borderless: fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed: standard movable window with a frame. Alt+Enter toggles while playing.",
+        target: Target::DisplayMode,
+        choices: &[c("borderless", 1.0), c("windowed", 0.0)],
+        when: When::Now,
+        env: Some("LARP_DISPLAY_MODE"),
     },
     Setting {
         key: "frame_rate",

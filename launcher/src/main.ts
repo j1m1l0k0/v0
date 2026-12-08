@@ -79,6 +79,8 @@ const TABS: { id: Tab; label: string; icon: string }[] = [
 
 const TITLE_CASE: Values = {
   default: 'Auto',
+  borderless: 'Borderless',
+  windowed: 'Windowed',
   dlss: 'DLSS',
   fsr: 'FSR',
   off: 'Off',

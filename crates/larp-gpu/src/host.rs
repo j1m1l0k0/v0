@@ -13340,6 +13340,10 @@ const BUFFERS: u32 = 2;
 /// window as on the whole screen. Set where the swap chain is made.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the swap chain dimensions exceed the monitor's physical dimensions.
+static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
@@ -14133,7 +14137,32 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            TEARING.store(asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            let no_tearing = std::env::var("LARP_NO_TEARING")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+            let oversized = {
+                use windows::Win32::Graphics::Gdi::{
+                    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+                };
+                let _dpi = PerMonitorDpiAwareness::enter();
+                let mut monitor =
+                    MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor)
+                    .as_bool()
+                {
+                    let m = monitor.rcMonitor;
+                    let mw = u32::try_from(m.right - m.left).unwrap_or(0);
+                    let mh = u32::try_from(m.bottom - m.top).unwrap_or(0);
+                    mw > 0 && mh > 0 && (width > mw || height > mh)
+                } else {
+                    false
+                }
+            };
+            OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
+            TEARING.store(
+                !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(),
+                Ordering::Relaxed,
+            );
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -14164,6 +14193,23 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            // Apply startup window mode asynchronously via PostMessageW to the
+            // window thread so we never deadlock the Win32 message loop from
+            // the render thread. Defaults to borderless fullscreen unless
+            // windowed was requested via settings or LARP_DISPLAY_MODE.
+            let asked = DISPLAY_ASKED.load(Ordering::Acquire);
+            let env_mode = std::env::var("LARP_DISPLAY_MODE").ok();
+            if startup_borderless(asked, env_mode.as_deref()) {
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_APP_BORDERLESS,
+                    WPARAM(usize::from(ASKED_BORDERLESS)),
+                    LPARAM(0),
+                );
+                tracing::info!("display mode: borderless fullscreen queued");
+            } else {
+                tracing::info!("display mode: windowed");
+            }
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(
@@ -14873,15 +14919,105 @@ extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+/// Private window message posted to the shown window to switch display mode
+/// safely on its own Win32 message-loop thread.
+const WM_APP_BORDERLESS: u32 = WM_APP + 0x4C;
+
+/// Display mode requested by settings (`ask_display_mode`): 0 none yet,
+/// 1 windowed, 2 borderless fullscreen.
+static DISPLAY_ASKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const ASKED_WINDOWED: u8 = 1;
+const ASKED_BORDERLESS: u8 = 2;
+
+/// Whether the window should start in borderless fullscreen given any setting
+/// (`DISPLAY_ASKED`) and `LARP_DISPLAY_MODE` environment variable. Defaults to
+/// borderless fullscreen unless windowed is explicitly requested.
+fn startup_borderless(asked: u8, env_mode: Option<&str>) -> bool {
+    match asked {
+        ASKED_WINDOWED => false,
+        ASKED_BORDERLESS => true,
+        _ => match env_mode.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("windowed" | "window" | "0") => false,
+            _ => true,
+        },
+    }
+}
+
+/// Applies the requested display mode (`true` for borderless fullscreen over
+/// the monitor, `false` for a framed window). Before the presentation window
+/// exists it is remembered for startup; after, it switches live on the
+/// window's own thread.
+pub fn ask_display_mode(borderless: bool) {
+    let asked = if borderless { ASKED_BORDERLESS } else { ASKED_WINDOWED };
+    DISPLAY_ASKED.store(asked, Ordering::Release);
+    let hwnd = SHOWN_IN.load(Ordering::Acquire);
+    if hwnd != 0 {
+        // SAFETY: posts to our presentation window; handled on its own thread (`alt_enter`).
+        let _ = unsafe {
+            PostMessageW(
+                Some(HWND(hwnd as *mut std::ffi::c_void)),
+                WM_APP_BORDERLESS,
+                WPARAM(usize::from(asked)),
+                LPARAM(0),
+            )
+        };
+    }
+}
+
+/// Current live window mode string for the in-game settings menu.
+pub fn display_mode_status() -> String {
+    if SHOWN_IN.load(Ordering::Acquire) == 0 {
+        return String::new();
+    }
+    if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        "now: borderless fullscreen".to_owned()
+    } else {
+        "now: windowed".to_owned()
+    }
+}
+
 /// For the procedure of a window (the title's, through `larp-hle`, or
-/// ours), before anything else sees `message`: true if it is Alt+Enter in
-/// the window the picture is shown in, which then goes no further. The key
-/// switches that window between how it was and a borderless window over
-/// its monitor ([`switch_borderless`]). The swap chain is not touched: its
+/// ours), before anything else sees `message`: handles our display-mode
+/// message, topmost Z-order maintenance on `WM_ACTIVATE`, and Alt+Enter in
+/// the window the picture is shown in. Returns `true` when `message` was
+/// consumed and should go no further. The swap chain is not touched: its
 /// buffers keep the title's size and stretch to the window, as they do to
 /// a window of any size, so neither the copy into them nor frame
 /// generation (made for the picture's size) is told anything.
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    let shown = SHOWN_IN.load(Ordering::Acquire);
+    if message == WM_APP_BORDERLESS && hwnd as usize == shown {
+        let is_borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let want_windowed = wparam == usize::from(ASKED_WINDOWED);
+        if is_borderless == want_windowed {
+            switch_borderless(HWND(hwnd));
+        }
+        return true;
+    }
+    if message == WM_ACTIVATE && hwnd as usize == shown {
+        let topmost = WINDOWED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|w| w.hwnd == hwnd as usize && w.topmost);
+        if topmost {
+            let active = (wparam & 0xFFFF) != WA_INACTIVE as usize;
+            let z_after = if active { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            // SAFETY: the shown window on its own thread; Z-order update only.
+            let _ = unsafe {
+                SetWindowPos(
+                    HWND(hwnd),
+                    Some(z_after),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                )
+            };
+        }
+        return false;
+    }
     // Alt held: bit 29 of the key's flags.
     const ALT: isize = 1 << 29;
     // The key was already down: a repeat.
@@ -14894,7 +15030,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         WM_SYSCHAR => wparam == usize::from(b'\r'),
         _ => false,
     };
-    if !enter || lparam & ALT == 0 || hwnd as usize != SHOWN_IN.load(Ordering::Acquire) {
+    if !enter || lparam & ALT == 0 || hwnd as usize != shown {
         return false;
     }
     if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
@@ -14909,6 +15045,7 @@ struct Windowed {
     style: isize,
     ex_style: isize,
     placement: WINDOWPLACEMENT,
+    topmost: bool,
 }
 
 // SAFETY: a window's handle as a number and plain values.
@@ -14916,9 +15053,63 @@ unsafe impl Send for Windowed {}
 
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 
+/// What decides whether a borderless window stays a pixel short of its
+/// monitor ([`Borderless::stays_short`]).
+#[derive(Clone, Copy)]
+struct Borderless {
+    /// `LARP_BORDERLESS_EXACT`: always cover the whole monitor.
+    exact: bool,
+    /// A swap chain bigger than the monitor, or `LARP_NO_TEARING` /
+    /// `LARP_BORDERLESS_COMPOSED`.
+    composed: bool,
+    /// Running under Wine ([`on_wine`]).
+    wine: bool,
+}
+
+impl Borderless {
+    /// Whether the window stays a pixel short of its monitor (and topmost)
+    /// so that DWM keeps it in Composed Flip. Never under Wine: there is no
+    /// DWM, and winex11 marks a window full-screen (`_NET_WM_STATE_FULLSCREEN`)
+    /// only if it covers its whole monitor.
+    fn stays_short(self) -> bool {
+        !self.exact && !self.wine && self.composed
+    }
+}
+
+/// Temporarily overrides the calling thread's DPI awareness to Per-Monitor v2
+/// while querying monitor bounds and placing a borderless window so Windows
+/// display scaling (125%/150%/200%) uses exact physical monitor pixels.
+struct PerMonitorDpiAwareness(isize);
+
+impl PerMonitorDpiAwareness {
+    fn enter() -> Self {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+        }
+        const PER_MONITOR_AWARE_V2: isize = -4;
+        // SAFETY: changes only the current thread's DPI awareness; Drop restores it.
+        Self(unsafe { SetThreadDpiAwarenessContext(PER_MONITOR_AWARE_V2) })
+    }
+}
+
+impl Drop for PerMonitorDpiAwareness {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+            }
+            // SAFETY: self.0 is the previous context returned by enter().
+            unsafe { SetThreadDpiAwarenessContext(self.0) };
+        }
+    }
+}
+
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
 fn switch_borderless(hwnd: HWND) {
+    let _dpi = PerMonitorDpiAwareness::enter();
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     // Not held while the window is moved: that sends it messages.
     let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -14928,17 +15119,14 @@ fn switch_borderless(hwnd: HWND) {
             SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
             let _ = SetWindowPlacement(hwnd, &was.placement);
-            // The frame put back is drawn.
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-            );
-            tracing::debug!("Alt+Enter: the window is back as it was");
+            // The frame put back is drawn; clear HWND_TOPMOST if composed flip set it.
+            let (z_after, flags) = if was.topmost {
+                (Some(HWND_NOTOPMOST), SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
+            } else {
+                (None, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
+            };
+            let _ = SetWindowPos(hwnd, z_after, 0, 0, 0, 0, flags);
+            tracing::debug!("display mode: window restored to windowed");
             return;
         }
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
@@ -14946,7 +15134,7 @@ fn switch_borderless(hwnd: HWND) {
         if GetWindowPlacement(hwnd, &mut placement).is_err()
             || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
         {
-            tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
+            tracing::warn!("display mode: the window's place or its monitor is not known; staying windowed");
             return;
         }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -14955,24 +15143,53 @@ fn switch_borderless(hwnd: HWND) {
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
+        let env_on = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+        };
+        let composed = OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed)
+            || env_on("LARP_NO_TEARING")
+            || env_on("LARP_BORDERLESS_COMPOSED");
+        let short = Borderless {
+            exact: env_on("LARP_BORDERLESS_EXACT"),
+            composed,
+            wine: on_wine(),
+        }
+        .stays_short();
         let m = monitor.rcMonitor;
+        let borderless_h = if short {
+            (m.bottom - m.top).saturating_sub(1)
+        } else {
+            m.bottom - m.top
+        };
+        // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
+        // Windows Shell leaves the taskbar on top unless promoted to HWND_TOPMOST while active
+        // (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
+        let z_after = if short { HWND_TOPMOST } else { HWND_TOP };
         let _ = SetWindowPos(
             hwnd,
-            Some(HWND_TOP),
+            Some(z_after),
             m.left,
             m.top,
             m.right - m.left,
-            m.bottom - m.top,
+            borderless_h,
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         );
-        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement });
+        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
+            hwnd: hwnd.0 as usize,
+            style,
+            ex_style,
+            placement,
+            topmost: short,
+        });
         tracing::debug!(
             left = m.left,
             top = m.top,
             width = m.right - m.left,
-            height = m.bottom - m.top,
-            "Alt+Enter: the window covers its monitor, without a frame"
+            height = borderless_h,
+            topmost = short,
+            "display mode: borderless fullscreen active"
         );
     }
 }
@@ -15651,5 +15868,59 @@ mod prelude_sends_tests {
         assert!(prefix.is_empty());
         assert_eq!(target, ["obj"]);
         assert!(ends.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod borderless_tests {
+    use super::{
+        ASKED_BORDERLESS, ASKED_WINDOWED, Borderless, PerMonitorDpiAwareness, startup_borderless,
+    };
+
+    #[test]
+    fn windows_keeps_a_pixel_off_only_for_composed_flip() {
+        assert!(Borderless { exact: false, composed: true, wine: false }.stays_short());
+        assert!(!Borderless { exact: false, composed: false, wine: false }.stays_short());
+        assert!(!Borderless { exact: true, composed: true, wine: false }.stays_short());
+    }
+
+    #[test]
+    fn wine_covers_its_monitor_exactly() {
+        assert!(!Borderless { exact: false, composed: true, wine: true }.stays_short());
+        assert!(!Borderless { exact: false, composed: false, wine: true }.stays_short());
+        assert!(!Borderless { exact: true, composed: true, wine: true }.stays_short());
+    }
+
+    #[test]
+    fn startup_display_mode_defaults_to_borderless_and_respects_windowed() {
+        assert!(startup_borderless(0, None));
+        assert!(startup_borderless(0, Some("")));
+        assert!(startup_borderless(0, Some("borderless")));
+        assert!(startup_borderless(0, Some("fullscreen")));
+        assert!(!startup_borderless(0, Some("windowed")));
+        assert!(!startup_borderless(0, Some("0")));
+        assert!(!startup_borderless(ASKED_WINDOWED, Some("borderless")));
+        assert!(startup_borderless(ASKED_BORDERLESS, Some("windowed")));
+    }
+
+    #[test]
+    fn per_monitor_dpi_scope_restores_the_thread_context() {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetThreadDpiAwarenessContext() -> isize;
+            fn AreDpiAwarenessContextsEqual(first: isize, second: isize) -> i32;
+        }
+        // SAFETY: only inspects the current test thread's DPI awareness context.
+        unsafe {
+            let before = GetThreadDpiAwarenessContext();
+            {
+                let _scope = PerMonitorDpiAwareness::enter();
+                let current = GetThreadDpiAwarenessContext();
+                assert_ne!(current, 0);
+                assert_ne!(AreDpiAwarenessContextsEqual(current, -4), 0);
+            }
+            let after = GetThreadDpiAwarenessContext();
+            assert_ne!(AreDpiAwarenessContextsEqual(before, after), 0);
+        }
     }
 }

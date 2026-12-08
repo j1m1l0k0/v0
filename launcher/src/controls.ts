@@ -278,6 +278,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
 /** Player-facing primary Graphics tab fields (in clean player priority order). */
 export const graphicsTabFields: string[] = [
   'console',
+  'display_mode',
   'resolution',
   'frame_rate',
   'rt',
@@ -333,6 +334,7 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
+  display_mode: 'Borderless fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed uses a standard movable frame. Alt+Enter toggles anytime.',
   resolution: 'Output display resolution.',
   frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS or FSR.',
@@ -359,6 +361,10 @@ export interface SegmentedOption {
 }
 
 export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
+  display_mode: [
+    { value: 'default', label: 'Borderless', matches: ['default', 'borderless'] },
+    { value: 'windowed', label: 'Windowed' },
+  ],
   frame_rate: [
     { value: 'default', label: 'Auto' },
     { value: '30', label: '30' },
