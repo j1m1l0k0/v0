@@ -5,15 +5,18 @@ Downloads and verifies the Windows x64 runtimes from their publishers.
 Directory containing vodka.exe. Defaults to the parent of the scripts directory.
 .PARAMETER Components
 Runtimes to install. Defaults to D3D12, DLSS, Streamline, MFG, FSR, and SDL3.
+Use DLSSRR and DLSSINT8 to install the optional DLSS runtimes.
 .EXAMPLE
 .\scripts\get-runtimes.ps1 -Components D3D12,DLSS,Streamline,MFG,SDL3
+.EXAMPLE
+.\scripts\get-runtimes.ps1 -Components DLSSRR,DLSSINT8
 .EXAMPLE
 .\scripts\get-runtimes.ps1 -Destination F:\Games\larp-60fps -WhatIf
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [string]$Destination = (Join-Path $PSScriptRoot '..'),
-    [ValidateSet('D3D12', 'DLSS', 'Streamline', 'MFG', 'FSR', 'SDL3')]
+    [ValidateSet('D3D12', 'DLSS', 'DLSSRR', 'DLSSINT8', 'Streamline', 'MFG', 'FSR', 'SDL3')]
     [string[]]$Components = @('D3D12', 'DLSS', 'Streamline', 'MFG', 'FSR', 'SDL3'),
     [switch]$Help
 )
@@ -54,6 +57,32 @@ $runtimes = @{
         Files = @(
             (New-RuntimeFile 'nvngx_dlss.dll' 'D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E' 'lib/Windows_x86_64/rel/nvngx_dlss.dll')
             (New-RuntimeFile 'LICENSE.txt' 'D4216E39EBEF5F9B50A6712EBB37BEEB5379862A67733A9999C651F21592AAF0')
+        )
+    }
+    DLSSRR = @{
+        Label = 'NVIDIA DLSS Ray Reconstruction 310.9.16'
+        Folder = 'dlss'
+        Signer = 'NVIDIA Corporation'
+        Base = "$dlss/lib/Windows_x86_64/rel"
+        Files = @(
+            (New-RuntimeFile 'nvngx_dlssd.dll' 'b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee')
+        )
+    }
+    DLSSINT8 = @{
+        Label = 'DLSS INT8 Accelerator 0.4.3-bugfix2'
+        Folder = 'dlss-int8'
+        Archive = 'https://github.com/sdli1995/dlssg_for_sm86/releases/download/0.4.3-bugfix2/dlssg-release-0.4.3-bugfix2-x64.zip'
+        ArchiveSha256 = '032735c063d372d52961ca4583d449fa2f800be74d5d6373da3ee9b574bc0860'
+        Files = @(
+            (New-RuntimeFile 'dlssg_sm86.dll' '898190fe1521027cd6b3a2a881a2558a993be7dbf9c94ec90c6128e36f634a56' 'version.dll')
+            (New-RuntimeFile 'dlssg_sm86/backend/sm86_backend.dll' '2e73ff16db16cf75bd9aecfdbe918520c112db4595572602bab0be311e472fdb')
+            (New-RuntimeFile 'dlssg_sm86/kernels/fg_kernels.dll' '1b98a185873edefbfac0fbc2874b1da85289b84c963d340f87c7cc5e7eaff7b3')
+            (New-RuntimeFile 'dlssg_sm86/runtime/nvngx_dlssg.dll' 'cadee1aa6db3907babdc3285da2aebc4553d92b89c38ba3eae8abd8bba1bea72')
+            (New-RuntimeFile 'dlssg_sm86/sr/nvngx_dlss.dll' '858ccff96360c3098db9264cd6f13d04a027e09b6ce7ad5bbc297570e824b4f2')
+            (New-RuntimeFile 'dlssg_sm86/sr/sr_kernels.dll' 'da77fb2ee39137145545511b68a179c85942b32615ddc615dcc4807a9c48801c')
+            (New-RuntimeFile 'dlssg_sm86/rr/nvngx_dlssd.dll' '8be37e0da7a04852a84e45315f7d231ca59a3c3c71f6b4ea9680e883966b3cbf')
+            (New-RuntimeFile 'dlssg_sm86/rr/rr_kernels.dll' '66450c1e516c8341323adb95eb4b872b8165ee6bec0edc0c7919368c94d4cc7a')
+            (New-RuntimeFile 'THIRD_PARTY_NOTICES.txt' '4963071aad4988b4b2323a35eb36ae0fbb23faba3d50be03cf0d85313f5206b9')
         )
     }
     Streamline = @{
@@ -151,7 +180,8 @@ try {
         }
         if (-not $PSCmdlet.ShouldProcess($folder, "Download and verify $($runtime.Label)")) { continue }
 
-        $stage = Join-Path ([IO.Path]::GetTempPath()) ('larp-runtimes-' + [guid]::NewGuid().ToString('N'))
+        $tempRoot = (Resolve-Path -LiteralPath ([IO.Path]::GetTempPath())).Path
+        $stage = Join-Path $tempRoot ('larp-runtimes-' + [guid]::NewGuid().ToString('N'))
         $zip = $null
         try {
             New-Item -ItemType Directory -Path $stage | Out-Null
@@ -166,6 +196,7 @@ try {
 
             foreach ($file in $missing) {
                 $stagedFile = Join-Path $stage $file.Name
+                [IO.Directory]::CreateDirectory((Split-Path -Parent $stagedFile)) | Out-Null
                 if ($zip) {
                     $entry = $zip.GetEntry($file.Source)
                     if (-not $entry) { throw "The archive does not contain '$($file.Source)'." }
@@ -177,9 +208,9 @@ try {
                 if ($problem) { throw "$($file.Name) failed verification: $problem." }
             }
 
-            New-Item -ItemType Directory -Path $folder -Force | Out-Null
             foreach ($file in $missing) {
                 $target = Join-Path $folder $file.Name
+                [IO.Directory]::CreateDirectory((Split-Path -Parent $target)) | Out-Null
                 $part = "$target.$([guid]::NewGuid().ToString('N')).part"
                 try {
                     [IO.File]::Copy((Join-Path $stage $file.Name), $part)
@@ -192,12 +223,16 @@ try {
                     [IO.File]::Delete($part)
                 }
             }
-            Write-Host "Verified files and upstream licenses are in '$folder'."
+            Write-Host "Verified runtime files are in '$folder'."
         } finally {
             if ($zip) { $zip.Dispose() }
             if ([IO.Directory]::Exists($stage)) {
-                Get-ChildItem -LiteralPath $stage -File -Force | Remove-Item -Force
-                [IO.Directory]::Delete($stage)
+                $resolvedStage = (Resolve-Path -LiteralPath $stage).Path
+                $resolvedParent = Split-Path -Parent $resolvedStage
+                $separator = [IO.Path]::DirectorySeparatorChar
+                if ($resolvedStage -eq $stage -and $resolvedParent.TrimEnd($separator) -eq $tempRoot.TrimEnd($separator)) {
+                    Remove-Item -LiteralPath $resolvedStage -Recurse -Force -Confirm:$false
+                }
             }
         }
     }

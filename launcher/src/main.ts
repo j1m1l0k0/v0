@@ -289,7 +289,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
     if (up === 'off') return { disabled: true, offHint: 'Only when Upscaler is enabled.' }
   }
-  if (key === 'dlssPreset') {
+  if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
     if (up === 'off' || up === 'fsr') {
       return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto.' }
     }
@@ -1025,7 +1025,7 @@ function renderFactsBarInner(): string {
   const gpuLine = vram ? `${gpuShort} · ${vram}` : gpuShort
   const gameName = config.paths.gameDir ? baseName(config.paths.gameDir) : 'Not set'
   const verifiedCount = packages.filter(p => p.status === 'Verified').length
-  const totalCount = packages.length || 6
+  const totalCount = packages.length || 8
   const rtOk = runtimesChecked && verifiedCount === totalCount
   const rtLabel = !runtimesChecked
     ? 'Checking runtimes…'
@@ -1387,6 +1387,31 @@ function renderUpscalingCallout(): string {
         <button type="button" class="btn sm ${needsInstall ? '' : 'primary'}" data-action="apply-best-preset">Apply Best RTX Setup</button>
       </div>
     </div>`
+}
+
+function renderDlssRuntimeCallouts(): string {
+  if (!runtimesChecked || getFieldDimState('dlssInt8').disabled) return ''
+  const features = [
+    { enabled: settingValue('ray_reconstruction') === 'on', id: 'dlss-rr', label: 'DLSS Ray Reconstruction' },
+    { enabled: config.launch.dlssInt8 !== 'off', id: 'dlss-int8', label: 'DLSS INT8 Accelerator' },
+  ]
+  const unavailable = !config.paths.larpExe
+  const disabled = unavailable || runtimeBusy || isBusyProcess() || updateInstalling
+  return features
+    .filter(({ enabled, id }) => enabled && packages.some(pkg => pkg.id === id && pkg.status === 'Missing'))
+    .map(({ id, label }) => `
+      <div class="callout" role="note">
+        <div class="callout-body">
+          <span class="callout-icon">${icons.info}</span>
+          <p class="callout-text">Install the <strong>${esc(label)}</strong> runtime to use this setting.</p>
+        </div>
+        <div class="callout-actions">
+          <button type="button" class="btn sm primary" data-runtime="${esc(id)}" data-unavailable="${unavailable}"${disabled ? ' disabled' : ''}>
+            ${icons.download}<span>Install ${esc(label)}</span>
+          </button>
+        </div>
+      </div>`)
+    .join('')
 }
 
 function formatKeyLabel(token: string): string {
@@ -1857,6 +1882,7 @@ function drawSettingsTabContent(): void {
   if (settingsTab === 'upscaling') {
     host.innerHTML = `
       ${renderUpscalingCallout()}
+      ${renderDlssRuntimeCallouts()}
       <div class="flat-rows">${upscalingTabFields.map(renderFieldByKey).join('')}</div>`
     return
   }
@@ -2141,7 +2167,7 @@ function renderRuntimes(): string {
             <span class="card-title">Verified Runtimes &amp; MFG-Unlocker</span>
             <span class="readiness-pill">
               <span class="dot ${verifiedCount === packages.length && packages.length > 0 ? 'ok' : 'warn'}"></span>
-              <span>${verifiedCount}/${packages.length || 6} Verified</span>
+              <span>${verifiedCount}/${packages.length || 8} Verified</span>
             </span>
           </div>
           <div class="runtimes-dir">

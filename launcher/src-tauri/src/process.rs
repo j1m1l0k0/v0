@@ -250,6 +250,13 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.dlss_preset != DEFAULT {
         child.env("LARP_DLSS_PRESET", &launch.dlss_preset);
     }
+    if launch.dlss_int8 != "off" {
+        let dir = resolve_runtime_dir(root, &paths.game_dir, "dlss-int8", "dlssg_sm86.dll")
+            .unwrap_or_else(|| root.join("dlss-int8"));
+        child
+            .env("LARP_DLSS_INT8", &launch.dlss_int8)
+            .env("LARP_DLSS_INT8_DIR", dir);
+    }
     let owned = [
         (launch.ultimate_edition, "9PN4LLBR8RCH"),
         (launch.vice_city_pack, "9PLVSSH8849X"),
@@ -646,6 +653,44 @@ mod tests {
         );
         assert_eq!(progress("PROGRESS 0/0"), None);
         assert_eq!(progress("containers   10 (1 duplicates skipped)"), None);
+    }
+
+    #[test]
+    fn play_sets_dlss_int8_environment_only_when_enabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        let runtime = game.join("bin").join("dlss-int8");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(runtime.join("dlssg_sm86.dll"), b"marker").unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("vodka.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert!(child.get_envs().all(|(key, value)| {
+            !key.to_string_lossy().starts_with("LARP_DLSS_INT8") || value.is_none()
+        }));
+
+        config.launch.dlss_int8 = "m-int8".into();
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        let env: std::collections::HashMap<_, _> = child.get_envs().collect();
+        assert_eq!(
+            env[std::ffi::OsStr::new("LARP_DLSS_INT8")],
+            Some(std::ffi::OsStr::new("m-int8"))
+        );
+        assert_eq!(
+            env[std::ffi::OsStr::new("LARP_DLSS_INT8_DIR")],
+            Some(runtime.as_os_str())
+        );
     }
 
     #[test]

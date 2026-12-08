@@ -48,6 +48,7 @@ pub struct LaunchOptions {
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
     pub dlss_preset: String,
+    pub dlss_int8: String,
     pub rt: String,
     pub mip_bias: Option<f32>,
     pub subrender_workers: u8,
@@ -69,6 +70,7 @@ impl Default for LaunchOptions {
             ultimate_edition: false,
             vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
+            dlss_int8: "off".into(),
             rt: "hardware".into(),
             mip_bias: None,
             subrender_workers: 8,
@@ -213,9 +215,22 @@ impl Config {
         ensure!(
             matches!(
                 options.dlss_preset.as_str(),
-                "default" | "K" | "J" | "E" | "D" | "C" | "B" | "A"
+                "default" | "M" | "L" | "K" | "J" | "E" | "D" | "C" | "B" | "A"
             ),
             "Choose a supported DLSS preset"
+        );
+        ensure!(
+            matches!(
+                options.dlss_int8.as_str(),
+                "off"
+                    | "auto-precision"
+                    | "auto-performance"
+                    | "m-int8"
+                    | "m-perf"
+                    | "l-int8"
+                    | "l-perf"
+            ),
+            "Choose a supported DLSS INT8 mode"
         );
         ensure!(
             matches!(options.rt.as_str(), "hardware" | "off"),
@@ -370,6 +385,30 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dlss_int8_defaults_to_off_and_validates_modes() {
+        let mut config: Config =
+            serde_json::from_str(r#"{"launch": {"dlssPreset": "K"}}"#).unwrap();
+        assert_eq!(config.launch.dlss_int8, "off");
+        for mode in [
+            "off",
+            "auto-precision",
+            "auto-performance",
+            "m-int8",
+            "m-perf",
+            "l-int8",
+            "l-perf",
+        ] {
+            config.launch.dlss_int8 = mode.into();
+            config.validate().unwrap();
+        }
+        config.launch.dlss_int8 = "unsupported".into();
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "Choose a supported DLSS INT8 mode"
+        );
+    }
 
     #[test]
     fn migrates_legacy_larp_exe_to_vodka_exe() {

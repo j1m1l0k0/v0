@@ -111,6 +111,78 @@ const PACKAGES: &[Package] = &[
         )],
     },
     Package {
+        id: "dlss-rr",
+        title: "NVIDIA DLSS Ray Reconstruction 310.9.16",
+        detail: "DLSS Ray Reconstruction denoiser (nvngx_dlssd.dll) for GeForce RTX.",
+        folder: "dlss",
+        source: Source::Files {
+            base: "https://github.com/NVIDIA/DLSS/raw/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel",
+        },
+        members: &[Member::new(
+            "nvngx_dlssd.dll",
+            "",
+            "b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee",
+        )],
+    },
+    Package {
+        id: "dlss-int8",
+        title: "DLSS INT8 Accelerator 0.4.3-bugfix2",
+        detail: "Hardware INT8 Tensor Core acceleration for DLSS SR & Ray Reconstruction on GeForce RTX 20/30 (sdli1995/dlssg_for_sm86).",
+        folder: "dlss-int8",
+        source: Source::Archive {
+            url: "https://github.com/sdli1995/dlssg_for_sm86/releases/download/0.4.3-bugfix2/dlssg-release-0.4.3-bugfix2-x64.zip",
+            pin: Some("032735c063d372d52961ca4583d449fa2f800be74d5d6373da3ee9b574bc0860"),
+        },
+        members: &[
+            // Use a private name so Windows only loads the DLL when VODKA requests it.
+            Member::new(
+                "dlssg_sm86.dll",
+                "version.dll",
+                "898190fe1521027cd6b3a2a881a2558a993be7dbf9c94ec90c6128e36f634a56",
+            ),
+            Member::new(
+                "dlssg_sm86/backend/sm86_backend.dll",
+                "dlssg_sm86/backend/sm86_backend.dll",
+                "2e73ff16db16cf75bd9aecfdbe918520c112db4595572602bab0be311e472fdb",
+            ),
+            Member::new(
+                "dlssg_sm86/kernels/fg_kernels.dll",
+                "dlssg_sm86/kernels/fg_kernels.dll",
+                "1b98a185873edefbfac0fbc2874b1da85289b84c963d340f87c7cc5e7eaff7b3",
+            ),
+            Member::new(
+                "dlssg_sm86/runtime/nvngx_dlssg.dll",
+                "dlssg_sm86/runtime/nvngx_dlssg.dll",
+                "cadee1aa6db3907babdc3285da2aebc4553d92b89c38ba3eae8abd8bba1bea72",
+            ),
+            Member::new(
+                "dlssg_sm86/sr/nvngx_dlss.dll",
+                "dlssg_sm86/sr/nvngx_dlss.dll",
+                "858ccff96360c3098db9264cd6f13d04a027e09b6ce7ad5bbc297570e824b4f2",
+            ),
+            Member::new(
+                "dlssg_sm86/sr/sr_kernels.dll",
+                "dlssg_sm86/sr/sr_kernels.dll",
+                "da77fb2ee39137145545511b68a179c85942b32615ddc615dcc4807a9c48801c",
+            ),
+            Member::new(
+                "dlssg_sm86/rr/nvngx_dlssd.dll",
+                "dlssg_sm86/rr/nvngx_dlssd.dll",
+                "8be37e0da7a04852a84e45315f7d231ca59a3c3c71f6b4ea9680e883966b3cbf",
+            ),
+            Member::new(
+                "dlssg_sm86/rr/rr_kernels.dll",
+                "dlssg_sm86/rr/rr_kernels.dll",
+                "66450c1e516c8341323adb95eb4b872b8165ee6bec0edc0c7919368c94d4cc7a",
+            ),
+            Member::new(
+                "THIRD_PARTY_NOTICES.txt",
+                "THIRD_PARTY_NOTICES.txt",
+                "4963071aad4988b4b2323a35eb36ae0fbb23faba3d50be03cf0d85313f5206b9",
+            ),
+        ],
+    },
+    Package {
         id: "fsr",
         title: "AMD FidelityFX 2.4.0",
         detail: "FSR upscaling and universal 2× frame generation for any Direct3D 12 GPU.",
@@ -355,6 +427,7 @@ fn download(
 }
 
 fn stage(mut source: impl Read, parent: &Path, member: &Member) -> Result<NamedTempFile> {
+    // Stage on the runtime filesystem so persisting into a subdirectory is atomic.
     let mut output = NamedTempFile::new_in(parent)?;
     let bytes = std::io::copy(&mut source.by_ref().take(MAX_MEMBER + 1), &mut output)?;
     ensure!(
@@ -395,6 +468,9 @@ fn extract<'a>(
 fn commit(dir: &Path, staged: Staged<'_>) -> Result<()> {
     for (member, file) in staged {
         let destination = dir.join(member.name);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
         file.persist(&destination)
             .with_context(|| format!("Installing {}", destination.display()))?;
     }
@@ -523,6 +599,22 @@ pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commit_creates_nested_runtime_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let member = Member::new(
+            "dlssg_sm86/backend/sample.dll",
+            "",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        );
+        let staged = stage(&b"abc"[..], temp.path(), &member).unwrap();
+        commit(temp.path(), vec![(&member, staged)]).unwrap();
+        assert_eq!(
+            fs::read(temp.path().join(member.name)).unwrap().as_slice(),
+            b"abc"
+        );
+    }
 
     #[test]
     fn invalid_runtime_file_never_replaces_an_installed_file() {

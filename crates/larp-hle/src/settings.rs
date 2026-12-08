@@ -198,7 +198,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::ScreenEffect(_) => match text.trim().to_ascii_lowercase().as_str() {
+        Target::RayReconstruction | Target::ScreenEffect(_) => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -229,6 +229,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
@@ -256,6 +257,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::RayReconstruction => larp_gpu::rr::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::FirstPerson | Target::ScreenEffect(_) | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
@@ -575,6 +577,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::RayReconstruction
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -603,6 +606,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::RayReconstruction
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -840,4 +844,51 @@ fn thread() -> String {
     // SAFETY: a plain query.
     let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     format!("thread {id}")
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ray_reconstruction_changes_live_and_saves_from_picture_menu() {
+        let def = SETTINGS.iter().find(|setting| setting.target == Target::RayReconstruction).unwrap();
+        let path = std::env::temp_dir().join(format!("larp-rr-menu-{}.ini", std::process::id()));
+        let contents = "[picture]\nray_reconstruction = off\n";
+        let off = parse(def, "off").unwrap();
+        let on = parse(def, "on").unwrap();
+        *state() = Some(State {
+            path: path.clone(),
+            file: file::File::parse(contents),
+            opts: vec![Opt { def, wanted: off, running: off, queued: None, title: None, env: None }],
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        });
+        ours(def.target, Some(0.0));
+
+        let press = |action| {
+            assert!(input(action, true));
+            input(0, false);
+        };
+        press(TOGGLE);
+        press(CONFIRM);
+        press(RIGHT);
+        press(CONFIRM);
+        assert!(larp_gpu::rr::asked());
+        assert_eq!(state().as_ref().unwrap().opts[0].running, on);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("ray_reconstruction = on"));
+
+        press(CONFIRM);
+        press(LEFT);
+        press(CONFIRM);
+        assert!(!larp_gpu::rr::asked());
+        assert_eq!(state().as_ref().unwrap().opts[0].running, off);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("ray_reconstruction = off"));
+
+        press(TOGGLE);
+        *state() = None;
+        larp_gpu::rr::ask(None);
+        std::fs::remove_file(path).unwrap();
+    }
 }

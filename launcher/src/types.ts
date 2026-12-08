@@ -25,6 +25,7 @@ export interface LaunchOptions {
   ultimateEdition: boolean
   viceCityPack: boolean
   dlssPreset: string
+  dlssInt8: string
   rt: string
   mipBias: number | null
   subrenderWorkers: number
