@@ -492,14 +492,73 @@ impl Module {
         self.allow_fmad_contract = on;
     }
 
+    /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) from a direct
+    /// non-finite-producing op (`fdiv`/`v_rcp_f32`, `log2`, `rsqrt`, `exp2`, or
+    /// a non-finite constant), traced up to `depth` hops through selects, phis,
+    /// bitcasts, negations, and `fabs`.
+    pub(crate) fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
+        match v {
+            V::Const(_) => self.f32_value(v).is_some_and(|x| !x.is_finite()),
+            V::Inst(idx) => {
+                let inst = &self.insts[idx as usize];
+                match &inst.op {
+                    Op::Bin(Bin::SDiv, _, _) => {
+                        matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if name == "dx.op.unary.f32" {
+                            match args.first().and_then(|&op| self.int_value(op)) {
+                                // 21 = Exp, 23 = Log, 25 = Rsqrt
+                                Some(21 | 23 | 25) => true,
+                                // 6 = FAbs
+                                Some(6) if depth > 0 => {
+                                    args.get(1).is_some_and(|&a| self.may_be_non_finite(a, depth - 1))
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    Op::Bin(Bin::Sub, a, b)
+                        if depth > 0
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && self.f32_value(*a) == Some(0.0) =>
+                    {
+                        self.may_be_non_finite(*b, depth - 1)
+                    }
+                    Op::Select(_, t, f) if depth > 0 => {
+                        self.may_be_non_finite(*t, depth - 1)
+                            || self.may_be_non_finite(*f, depth - 1)
+                    }
+                    Op::Phi(arms) if depth > 0 => {
+                        arms.iter().any(|&(a, _)| self.may_be_non_finite(a, depth - 1))
+                    }
+                    Op::Cast(Cast::Bitcast, x) if depth > 0 => {
+                        self.may_be_non_finite(*x, depth - 1)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// Instructions whose f32 binary ops must stay strictly IEEE-exact (no
     /// LLVM `fast` flags and no `FMad` contraction):
     /// - The full backward dataflow cone of every `storeOutput` /
     ///   `storeVertexOutput` targeting `self.strict_outputs` (`SV_Position`,
     ///   `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`), including through
     ///   LDS loads/stores.
-    /// - Direct operands of `dx.op.isSpecialFloat.*` and `fcmp ord` / `uno`
-    ///   so `nnan`/`ninf` never eliminates NaN/Inf classification.
+    /// - The full backward dataflow cone of `dx.op.isSpecialFloat.*` and
+    ///   `fcmp ord` / `uno` so `nnan`/`ninf` never eliminates NaN/Inf checks
+    ///   in iterative simulations (`ShallowWaterSim`, `PS_InteractionFoam`).
+    /// - Float `fdiv` (`v_rcp_f32`) and float binary ops directly consuming a
+    ///   potentially non-finite operand (`fdiv`, `log2`, `rsqrt`, `exp2`) so
+    ///   expected `±Inf` values (e.g. `log2(0.0) * 0.25 -> exp2(-Inf) = 0.0`
+    ///   in `PS_FoamIntensity`, or `1.0 / 0.0` in `ShallowWaterSim`) are never
+    ///   poisoned by LLVM `ninf`/`nnan`.
     pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
         let mut strict = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
@@ -514,15 +573,24 @@ impl Module {
         let mut has_stores = false;
         for blk in &self.blocks {
             for &i in &blk.body {
-                match &self.insts[i as usize].op {
+                let inst = &self.insts[i as usize];
+                match &inst.op {
                     Op::Store(..) => has_stores = true,
+                    Op::Bin(Bin::SDiv, _, _)
+                        if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) =>
+                    {
+                        strict[i as usize] = true;
+                    }
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b)
+                        if matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && (self.may_be_non_finite(*a, 2)
+                                || self.may_be_non_finite(*b, 2)) =>
+                    {
+                        strict[i as usize] = true;
+                    }
                     Op::Cmp(p, a, b) if matches!(*p, pred::ORD | pred::UNO) => {
-                        if let V::Inst(idx) = *a {
-                            strict[idx as usize] = true;
-                        }
-                        if let V::Inst(idx) = *b {
-                            strict[idx as usize] = true;
-                        }
+                        mark(*a, &mut strict, &mut work);
+                        mark(*b, &mut strict, &mut work);
                     }
                     Op::Call(f, args) => {
                         let name = self.funcs[*f as usize].name.as_str();
@@ -539,9 +607,8 @@ impl Module {
                             mark(val, &mut strict, &mut work);
                         } else if name.starts_with("dx.op.isSpecialFloat.")
                             && let Some(&val) = args.get(1)
-                            && let V::Inst(idx) = val
                         {
-                            strict[idx as usize] = true;
+                            mark(val, &mut strict, &mut work);
                         }
                     }
                     _ => {}
