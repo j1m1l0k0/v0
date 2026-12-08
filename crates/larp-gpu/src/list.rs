@@ -278,6 +278,9 @@ unsafe impl Send for Idle {}
 /// argument buffer (one run: "104 host lists made 21.2 ms" a frame, and the
 /// graphics kernel's time to free them).
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+// Skip releasing a list for the pool when its list count is already full.
+// Insertion still checks both limits with IDLE locked.
+static IDLE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps no scratch chunks over a reset). The count is
@@ -301,23 +304,19 @@ const SPARE_STATES_MOST: usize = 128;
 /// recording. At most [`SPARE_STATES_MOST`] of them.
 static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
 
-fn keep_spare_state(spare: &mut Vec<crate::draw::State>, state: crate::draw::State) -> bool {
-    if spare.len() >= SPARE_STATES_MOST {
-        return false;
-    }
-    spare.push(state);
-    true
-}
-
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
 fn spare_state() -> crate::draw::State {
-    SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
+    let spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    spare.unwrap_or_default()
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
 fn idle_list() -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
     let Idle(list, bytes) = idle.0.pop()?;
+    if idle.0.len() == IDLE_MOST.0 - 1 {
+        IDLE_FULL.store(false, std::sync::atomic::Ordering::Release);
+    }
     idle.1 -= bytes;
     Some(list)
 }
@@ -354,7 +353,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if let Some(mut state) = _state {
             state.clear();
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = keep_spare_state(&mut spare, state);
+            if spare.len() < SPARE_STATES_MOST {
+                spare.push(state);
+            }
         }
         drop(_uploads);
         if !ran.contains(&i) {
@@ -362,7 +363,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if IDLE_FULL.load(std::sync::atomic::Ordering::Acquire) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             continue;
@@ -375,6 +376,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
+            if idle.0.len() == IDLE_MOST.0 {
+                IDLE_FULL.store(true, std::sync::atomic::Ordering::Release);
+            }
         } else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
@@ -1823,33 +1827,73 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
     0
 }
 
-/// `DispatchX` calls since the last report line, by the value of their
-/// flags.
 #[cfg(feature = "diagnostics")]
-static DISPATCH_X: std::sync::Mutex<std::collections::BTreeMap<u32, u64>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+pub(crate) const RECORDING_SHARDS: usize = 32;
 
-/// Of the `DispatchX` calls with [`USE_THREAD_DIMENSIONS`] that reached the
-/// host since the last report line: the threads they asked for and the
-/// groups dispatched for them.
+/// Recording threads use separate counter shards while the report drains them.
 #[cfg(feature = "diagnostics")]
-static DISPATCH_X_RUN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub(crate) fn recording_shard() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! { static SHARD: usize = NEXT.fetch_add(1, Relaxed) % RECORDING_SHARDS; }
+    SHARD.with(|&shard| shard)
+}
+
+/// `DispatchX` counts for the title's thread-dimension and wave-size flags,
+/// other flag combinations, and the thread and group totals that ran.
+#[cfg(feature = "diagnostics")]
+#[repr(align(64))]
+struct DispatchCounts {
+    common: [std::sync::atomic::AtomicU64; 4],
+    ran: [std::sync::atomic::AtomicU64; 2],
+    other: std::sync::Mutex<std::collections::BTreeMap<u32, u64>>,
+}
+
+#[cfg(feature = "diagnostics")]
+static DISPATCH_X: [DispatchCounts; RECORDING_SHARDS] = [const {
+    DispatchCounts {
+        common: [const { std::sync::atomic::AtomicU64::new(0) }; 4],
+        ran: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+        other: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+    }
+}; RECORDING_SHARDS];
+
+#[cfg(feature = "diagnostics")]
+const DISPATCH_FLAGS: [u32; 4] = [0, USE_THREAD_DIMENSIONS, 0x8000, 0x8000 | USE_THREAD_DIMENSIONS];
 
 /// A `DispatchX` call with [`USE_THREAD_DIMENSIONS`] goes to the host: the
 /// threads it asked for and the groups dispatched for it.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn note_dispatch_x(threads: u64, groups: u64) {
-    DISPATCH_X_RUN[0].fetch_add(threads, std::sync::atomic::Ordering::Relaxed);
-    DISPATCH_X_RUN[1].fetch_add(groups, std::sync::atomic::Ordering::Relaxed);
+    use std::sync::atomic::Ordering::Relaxed;
+    let counts = &DISPATCH_X[recording_shard()];
+    counts.ran[0].fetch_add(threads, Relaxed);
+    counts.ran[1].fetch_add(groups, Relaxed);
 }
 
 /// The report's line of `DispatchX` calls by flags.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn dispatch_x_line(frames: f64) {
-    let by = std::mem::take(&mut *DISPATCH_X.lock().unwrap_or_else(|e| e.into_inner()));
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut by = std::collections::BTreeMap::<u32, u64>::new();
+    let mut ran = [0, 0];
+    for shard in &DISPATCH_X {
+        for (flags, count) in DISPATCH_FLAGS.into_iter().zip(&shard.common) {
+            let n = count.swap(0, Relaxed);
+            if n != 0 {
+                *by.entry(flags).or_default() += n;
+            }
+        }
+        let other = std::mem::take(&mut *shard.other.lock().unwrap_or_else(|e| e.into_inner()));
+        for (flags, n) in other {
+            *by.entry(flags).or_default() += n;
+        }
+        for (total, count) in ran.iter_mut().zip(&shard.ran) {
+            *total += count.swap(0, Relaxed);
+        }
+    }
     let by: Vec<String> = by.iter().map(|(flags, n)| format!("{flags:#x}: {:.1}", *n as f64 / frames)).collect();
-    let [threads, groups] =
-        [0, 1].map(|k| DISPATCH_X_RUN[k].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    let [threads, groups] = ran.map(|n| n as f64 / frames);
     tracing::debug!(
         "  DispatchX calls per frame by their flags: [{}]; those with bit 5 (x y z count threads) that ran asked for \
          {threads:.1} threads and {groups:.1} groups were dispatched (each count divided by the program's group size, \
@@ -1871,7 +1915,12 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     let _zone = larp_tracy::zone_fine!("list: dispatch");
     #[cfg(feature = "diagnostics")]
     {
-        *DISPATCH_X.lock().unwrap_or_else(|e| e.into_inner()).entry(flags).or_default() += 1;
+        let counts = &DISPATCH_X[recording_shard()];
+        if let Some(i) = DISPATCH_FLAGS.iter().position(|&common| common == flags) {
+            counts.common[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            *counts.other.lock().unwrap_or_else(|e| e.into_inner()).entry(flags).or_default() += 1;
+        }
     }
     state::dispatch_x(this, x, y, z, flags & USE_THREAD_DIMENSIONS != 0);
 }
@@ -2382,10 +2431,20 @@ extern "system" fn execute_indirect(
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&(signature as usize)) {
-        seen.push(signature as usize);
+    thread_local! {
+        static RECENT: [std::cell::Cell<Option<usize>>; 16] = const { [const { std::cell::Cell::new(None) }; 16] };
+    }
+    static SEEN: std::sync::Mutex<Option<crate::host::FastSet<usize>>> = std::sync::Mutex::new(None);
+    let key = signature as usize;
+    let first = RECENT.with(|recent| {
+        let index = (((key >> 4) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize;
+        let slot = &recent[index];
+        if slot.replace(Some(key)) == Some(key) {
+            return false;
+        }
+        SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key)
+    });
+    if first {
         tracing::warn!(
             stride,
             ?args,
