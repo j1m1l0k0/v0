@@ -296,18 +296,21 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
     Ok(hooked && dlss::rr_at_start() && larp_hle::rr::asked())
 }
 
-fn apply_denoiser_patches(hash: &str, base: usize, rr_active: bool) {
+fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
     let Some(build) = larp_game::identify(hash) else {
         return;
     };
     let setting = std::env::var("LARP_TITLE_DENOISERS").unwrap_or_default();
     let setting = setting.trim();
-    let (why, lists): (&str, &[&[larp_game::CodePatch]]) = if setting == "1" {
-        ("", &[])
-    } else if setting == "0" {
+    // Keep the title's reflection & shadow denoisers intact by default even
+    // when Ray Reconstruction is active: disabling the reflection spatial
+    // filters causes car-window red/salmon reflection artifacts and up to
+    // 16-34% reflective-scene GPU regressions (PR #930 A/B). Explicit opt-in
+    // remains available via `LARP_TITLE_DENOISERS=0` or `=reflections`.
+    let (why, lists): (&str, &[&[larp_game::CodePatch]]) = if setting == "0" {
         ("LARP_TITLE_DENOISERS=0", &[build.denoiser_filters, build.denoiser_histories])
-    } else if rr_active {
-        ("Ray Reconstruction", &[build.denoiser_filters])
+    } else if setting.eq_ignore_ascii_case("reflections") {
+        ("LARP_TITLE_DENOISERS=reflections", &[build.denoiser_filters])
     } else {
         ("", &[])
     };

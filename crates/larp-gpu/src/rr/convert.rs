@@ -18,6 +18,7 @@ pub(super) const NOV: f32 = 0.5;
 pub(super) const UNWRITTEN: f32 = 0.5;
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const HIT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
+const REACTIVE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8_UNORM;
 const GROUP: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +56,7 @@ impl Kinds {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=5), UAV(u0, numDescriptors=4))"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -66,17 +67,19 @@ cbuffer Constants : register(b0) {
     float3 up;
     float scale_y;
     float3 back;
-    uint hit;
+    uint flags;
 };
 Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_in : register(t1);
 Texture2D<float4> rough_in : register(t2);
 Texture2D<float4> specular_in : register(t3);
 Texture2D<float> hit_in : register(t4);
+Texture2D<float4> color_in : register(t5);
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
 RWTexture2D<float> hit_out : register(u3);
+RWTexture2D<unorm float> reactive_out : register(u4);
 
 float3 oct24(float3 gba) {
     uint3 b = (uint3)round(saturate(gba) * 255.0);
@@ -118,12 +121,18 @@ void main(uint3 id : SV_DispatchThreadID) {
         return;
     }
     float hit_distance = 0.0;
-    if (hit != 0) {
+    if ((flags & 1u) != 0u) {
         uint2 hit_size;
         hit_in.GetDimensions(hit_size.x, hit_size.y);
         hit_distance = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
     }
     hit_out[id.xy] = hit_distance;
+    if ((flags & 2u) != 0u) {
+        float3 c = color_in[id.xy].rgb;
+        float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
+        float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
+        reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
+    }
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
     float3 specular = specular_in[id.xy].rgb;
@@ -223,7 +232,7 @@ pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
 
 struct Targets {
     size: [u32; 2],
-    textures: [ID3D12Resource; 4],
+    textures: [ID3D12Resource; 5],
 }
 
 unsafe impl Send for Targets {}
@@ -260,21 +269,22 @@ fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) ->
     texture.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
 }
 
-fn targets(device: &ID3D12Device, size: [u32; 2]) -> Result<[ID3D12Resource; 4], String> {
+fn targets(device: &ID3D12Device, size: [u32; 2]) -> Result<[ID3D12Resource; 5], String> {
     let mut guard = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(t) = guard.as_ref() && t.size == size {
         return Ok(t.textures.clone());
     }
-    let made = (|| -> windows::core::Result<[ID3D12Resource; 4]> {
+    let made = (|| -> windows::core::Result<[ID3D12Resource; 5]> {
         Ok([
             create_texture(device, size, FORMAT)?,
             create_texture(device, size, FORMAT)?,
             create_texture(device, size, FORMAT)?,
             create_texture(device, size, HIT_FORMAT)?,
+            create_texture(device, size, REACTIVE_FORMAT)?,
         ])
     })()
     .map_err(|e| format!("failed creating {}x{} RR guide textures: {e}", size[0], size[1]))?;
-    tracing::info!(?size, "Ray Reconstruction: created 3x RGBA16F + R16F guide textures");
+    tracing::info!(?size, "Ray Reconstruction: created 3x RGBA16F + R16F + R8_UNORM guide textures");
     *guard = Some(Targets { size, textures: made.clone() });
     Ok(made)
 }
@@ -283,7 +293,8 @@ fn make_views(
     device: &ID3D12Device,
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
-    outputs: &[ID3D12Resource; 4],
+    color: Option<&ID3D12Resource>,
+    outputs: &[ID3D12Resource; 5],
 ) -> windows::core::Result<ID3D12DescriptorHeap> {
     let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
@@ -295,7 +306,7 @@ fn make_views(
     unsafe {
         let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: 9,
+            NumDescriptors: 11,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             ..Default::default()
         })?;
@@ -307,21 +318,29 @@ fn make_views(
         }
         let hit_format = hit.map_or(DXGI_FORMAT_R32_FLOAT, |h| h.GetDesc().Format);
         device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
+        let color_format = color.map_or(FORMAT, |c| c.GetDesc().Format);
+        device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
         for (i, output) in outputs.iter().enumerate() {
+            let format = match i {
+                3 => HIT_FORMAT,
+                4 => REACTIVE_FORMAT,
+                _ => FORMAT,
+            };
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: if i == 3 { HIT_FORMAT } else { FORMAT },
+                Format: format,
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
             };
-            device.CreateUnorderedAccessView(output, None, Some(&desc), at(5 + i));
+            device.CreateUnorderedAccessView(output, None, Some(&desc), at(6 + i));
         }
         Ok(heap)
     }
 }
 
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool) -> [u32; 16] {
+fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; 16] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, u32::from(hit)];
+    let flags = u32::from(hit) | (u32::from(reactive) << 1);
+    let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags];
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
             words[4 + row * 4..7 + row * 4].copy_from_slice(&[axis[0], axis[1], axis[2]].map(f32::to_bits));
@@ -331,8 +350,8 @@ fn constants(render: [u32; 2], view: Option<super::View>, hit: bool) -> [u32; 16
     words
 }
 
-fn barriers_for(outputs: &[ID3D12Resource; 4]) -> ([Texture; 4], [Texture; 4]) {
-    let pairs: [[Texture; 2]; 4] = std::array::from_fn(|i| srv_to_uav_around(&outputs[i]));
+fn barriers_for(outputs: &[ID3D12Resource; 5]) -> ([Texture; 5], [Texture; 5]) {
+    let pairs: [[Texture; 2]; 5] = std::array::from_fn(|i| srv_to_uav_around(&outputs[i]));
     let to_uav = std::array::from_fn(|i| pairs[i][0]);
     let to_srv = std::array::from_fn(|i| pairs[i][1]);
     (to_uav, to_srv)
@@ -344,16 +363,17 @@ pub(super) fn record(
     kinds: Kinds,
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
+    color: Option<&ID3D12Resource>,
     view: Option<super::View>,
-) -> Result<[ID3D12Resource; 4], String> {
+) -> Result<[ID3D12Resource; 5], String> {
     let Some(host) = crate::host::host() else {
         return Err("host device unavailable".to_owned());
     };
     let made = made(&host.device, kinds)?;
     let outputs = targets(&host.device, render)?;
-    let heap = make_views(&host.device, inputs, hit, &outputs)
+    let heap = make_views(&host.device, inputs, hit, color, &outputs)
         .map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
-    let words = constants(render, view, hit.is_some());
+    let words = constants(render, view, hit.is_some(), color.is_some());
     for tex in &outputs {
         list.keep(tex);
     }

@@ -1742,6 +1742,8 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         tracing::info!("host device: D3D12 device made");
+        // Before anything else has a static sampler (larpcity/larp #1858 + #3431).
+        crate::pipeline::samplers::prime(&device);
         Ok(Host {
             device,
             queues: [queue, compute],

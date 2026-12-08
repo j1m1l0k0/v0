@@ -96,12 +96,17 @@ impl Default for GraphicsState {
 }
 
 impl GraphicsState {
-    /// Whether this pipeline draws depth-tested world geometry or depth-only
-    /// shadow/pre-pass geometry, which is safe to compile asynchronously on
-    /// background workers while skipping draws for 1–2 frames (keeps
-    /// fullscreen lighting, post-processing, and UI passes synchronous).
+    /// Whether this pipeline draws depth-tested color world geometry that is
+    /// safe to compile asynchronously on background workers while skipping
+    /// draws for 1–2 frames. Depth-only passes (`NumRenderTargets == 0`, e.g.
+    /// static shadow-cache cascades and shadow maps) stay synchronous so the
+    /// shadow cache never commits with dropped casters for the first 15–30 s
+    /// of play; fullscreen lighting, post-processing, and UI also stay
+    /// synchronous.
     pub(crate) fn is_depth_tested_geometry(&self) -> bool {
-        self.depth.DepthEnable.as_bool() && self.depth_format != DXGI_FORMAT_UNKNOWN
+        self.depth.DepthEnable.as_bool()
+            && self.depth_format != DXGI_FORMAT_UNKNOWN
+            && self.targets.NumRenderTargets > 0
     }
 }
 
@@ -850,6 +855,8 @@ impl HostPipeline {
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
+        // Where the driver keeps the static samplers (`super::samplers`).
+        let mut places: Vec<u8> = Vec::new();
         let mut bound = Vec::new();
         for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad)?;
@@ -1005,6 +1012,7 @@ impl HostPipeline {
                     });
                 }
             }
+            places.extend(super::samplers::places(&host.device, &t.static_samplers));
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
@@ -1047,6 +1055,15 @@ impl HostPipeline {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
             }
+        };
+        // Only names the cached blobs from here on.
+        let root_blob: Cow<'_, [u8]> = if places.is_empty() {
+            Cow::Borrowed(&root_blob)
+        } else {
+            let mut combined = Vec::with_capacity(root_blob.len() + places.len());
+            combined.extend_from_slice(&root_blob);
+            combined.extend_from_slice(&places);
+            Cow::Owned(combined)
         };
         let code = |i: usize| {
             stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
@@ -1973,9 +1990,9 @@ mod tests {
         let mut g = GraphicsState::default();
         assert!(!g.is_depth_tested_geometry());
 
-        // Depth-only / shadow pass (NumRenderTargets = 0, D32_FLOAT) -> async.
+        // Depth-only / shadow pass (NumRenderTargets = 0, D32_FLOAT) -> sync so static shadow caches never drop casters.
         g.depth_format = DXGI_FORMAT_D32_FLOAT;
-        assert!(g.is_depth_tested_geometry());
+        assert!(!g.is_depth_tested_geometry());
 
         // Depth-tested world geometry (NumRenderTargets = 1, D32_FLOAT) -> async.
         g.targets.NumRenderTargets = 1;
