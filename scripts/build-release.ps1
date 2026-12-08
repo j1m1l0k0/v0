@@ -127,7 +127,7 @@ $backup = Join-Path $stage 'previous'
 $rootFiles = @('vodka.exe', 'vodka-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
 $subfolders = @{
     'scripts' = '^get-runtimes\.ps1$'
-    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|NIS-LICENSE)\.txt$'
+    'licenses' = '^D3D12MA-(LICENSE|NOTICES)\.txt$'
     'shader-replace' = '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)$'
 }
 
@@ -167,7 +167,6 @@ try {
     $notices = @{
         'D3D12MA-LICENSE.txt' = 'crates\larp-gpu\d3d12ma\LICENSE.txt'
         'D3D12MA-NOTICES.txt' = 'crates\larp-gpu\d3d12ma\NOTICES.txt'
-        'NIS-LICENSE.txt' = 'crates\larp-gpu\src\nis\LICENSE.txt'
     }
     foreach ($name in $notices.Keys) {
         Copy-Item -LiteralPath (Join-Path $repo $notices[$name]) -Destination (Join-Path $payload "licenses\$name")

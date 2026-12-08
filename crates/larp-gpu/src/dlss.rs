@@ -1540,7 +1540,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let fov = read(desc, 0x1A4);
         let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
         let sharpen_src = crate::sharpen::prepare_dlss_target(out, hdr);
-        let dlss_out = sharpen_src.as_ref().map_or(out, |(r, _)| {
+        let dlss_out = sharpen_src.as_ref().map_or(out, |(r, _, _)| {
             list.keep(r);
             r.as_raw()
         });
@@ -1630,8 +1630,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
 
         if code == FFX_OK {
-            if let Some((src, strength)) = sharpen_src {
-                crate::sharpen::record_from(list, state, &src, out, hdr, strength);
+            if let Some((src, strength, mode)) = sharpen_src {
+                crate::sharpen::record_from(list, state, &src, out, hdr, strength, mode);
             }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
