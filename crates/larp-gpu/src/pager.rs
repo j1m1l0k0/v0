@@ -479,6 +479,31 @@ struct State {
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
+    /// Pages kept committed after being given back (`LARP_ARENA_KEEP`, default 256 MB):
+    /// one bit per arena page, plus the total kept page count.
+    kept_bits: Vec<u64>,
+    kept: u32,
+}
+
+/// Up to this many arena pages given back stay committed instead of being
+/// decommitted (`VirtualFree`) and re-committed on the next allocation.
+/// Default 256 MB; set `LARP_ARENA_KEEP=0` to disable.
+fn keep_pages() -> u32 {
+    static PAGES: OnceLock<u32> = OnceLock::new();
+    *PAGES.get_or_init(|| {
+        let mb: u64 = std::env::var("LARP_ARENA_KEEP")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(256);
+        let pages = (mb.min(1 << 20) << 20) / PAGE as u64;
+        if pages > 0 {
+            tracing::info!(
+                mb,
+                "streamed memory: up to {mb} MB of returned arena pages stay committed (set LARP_ARENA_KEEP=0 to disable)"
+            );
+        }
+        pages as u32
+    })
 }
 
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
@@ -516,7 +541,63 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             counted: 0,
+            kept_bits: vec![0; (pages as usize).div_ceil(64)],
+            kept: 0,
         }
+    }
+
+    fn let_go_at(
+        base: usize,
+        kept_bits: &mut [u64],
+        kept: &mut u32,
+        page: u32,
+        pages: u32,
+    ) {
+        let limit = keep_pages();
+        if limit > 0 && *kept + pages <= limit {
+            for p in page..page + pages {
+                let (w, b) = ((p / 64) as usize, p % 64);
+                if let Some(word) = kept_bits.get_mut(w)
+                    && *word & (1 << b) == 0
+                {
+                    *word |= 1 << b;
+                    *kept += 1;
+                }
+            }
+            return;
+        }
+        Self::decommit_at(base, page, pages);
+    }
+
+    fn all_kept(&self, page: u32, pages: u32) -> bool {
+        if self.kept < pages {
+            return false;
+        }
+        for p in page..page + pages {
+            let (w, b) = ((p / 64) as usize, p % 64);
+            if self.kept_bits.get(w).is_none_or(|word| *word & (1 << b) == 0) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn unkeep(&mut self, page: u32, pages: u32) -> u32 {
+        if self.kept == 0 {
+            return 0;
+        }
+        let mut taken = 0u32;
+        for p in page..page + pages {
+            let (w, b) = ((p / 64) as usize, p % 64);
+            if let Some(word) = self.kept_bits.get_mut(w)
+                && *word & (1 << b) != 0
+            {
+                *word &= !(1 << b);
+                self.kept -= 1;
+                taken += 1;
+            }
+        }
+        taken
     }
 
     fn address(&self, page: u32) -> usize {
@@ -554,7 +635,7 @@ impl State {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
-            self.decommit(page, committed);
+            Self::let_go_at(self.base, &mut self.kept_bits, &mut self.kept, page, committed);
             self.buddy.give(page, order);
         }
     }
@@ -562,12 +643,13 @@ impl State {
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
         let base = self.base;
-        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        let (resting, buddy, kept_bits, kept) =
+            (&mut self.resting, &mut self.buddy, &mut self.kept_bits, &mut self.kept);
         settle_resting(
             resting,
             |page, order| Self::written_at(base, page, order),
             |page, order, committed| {
-                Self::decommit_at(base, page, committed);
+                Self::let_go_at(base, kept_bits, kept, page, committed);
                 buddy.give(page, order);
             },
         );
@@ -575,7 +657,11 @@ impl State {
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
     /// free ones (none of them committed); false if the host refused.
-    fn commit(&self, page: u32, pages: u32) -> bool {
+    fn commit(&mut self, page: u32, pages: u32) -> bool {
+        if self.all_kept(page, pages) {
+            self.unkeep(page, pages);
+            return true;
+        }
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
         let started = std::time::Instant::now();
@@ -593,16 +679,9 @@ impl State {
             return false;
         }
         add(COMMITS, 1);
-        COMMITTED.fetch_add(len as u64, Relaxed);
+        let kept_taken = self.unkeep(page, pages);
+        COMMITTED.fetch_add(len as u64 - u64::from(kept_taken) * PAGE as u64, Relaxed);
         true
-    }
-
-    /// The `pages` committed pages from `page`, of a block that goes back
-    /// to the free ones, go back to the system. Refused (said): they stay
-    /// committed and counted, a later hand-out's commit finds them so, and
-    /// the count of committed bytes runs high by them from then on.
-    fn decommit(&self, page: u32, pages: u32) {
-        Self::decommit_at(self.base, page, pages);
     }
 
     fn decommit_at(base: usize, page: u32, pages: u32) {

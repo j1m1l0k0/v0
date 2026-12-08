@@ -134,11 +134,75 @@ pub struct Connection {
     state: Mutex<State>,
 }
 
+enum Decoder {
+    Lib(larp_opus::Decoder),
+    Pure(OpusDecoder),
+}
+
+/// Whether `libopus 1.5.2` is used for Opus decoding (default ON;
+/// set `LARP_OPUS=pure` to fall back to `opus-pure`).
+fn use_libopus() -> bool {
+    static USE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *USE.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_OPUS").as_deref().map(str::trim),
+            Ok("pure") | Ok("opus-pure") | Ok("0")
+        );
+        if on {
+            tracing::info!("audio decoder: Opus packets decoded with libopus 1.5.2 (set LARP_OPUS=pure for opus-pure)");
+        }
+        on
+    })
+}
+
+impl Decoder {
+    fn new(rate: u32, channels: usize) -> Result<Self, String> {
+        if use_libopus() {
+            larp_opus::Decoder::new(rate, channels)
+                .map(Self::Lib)
+                .map_err(|e| format!("libopus {}", e.0))
+        } else {
+            OpusDecoder::new(rate as i32, channels)
+                .map(Self::Pure)
+                .map_err(|e| format!("{e:?}"))
+        }
+    }
+
+    fn channels(&self) -> usize {
+        match self {
+            Self::Lib(d) => d.channels(),
+            Self::Pure(d) => d.channels(),
+        }
+    }
+
+    fn reset_state(&mut self) {
+        match self {
+            Self::Lib(d) => {
+                let _ = d.reset_state();
+            }
+            Self::Pure(d) => {
+                let _ = d.reset_state();
+            }
+        }
+    }
+
+    fn decode(&mut self, packet: &[u8], max_frames: usize, pcm: &mut [f32]) -> Result<usize, String> {
+        match self {
+            Self::Lib(d) => d
+                .decode(packet, max_frames, pcm)
+                .map_err(|e| format!("libopus {}", e.0)),
+            Self::Pure(d) => d
+                .decode(packet, max_frames, pcm)
+                .map_err(|e| format!("{e:?}")),
+        }
+    }
+}
+
 struct Shared {
     event: usize,
     options: u32,
-    streams: Vec<Mutex<Option<OpusDecoder>>>,
-    spare: Mutex<Vec<OpusDecoder>>,
+    streams: Vec<Mutex<Option<Decoder>>>,
+    spare: Mutex<Vec<Decoder>>,
     /// Commands queued and not yet run: disconnecting waits for them.
     in_flight: AtomicU32,
     /// Signalled results done and not yet dequeued (LarpCity `#3858`).
@@ -278,11 +342,11 @@ fn execute(shared: &Shared, stream: usize, command: Command, before: ApuResult) 
                         .map(|at| spare.swap_remove(at))
                 };
                 if let Some(mut d) = reused {
-                    let _ = d.reset_state();
+                    d.reset_state();
                     *decoder = Some(d);
                     S_OK
                 } else {
-                    match OpusDecoder::new(48_000, channels as usize) {
+                    match Decoder::new(48_000, channels as usize) {
                         Ok(d) if (1..=2).contains(&channels) => {
                             *decoder = Some(d);
                             S_OK
@@ -302,7 +366,7 @@ fn execute(shared: &Shared, stream: usize, command: Command, before: ApuResult) 
         }
         Command::Reset => {
             if let Some(d) = decoder.as_mut() {
-                let _ = d.reset_state();
+                d.reset_state();
             }
         }
         Command::Notify => {}
@@ -508,7 +572,7 @@ pub extern "system" fn XApuEnqueueCommand(
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
 fn process(
-    decoder: &mut OpusDecoder,
+    decoder: &mut Decoder,
     options: u32,
     command: &Process,
     pcm: &mut Vec<f32>,
