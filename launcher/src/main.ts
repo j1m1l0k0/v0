@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
 import {
@@ -73,6 +74,7 @@ import type {
 } from './types'
 import './theme.css'
 import './style.css'
+import './shell.css'
 
 const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: 'Play', label: 'Play', icon: icons.play },
@@ -366,6 +368,8 @@ function updateSyncPill(): void {
     pill.classList.remove('is-busy')
     pill.innerHTML = `<span class="dot ok"></span><span>Auto-saved</span>`
   }
+  pill.classList.toggle('is-flash', savingCount === 0 && !!saveFlashText)
+  pill.title = 'Changes save automatically'
 }
 
 function saveConfig(flashLabel?: string): Promise<void> {
@@ -518,14 +522,22 @@ function ingestLogMetrics(line: LogLine): void {
  * Chrome, Navigation & Live Indicator Updates
  * ============================================================================ */
 
+function getPageTitleHtml(): string {
+  if (tab !== 'Play') return esc(tab)
+  if (process?.active && process.kind === 'play') return 'Playing <b>GTA VI</b>'
+  if (process?.active && process.kind === 'shaders') return 'Preparing <b>shaders</b>'
+  if (!ready) return 'Set up <b>VODKA</b>'
+  return 'Ready to <b>play</b>'
+}
+
 function getTopbarSubtitle(): string {
   switch (tab) {
     case 'Play':
-      return hardware?.gpu
-        ? `${compactGpuName(hardware.gpu)}${hardware.vramBytes ? ' · ' + formatBytes(hardware.vramBytes) : ''}`
-        : 'VODKA · by skuza'
+      return ready
+        ? `VODKA v${boot?.appVersion ?? ''} · Quick settings save automatically and apply when the game starts.`
+        : 'Two steps: point VODKA at the game and at vodka.exe. Everything else is set up for you.'
     case 'Settings':
-      return 'Changes save automatically'
+      return 'Synced with settings.ini and the launcher config. Changes save automatically and apply the next time the game starts.'
     case 'Runtimes': {
       const verified = packages.filter(p => p.status === 'Verified').length
       return runtimesChecked
@@ -650,19 +662,25 @@ function updateChrome(): void {
 
   const titleEl = el('topbar-title')
   const metaEl = el('topbar-meta')
-  if (titleEl) titleEl.textContent = tab
+  if (titleEl) titleEl.innerHTML = getPageTitleHtml()
   if (metaEl) metaEl.textContent = getTopbarSubtitle()
   updateTopbarLiveChip()
   updatePaletteTrigger()
 
   const quickLaunch = el<HTMLButtonElement>('topbar-launch')
   if (quickLaunch) {
-    quickLaunch.hidden = tab === 'Play'
     const isRunning = !!process?.active
-    quickLaunch.innerHTML = isRunning
-      ? `${icons.stop}<span>${process?.kind === 'play' ? 'Stop' : 'Cancel'}</span>`
-      : `${icons.play}<span>${starting ? 'Starting…' : 'Play'}</span>`
+    const label = isRunning
+      ? stopping
+        ? process?.kind === 'play' ? 'Stopping…' : 'Canceling…'
+        : process?.kind === 'play' ? 'Stop' : 'Cancel'
+      : starting
+        ? 'Starting…'
+        : 'Play'
+    quickLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${label}</span>`
+    quickLaunch.classList.toggle('is-running', isRunning)
     quickLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
+    quickLaunch.title = !isRunning && !ready ? 'Finish setup on the Play page first' : ''
   }
 
   updateHeroButtons()
@@ -779,23 +797,8 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
  * PLAY VIEW (First-Run 2-Step Setup OR Ready Quick-Launch + Quick Graphics)
  * ============================================================================ */
 
+// The Play/Stop button lives in the footer (updateChrome); the Play page only shows live stats.
 function updateHeroButtons(): void {
-  const playBtn = el<HTMLButtonElement>('hero-play')
-  if (!playBtn) return
-  const isPlaying = !!process?.active && process.kind === 'play'
-  const isOtherRunning = !!process?.active && process.kind !== 'play'
-
-  if (isPlaying) {
-    playBtn.innerHTML = `${icons.stop}<span>${stopping ? 'Stopping…' : 'Stop Game'}</span>`
-    playBtn.disabled = stopping
-  } else if (isOtherRunning) {
-    playBtn.innerHTML = `${icons.stop}<span>${stopping ? 'Canceling…' : 'Cancel'}</span>`
-    playBtn.disabled = stopping
-  } else {
-    playBtn.innerHTML = `${icons.play}<span>${starting ? 'Starting…' : 'Play'}</span>`
-    playBtn.disabled = starting || runtimeBusy || updateInstalling || !ready
-  }
-
   updateHeroLiveReadout()
 }
 
@@ -813,10 +816,10 @@ function updateHeroLiveReadout(): void {
     elapsedEl.textContent = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
   }
   if (fpsEl) {
-    fpsEl.textContent = telemetry.fps != null ? `${telemetry.fps.toFixed(1)} FPS` : '— FPS'
+    fpsEl.innerHTML = telemetry.fps != null ? `${telemetry.fps.toFixed(1)}<small>fps</small>` : '—'
   }
   if (msEl) {
-    msEl.textContent = telemetry.frameMs != null ? `${telemetry.frameMs.toFixed(1)} ms` : 'LIVE'
+    msEl.innerHTML = telemetry.frameMs != null ? `${telemetry.frameMs.toFixed(1)}<small>ms</small>` : '—'
   }
 }
 
@@ -881,11 +884,7 @@ function renderFirstRunSetup(): string {
         : ''
 
   return `
-    <section class="card onboarding-card" aria-label="First-time setup">
-      <div class="onboarding-head">
-        <h2>Ready to set up</h2>
-        <p>Point the launcher at your game folder and <code>vodka.exe</code>. Everything else is configured automatically.</p>
-      </div>
+    <section class="onboarding-card" aria-label="First-time setup">
       <ol class="setup-steps">
         <li class="setup-step ${step1Done ? 'done' : 'now'}">
           <span class="step-num">${step1Done ? icons.check : '1'}</span>
@@ -988,44 +987,51 @@ function renderQuickGraphicsInner(): string {
   const fgOff = fg === 'default' || fg === 'off'
   const gen = settingValue('frame_generator')
 
+  const row = (label: string, hint: string, control: string): string => `
+      <div class="quick-item">
+        <div class="quick-copy">
+          <span class="quick-label">${label}</span>
+          <small class="quick-hint">${hint}</small>
+        </div>
+        <div class="quick-pair">${control}</div>
+      </div>`
+
   return `
     <div class="quick-grid">
-      <div class="quick-item">
-        <span class="quick-label">Console Profile</span>
-        ${renderSegmentedHtml('option', 'console', config.launch.console, [
+      ${row(
+        'Console profile',
+        'Which Xbox the game runs as. Series S asks less of the GPU.',
+        renderSegmentedHtml('option', 'console', config.launch.console, [
           { value: 'series-s', label: 'Series S' },
           { value: 'series-x', label: 'Series X' },
-        ])}
-      </div>
-      <div class="quick-item">
-        <span class="quick-label">Resolution</span>
-        ${renderResolutionSelectHtml('quick-resolution')}
-      </div>
-      <div class="quick-item">
-        <span class="quick-label">Upscaler</span>
-        <div class="quick-pair">
-          ${renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler)}
-          ${renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off')}
-        </div>
-      </div>
-      <div class="quick-item">
-        <span class="quick-label">Frame Generation</span>
-        <div class="quick-pair">
-          ${renderSegmentedHtml('setting', 'frame_generation', fg, segmentedTitleControls.frame_generation)}
-          ${renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff)}
-        </div>
-      </div>
-      <div class="quick-item">
-        <span class="quick-label">Ray Tracing</span>
-        ${renderSegmentedHtml('option', 'rt', config.launch.rt, [
+        ]),
+      )}
+      ${row('Resolution', 'Size of the game window.', renderResolutionSelectHtml('quick-resolution'))}
+      ${row(
+        'Upscaler',
+        'Draws at a lower resolution and upscales the picture.',
+        renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler) +
+          renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
+      )}
+      ${row(
+        'Frame generation',
+        'Inserts generated frames between rendered ones.',
+        renderSegmentedHtml('setting', 'frame_generation', fg, segmentedTitleControls.frame_generation) +
+          renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
+      )}
+      ${row(
+        'Ray tracing',
+        'Hardware ray tracing. Off is faster.',
+        renderSegmentedHtml('option', 'rt', config.launch.rt, [
           { value: 'hardware', label: 'Hardware' },
           { value: 'off', label: 'Off' },
-        ])}
-      </div>
-      <div class="quick-item">
-        <span class="quick-label">FPS Cap</span>
-        ${renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate)}
-      </div>
+        ]),
+      )}
+      ${row(
+        'FPS cap',
+        'Highest frame rate the game runs at.',
+        renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),
+      )}
     </div>
     ${renderMfgBannerOnPlay()}`
 }
@@ -1081,30 +1087,21 @@ function renderPlay(): string {
 
   return `
     <div class="play-stack">
-      <section class="hero-card" aria-label="Launch controls">
-        <div class="hero-main">
-          <div class="hero-actions">
-            <button type="button" class="btn primary btn-hero-play" id="hero-play" data-action="hero-play">
-              ${icons.play}<span>Play</span>
-            </button>
-            <button type="button" class="btn btn-hero-secondary" data-process="shaders">
-              ${icons.shaders}<span>Prepare Shaders</span>
-            </button>
-          </div>
-          <div class="hero-telemetry" id="hero-telemetry" hidden>
-            <span class="dot live"></span>
-            <div class="telemetry-block">
-              <span class="telemetry-label">Elapsed</span>
-              <span class="telemetry-val" id="telemetry-elapsed">00:00</span>
-            </div>
-            <span class="telemetry-divider" aria-hidden="true"></span>
-            <div class="telemetry-block">
-              <span class="telemetry-label" id="telemetry-ms">LIVE</span>
-              <span class="telemetry-val" id="telemetry-fps">— FPS</span>
-            </div>
-          </div>
+      <section class="live-panel" id="hero-telemetry" aria-label="Live game stats" hidden>
+        <div class="live-stat">
+          <span class="live-stat-label">Frame rate</span>
+          <span class="live-stat-val" id="telemetry-fps">—</span>
         </div>
-        <div class="shader-drawer" id="shader-drawer" hidden>
+        <div class="live-stat">
+          <span class="live-stat-label">Frame time</span>
+          <span class="live-stat-val" id="telemetry-ms">—</span>
+        </div>
+        <div class="live-stat">
+          <span class="live-stat-label">Session</span>
+          <span class="live-stat-val" id="telemetry-elapsed">00:00</span>
+        </div>
+      </section>
+        <div class="shader-drawer" id="shader-drawer" aria-label="Shader preparation" hidden>
           <div class="shader-drawer-top">
             <div class="shader-drawer-title">
               <span class="dot live"></span>
@@ -1126,14 +1123,10 @@ function renderPlay(): string {
             <div class="shader-counter"><dt>Elapsed</dt><dd id="shader-c-elapsed">00:00</dd></div>
           </dl>
         </div>
-      </section>
 
-      <section class="card quick-card" aria-label="Quick graphics settings">
-        <div class="card-head">
-          <div class="card-head-left">
-            <h2 class="card-title">Quick Settings</h2>
-            <span class="card-subtitle">Saved automatically</span>
-          </div>
+      <section class="quick-card" aria-label="Quick graphics settings">
+        <div class="section-head">
+          <h2 class="section-title">Quick settings</h2>
           <button type="button" class="link-btn" data-jump-settings="graphics">
             <span>All settings</span>${icons.arrowRight}
           </button>
@@ -1656,6 +1649,15 @@ function renderAppearanceSection(): string {
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label-row">
+              <span class="setting-label">Interface size</span>
+            </div>
+            <p class="setting-desc">Auto grows the launcher with its window, so a maximized window on a big screen gets bigger text and controls.</p>
+          </div>
+          <div class="setting-control-cell">${renderUiScaleControl()}</div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
               <span class="setting-label">Color Theme</span>
             </div>
             <p class="setting-desc">Applies to the VODKA launcher and all in-game overlays (F9 performance HUD, F10 menu, pipeline progress). Default: Ember.</p>
@@ -2107,9 +2109,13 @@ function drawSettingsTabContent(): void {
 function renderSettings(): string {
   return `
     <div class="settings-shell">
-      <div class="settings-header">
-        <div class="settings-header-left">
-          <p class="settings-sub">Synced directly with <code>settings.ini</code> and launcher config — changes apply on next launch.</p>
+      <div class="tabs-row">
+        <div class="underline-tabs" role="tablist" aria-label="Settings categories">
+          ${settingsTabs
+            .map(
+              t => `<button type="button" class="underline-tab" role="tab" data-settings-tab="${t.id}" aria-selected="${settingsTab === t.id}">${esc(t.label)}</button>`,
+            )
+            .join('')}
         </div>
         <div class="settings-header-right">
           <span class="sync-pill" id="settings-sync-pill"><span class="dot ok"></span><span>Auto-saved</span></span>
@@ -2117,13 +2123,6 @@ function renderSettings(): string {
             ${icons.revert}<span>Reset tab</span>
           </button>
         </div>
-      </div>
-      <div class="underline-tabs" role="tablist" aria-label="Settings categories">
-        ${settingsTabs
-          .map(
-            t => `<button type="button" class="underline-tab" role="tab" data-settings-tab="${t.id}" aria-selected="${settingsTab === t.id}">${esc(t.label)}</button>`,
-          )
-          .join('')}
       </div>
       <div class="settings-content" id="settings-content"></div>
     </div>`
@@ -3389,7 +3388,14 @@ function wireEvents(): void {
     if (!button) return
 
     try {
-      if (button.dataset.kbCancel) {
+      if (button.dataset.uiScale) {
+        writeUiScale(button.dataset.uiScale)
+        for (const b of document.querySelectorAll<HTMLButtonElement>('[data-ui-scale]')) {
+          b.setAttribute('aria-pressed', String(b.dataset.uiScale === button.dataset.uiScale))
+        }
+        await applyUiScale()
+        return
+      } else if (button.dataset.kbCancel) {
         capturingBind = null
         drawSettingsTabContent()
         return
@@ -3741,6 +3747,71 @@ function wireEvents(): void {
  * Shell Bootstrap
  * ============================================================================ */
 
+/* ============================================================================
+ * UI Scale: the whole page zooms with the window (like a console launcher), so a
+ * maximized window on a big screen gets bigger type and controls instead of empty
+ * space. Design size 1040x700 = 100 %. A fixed scale can be picked in Appearance.
+ * ============================================================================ */
+
+const UI_SCALE_KEY = 'vodka.uiScale'
+const UI_SCALE_CHOICES: [string, string][] = [
+  ['auto', 'Auto'],
+  ['0.9', '90%'],
+  ['1', '100%'],
+  ['1.15', '115%'],
+  ['1.3', '130%'],
+]
+let appliedZoom = 0
+
+function readUiScale(): string {
+  try {
+    const value = localStorage.getItem(UI_SCALE_KEY)
+    return value && UI_SCALE_CHOICES.some(([v]) => v === value) ? value : 'auto'
+  } catch {
+    return 'auto'
+  }
+}
+
+function writeUiScale(value: string): void {
+  try {
+    localStorage.setItem(UI_SCALE_KEY, value)
+  } catch {
+    // storage unavailable: the choice lasts for this session only
+  }
+}
+
+async function autoUiZoom(): Promise<number> {
+  try {
+    const win = getCurrentWindow()
+    const [size, factor] = await Promise.all([win.innerSize(), win.scaleFactor()])
+    const fit = Math.min(size.width / factor / 1040, size.height / factor / 700)
+    return Math.min(1.5, Math.max(0.85, Math.round(fit * 20) / 20))
+  } catch {
+    return 1
+  }
+}
+
+async function applyUiScale(): Promise<void> {
+  const pref = readUiScale()
+  const zoom = pref === 'auto' ? await autoUiZoom() : Number(pref)
+  if (!Number.isFinite(zoom) || Math.abs(zoom - appliedZoom) < 0.001) return
+  appliedZoom = zoom
+  try {
+    await getCurrentWebview().setZoom(zoom)
+  } catch {
+    // outside Tauri (vite dev in a browser): CSS zoom is close enough
+    document.documentElement.style.zoom = String(zoom)
+  }
+}
+
+function renderUiScaleControl(): string {
+  const current = readUiScale()
+  return `<div class="segmented" role="radiogroup" aria-label="Interface size">${UI_SCALE_CHOICES.map(
+    ([value, label]) =>
+      `<button type="button" class="seg-btn" data-ui-scale="${value}" aria-pressed="${value === current}">${label}</button>`,
+  ).join('')}</div>`
+}
+
 async function syncWindowMaxState(): Promise<void> {
   try {
     const maximized = await getCurrentWindow().isMaximized()
@@ -3761,11 +3832,6 @@ function mountShell(): void {
   app.innerHTML = `
     <div class="app-frame" id="app-frame">
       <div class="titlebar" data-tauri-drag-region>
-        <div class="titlebar-brand" data-tauri-drag-region>
-          <span class="titlebar-mark" aria-hidden="true">${icons.brand}</span>
-          <span class="titlebar-name" data-tauri-drag-region>VODKA</span>
-          <span class="titlebar-pill" data-tauri-drag-region>BY SKUZA</span>
-        </div>
         <div class="win-controls" aria-label="Window controls">
           <button type="button" class="win-btn" data-action="win-min" title="Minimize" aria-label="Minimize window">${icons.winMin}</button>
           <button type="button" class="win-btn" id="win-max-btn" data-action="win-max" title="Maximize" aria-label="Maximize window">${icons.winMax}</button>
@@ -3775,6 +3841,10 @@ function mountShell(): void {
 
       <div class="shell">
         <aside class="rail" aria-label="Launcher navigation">
+          <div class="wordmark" data-tauri-drag-region aria-label="VODKA by skuza">
+            <span class="wordmark-name" data-tauri-drag-region>VODKA</span>
+            <span class="wordmark-by" data-tauri-drag-region>by skuza</span>
+          </div>
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="Primary views">
             ${TABS.map(
               item => `
@@ -3790,10 +3860,6 @@ function mountShell(): void {
             ).join('')}
           </nav>
           <div class="rail-footer">
-            <button type="button" class="rail-status-btn" data-action="rail-status" title="Inspect current status">
-              <span class="dot" id="rail-status-dot"></span>
-              <span class="rail-status-text" id="rail-status-text">Initializing…</span>
-            </button>
             <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Check GitHub Releases for updates">
               <span class="rail-update-ver">v0.2.0</span>
               <span class="rail-update-label">Check updates</span>
@@ -3802,24 +3868,12 @@ function mountShell(): void {
         </aside>
 
         <div class="workspace">
-          <header class="topbar">
-            <div class="topbar-left">
-              <h1 class="topbar-title" id="topbar-title">Play</h1>
-              <span class="topbar-meta" id="topbar-meta"></span>
-            </div>
-            <div class="topbar-right">
-              <button type="button" class="live-chip" id="topbar-live-chip" data-action="rail-status" hidden>
-                <span class="dot live"></span>
-                <span class="live-chip-label" id="topbar-live-label"></span>
-              </button>
-              <button type="button" class="btn primary sm" id="topbar-launch" data-action="topbar-launch" hidden>
-                ${icons.play}<span>Play</span>
-              </button>
-            </div>
-          </header>
-
           <main class="canvas" id="canvas">
             <div class="canvas-inner">
+              <header class="page-head">
+                <h1 class="page-title" id="topbar-title">Play</h1>
+                <p class="page-meta" id="topbar-meta"></p>
+              </header>
               <div class="update-banner" id="update-banner" role="region" aria-label="VODKA update" hidden></div>
               <div class="notice" id="notice" role="status" hidden></div>
               <div id="pane" role="tabpanel"></div>
@@ -3827,6 +3881,23 @@ function mountShell(): void {
           </main>
         </div>
       </div>
+
+      <footer class="actionbar">
+        <button type="button" class="foot-status" data-action="rail-status" title="Show details">
+          <span class="dot" id="rail-status-dot"></span>
+          <span class="rail-status-text" id="rail-status-text" aria-live="polite">Initializing…</span>
+          <span class="live-chip" id="topbar-live-chip" hidden>
+            <span class="dot live"></span>
+            <span class="live-chip-label" id="topbar-live-label"></span>
+          </span>
+        </button>
+        <button type="button" class="btn text" data-process="shaders" title="Translate and cache the game's shaders ahead of play">
+          ${icons.shaders}<span>Prepare Shaders</span>
+        </button>
+        <button type="button" class="btn primary btn-launch" id="topbar-launch" data-action="topbar-launch">
+          ${icons.play}<span>Play</span>
+        </button>
+      </footer>
     </div>
 
     <div class="drawer-backdrop" id="drawer-backdrop"></div>
@@ -3898,8 +3969,10 @@ async function main(): Promise<void> {
   wireEvents()
   renderPane()
   void syncWindowMaxState()
+  void applyUiScale()
   window.addEventListener('resize', () => {
     void syncWindowMaxState()
+    void applyUiScale()
   })
 
   if (boot.notice) {
