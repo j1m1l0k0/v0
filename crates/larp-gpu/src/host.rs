@@ -13962,6 +13962,19 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    let was = SWAPCHAIN_SIZE.swap(
+                        (u64::from(width) << 32) | u64::from(height),
+                        Ordering::AcqRel,
+                    );
+                    let (was_w, was_h) = (was >> 32, was & 0xFFFF_FFFF);
+                    let shown = SHOWN_IN.load(Ordering::Acquire);
+                    // Another aspect: a borderless window fits it again on its own thread.
+                    if was != 0
+                        && shown != 0
+                        && u64::from(width) * was_h != u64::from(height) * was_w
+                    {
+                        post_refit(HWND(shown as *mut std::ffi::c_void));
+                    }
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
                         width,
@@ -14194,6 +14207,10 @@ impl Host {
             if let Err(e) = associated {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
+            SWAPCHAIN_SIZE.store(
+                (u64::from(width) << 32) | u64::from(height),
+                Ordering::Release,
+            );
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             // Apply startup window mode asynchronously via PostMessageW to the
             // window thread so we never deadlock the Win32 message loop from
@@ -14989,6 +15006,10 @@ pub fn display_mode_status() -> String {
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     let shown = SHOWN_IN.load(Ordering::Acquire);
     if message == WM_APP_BORDERLESS && hwnd as usize == shown {
+        if wparam == REFIT {
+            refit_borderless(HWND(hwnd));
+            return true;
+        }
         let is_borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         let want_windowed = wparam == usize::from(ASKED_WINDOWED);
         if is_borderless == want_windowed {
@@ -14996,27 +15017,102 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         }
         return true;
     }
-    if message == WM_ACTIVATE && hwnd as usize == shown {
-        let topmost = WINDOWED
+    let watched = matches!(
+        message,
+        WM_ACTIVATE | WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_WINDOWPOSCHANGED
+    );
+    let borderless = if watched && hwnd as usize == shown {
+        WINDOWED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|w| w.hwnd == hwnd as usize && w.topmost);
-        if topmost {
-            let active = (wparam & 0xFFFF) != WA_INACTIVE as usize;
-            let z_after = if active { HWND_TOPMOST } else { HWND_NOTOPMOST };
-            // SAFETY: the shown window on its own thread; Z-order update only.
-            let _ = unsafe {
-                SetWindowPos(
-                    HWND(hwnd),
-                    Some(z_after),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                )
-            };
+            .filter(|w| w.hwnd == hwnd as usize)
+            .map(|w| (w.topmost, w.letterboxed, w.monitor))
+    } else {
+        None
+    };
+    if let Some((topmost, letterboxed, monitor)) = borderless {
+        let window = HWND(hwnd);
+        let z_only = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        // SAFETY: the shown window and the backdrop, on the shown window's
+        // thread; Z-order, visibility and plain queries only.
+        unsafe {
+            match message {
+                WM_ACTIVATE => {
+                    let active = (wparam & 0xFFFF) != WA_INACTIVE as usize;
+                    let minimized = (wparam >> 16) & 0xFFFF != 0;
+                    if active {
+                        if topmost {
+                            let _ = SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, z_only);
+                        }
+                        if letterboxed
+                            && !minimized
+                            && !IsIconic(window).as_bool()
+                            && let Some(backdrop) = backdrop()
+                        {
+                            let _ = SetWindowPos(
+                                backdrop,
+                                Some(window),
+                                0,
+                                0,
+                                0,
+                                0,
+                                z_only | SWP_SHOWWINDOW,
+                            );
+                        }
+                    } else {
+                        if topmost {
+                            if let Some(backdrop) = backdrop() {
+                                let _ = SetWindowPos(
+                                    backdrop,
+                                    Some(HWND_NOTOPMOST),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    z_only,
+                                );
+                            }
+                            let _ = SetWindowPos(window, Some(HWND_NOTOPMOST), 0, 0, 0, 0, z_only);
+                        }
+                        if minimized {
+                            hide_backdrop();
+                        }
+                    }
+                }
+                // A minimized game leaves no black monitor behind.
+                WM_SIZE if wparam == SIZE_MINIMIZED as usize => hide_backdrop(),
+                // Back from minimized: the activation came while still iconic,
+                // so show the backdrop here. Not a refit: that would size the
+                // window again and loop through WM_SIZE.
+                WM_SIZE if letterboxed => {
+                    if let Some(backdrop) = backdrop() {
+                        let _ = SetWindowPos(
+                            backdrop,
+                            Some(window),
+                            0,
+                            0,
+                            0,
+                            0,
+                            z_only | SWP_SHOWWINDOW,
+                        );
+                    }
+                }
+                // The title's own procedure may still move the window for these:
+                // fit again once it has.
+                WM_DISPLAYCHANGE | WM_DPICHANGED => post_refit(window),
+                WM_WINDOWPOSCHANGED => {
+                    use windows::Win32::Graphics::Gdi::{
+                        MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
+                    };
+                    if !IsIconic(window).as_bool()
+                        && MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST).0 as isize != monitor
+                    {
+                        post_refit(window);
+                    }
+                }
+                _ => {}
+            }
         }
         return false;
     }
@@ -15047,13 +15143,128 @@ struct Windowed {
     style: isize,
     ex_style: isize,
     placement: WINDOWPLACEMENT,
+    /// Promoted to `HWND_TOPMOST` while active (composed flip or letterboxed).
     topmost: bool,
+    /// Fitted inside its monitor with the black backdrop behind it.
+    letterboxed: bool,
+    /// The monitor it was fitted to (`HMONITOR` as a number).
+    monitor: isize,
 }
 
 // SAFETY: a window's handle as a number and plain values.
 unsafe impl Send for Windowed {}
 
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
+/// Packed swapchain dimensions `(width << 32) | height` for borderless aspect fitting.
+static SWAPCHAIN_SIZE: AtomicU64 = AtomicU64::new(0);
+/// Full-monitor black backdrop window behind a letterboxed borderless game window.
+static BACKDROP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `WM_APP_BORDERLESS` parameter: fit an already borderless window again
+/// ([`refit_borderless`]).
+const REFIT: usize = 3;
+
+/// Fits `(sw, sh)` inside `(mw, mh)` preserving aspect ratio; returns `(ox, oy, w, h)`.
+/// Bars of at most 1% of the monitor's side are not kept: stretching that
+/// little does not show, and a 1-3 px sliver (16:9 on a 1360x768 panel)
+/// would only cost the window covering its monitor.
+fn fit_aspect(mw: i32, mh: i32, sw: u32, sh: u32) -> (i32, i32, i32, i32) {
+    if mw <= 0 || mh <= 0 || sw == 0 || sh == 0 {
+        return (0, 0, mw, mh);
+    }
+    let (mw64, mh64, sw64, sh64) = (i64::from(mw), i64::from(mh), i64::from(sw), i64::from(sh));
+    let lhs = mw64 * sh64;
+    let rhs = mh64 * sw64;
+    if lhs < rhs {
+        let fit_h = ((lhs + sw64 / 2) / sw64) as i32;
+        if (mh - fit_h) * 100 > mh {
+            return (0, (mh - fit_h) / 2, mw, fit_h);
+        }
+    } else if lhs > rhs {
+        let fit_w = ((rhs + sh64 / 2) / sh64) as i32;
+        if (mw - fit_w) * 100 > mw {
+            return ((mw - fit_w) / 2, 0, fit_w, mh);
+        }
+    }
+    (0, 0, mw, mh)
+}
+
+/// The backdrop window, once made.
+fn backdrop() -> Option<HWND> {
+    let backdrop = BACKDROP.load(Ordering::Acquire);
+    (backdrop != 0).then_some(HWND(backdrop as *mut std::ffi::c_void))
+}
+
+fn hide_backdrop() {
+    if let Some(backdrop) = backdrop() {
+        // SAFETY: our own backdrop window; on the thread that made it.
+        let _ = unsafe { ShowWindow(backdrop, SW_HIDE) };
+    }
+}
+
+/// Asks the shown window's thread to fit the borderless window again.
+fn post_refit(hwnd: HWND) {
+    // SAFETY: posts to our presentation window; handled on its own thread (`alt_enter`).
+    let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_BORDERLESS, WPARAM(REFIT), LPARAM(0)) };
+}
+
+extern "system" fn backdrop_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_MOUSEACTIVATE {
+        let shown = SHOWN_IN.load(Ordering::Acquire);
+        if shown != 0 {
+            // SAFETY: activates our own presentation window without activating the backdrop.
+            let _ = unsafe { SetForegroundWindow(HWND(shown as *mut std::ffi::c_void)) };
+        }
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
+    // SAFETY: default handling for the backdrop window.
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+fn ensure_backdrop() -> Option<HWND> {
+    let existing = BACKDROP.load(Ordering::Acquire);
+    if existing != 0 {
+        return Some(HWND(existing as *mut std::ffi::c_void));
+    }
+    use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
+    const CLASS: PCWSTR = w!("larp-backdrop");
+    // SAFETY: creates a plain black non-activating popup window on the window's thread.
+    unsafe {
+        let instance = GetModuleHandleW(None).ok()?;
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(backdrop_proc),
+            hInstance: instance.into(),
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&class);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            CLASS,
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .ok()?;
+        BACKDROP.store(hwnd.0 as usize, Ordering::Release);
+        Some(hwnd)
+    }
+}
 
 /// What decides whether a borderless window stays a pixel short of its
 /// monitor ([`Borderless::stays_short`]).
@@ -15118,6 +15329,7 @@ fn switch_borderless(hwnd: HWND) {
     // SAFETY: our caller's window, on its own thread; plain calls on it.
     unsafe {
         if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
+            hide_backdrop();
             SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
             let _ = SetWindowPlacement(hwnd, &was.placement);
@@ -15145,6 +15357,72 @@ fn switch_borderless(hwnd: HWND) {
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
+        let Some(fit) = fit_borderless(hwnd) else {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
+            tracing::warn!("display mode: the window's monitor is not known; staying windowed");
+            return;
+        };
+        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
+            hwnd: hwnd.0 as usize,
+            style,
+            ex_style,
+            placement,
+            topmost: fit.topmost,
+            letterboxed: fit.letterboxed,
+            monitor: fit.monitor,
+        });
+    }
+}
+
+/// Fits an already borderless `hwnd` again: after the swap chain changes
+/// aspect, the display or its scaling changes, or the window lands on
+/// another monitor. On the window's thread.
+fn refit_borderless(hwnd: HWND) {
+    let ours = WINDOWED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|w| w.hwnd == hwnd.0 as usize);
+    // SAFETY: a plain query of our caller's window.
+    if !ours || unsafe { IsIconic(hwnd) }.as_bool() {
+        return;
+    }
+    if let Some(fit) = fit_borderless(hwnd) {
+        let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = windowed.as_mut().filter(|w| w.hwnd == hwnd.0 as usize) {
+            w.topmost = fit.topmost;
+            w.letterboxed = fit.letterboxed;
+            w.monitor = fit.monitor;
+        }
+    }
+}
+
+/// What [`fit_borderless`] did.
+struct Fit {
+    topmost: bool,
+    letterboxed: bool,
+    monitor: isize,
+}
+
+/// Sizes the frameless `hwnd` to the swap chain's aspect inside the monitor
+/// it is on, with the black backdrop over the rest of the monitor when that
+/// leaves bars; `None` if the monitor is not known. On the window's thread.
+fn fit_borderless(hwnd: HWND) -> Option<Fit> {
+    let _dpi = PerMonitorDpiAwareness::enter();
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    // SAFETY: our caller's window and our backdrop, on the window's thread.
+    unsafe {
+        let handle = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(handle, &mut monitor).as_bool() {
+            return None;
+        }
         let env_on = |name: &str| {
             std::env::var(name)
                 .ok()
@@ -15153,46 +15431,89 @@ fn switch_borderless(hwnd: HWND) {
         let composed = OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed)
             || env_on("LARP_NO_TEARING")
             || env_on("LARP_BORDERLESS_COMPOSED");
+        let wine = on_wine();
         let short = Borderless {
             exact: env_on("LARP_BORDERLESS_EXACT"),
             composed,
-            wine: on_wine(),
+            wine,
         }
         .stays_short();
         let m = monitor.rcMonitor;
-        let borderless_h = if short {
-            (m.bottom - m.top).saturating_sub(1)
+        let mw = m.right - m.left;
+        let mh = m.bottom - m.top;
+        let packed = SWAPCHAIN_SIZE.load(Ordering::Acquire);
+        let (sw, sh) = ((packed >> 32) as u32, packed as u32);
+        // Under Wine, winex11 makes a window full-screen only if it covers its
+        // whole monitor; a smaller window over a second one is not that.
+        let (ox, oy, fit_w, fit_h) = if wine || env_on("LARP_BORDERLESS_STRETCH") {
+            (0, 0, mw, mh)
         } else {
-            m.bottom - m.top
+            fit_aspect(mw, mh, sw, sh)
+        };
+        let letterboxed = fit_w < mw || fit_h < mh;
+        let borderless_h = if !letterboxed && short {
+            fit_h.saturating_sub(1)
+        } else {
+            fit_h
         };
         // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
+        // or when letterboxed smaller than the monitor over a full-screen black backdrop,
         // Windows Shell leaves the taskbar on top unless promoted to HWND_TOPMOST while active
         // (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
-        let z_after = if short { HWND_TOPMOST } else { HWND_TOP };
+        let topmost = short || letterboxed;
+        // Topmost only while the game is the foreground window: placed from
+        // the background (startup after the user switched away, or a settings
+        // change), a topmost game and backdrop would cover the app in use and
+        // no WA_INACTIVE would come to clear it. WM_ACTIVATE promotes it once
+        // the game is activated. HWND_NOTOPMOST is HWND_TOP for a window that
+        // is not topmost, and clears it for one a refit no longer wants topmost.
+        let foreground = GetForegroundWindow() == hwnd;
+        let (z_after, z_flags) = match (foreground, topmost) {
+            (false, _) => (None, SWP_NOZORDER),
+            (true, true) => (Some(HWND_TOPMOST), SET_WINDOW_POS_FLAGS(0)),
+            (true, false) => (Some(HWND_NOTOPMOST), SET_WINDOW_POS_FLAGS(0)),
+        };
         let _ = SetWindowPos(
             hwnd,
-            Some(z_after),
-            m.left,
-            m.top,
-            m.right - m.left,
+            z_after,
+            m.left + ox,
+            m.top + oy,
+            fit_w,
             borderless_h,
-            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+            SWP_NOOWNERZORDER | SWP_FRAMECHANGED | z_flags,
         );
-        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
-            hwnd: hwnd.0 as usize,
-            style,
-            ex_style,
-            placement,
-            topmost: short,
-        });
+        if letterboxed {
+            // Made inside the Per-Monitor v2 scope above, so it measures
+            // the monitor in the same pixels as the game window.
+            if let Some(backdrop) = ensure_backdrop() {
+                let _ = SetWindowPos(
+                    backdrop,
+                    Some(hwnd),
+                    m.left,
+                    m.top,
+                    mw,
+                    mh,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+                );
+            }
+        } else {
+            hide_backdrop();
+        }
         tracing::debug!(
-            left = m.left,
-            top = m.top,
-            width = m.right - m.left,
+            left = m.left + ox,
+            top = m.top + oy,
+            width = fit_w,
             height = borderless_h,
-            topmost = short,
+            letterboxed,
+            topmost,
+            foreground,
             "display mode: borderless fullscreen active"
         );
+        Some(Fit {
+            topmost,
+            letterboxed,
+            monitor: handle.0 as isize,
+        })
     }
 }
 
@@ -15876,8 +16197,30 @@ mod prelude_sends_tests {
 #[cfg(test)]
 mod borderless_tests {
     use super::{
-        ASKED_BORDERLESS, ASKED_WINDOWED, Borderless, PerMonitorDpiAwareness, startup_borderless,
+        ASKED_BORDERLESS, ASKED_WINDOWED, Borderless, PerMonitorDpiAwareness, fit_aspect,
+        startup_borderless,
     };
+
+    #[test]
+    fn fit_aspect_letterboxes_and_pillarboxes_cleanly() {
+        assert_eq!(fit_aspect(2560, 1600, 2560, 1440), (0, 80, 2560, 1440));
+        assert_eq!(fit_aspect(2560, 1600, 3840, 2160), (0, 80, 2560, 1440));
+        assert_eq!(fit_aspect(3440, 1440, 2560, 1440), (440, 0, 2560, 1440));
+        assert_eq!(fit_aspect(2560, 1440, 2560, 1440), (0, 0, 2560, 1440));
+        assert_eq!(fit_aspect(2560, 1600, 0, 0), (0, 0, 2560, 1600));
+        // 4:3 on 16:9, and 16:9 on a portrait monitor.
+        assert_eq!(fit_aspect(1920, 1080, 1024, 768), (240, 0, 1440, 1080));
+        assert_eq!(fit_aspect(1080, 1920, 1920, 1080), (0, 656, 1080, 608));
+    }
+
+    #[test]
+    fn fit_aspect_drops_slivers_of_one_percent_or_less() {
+        // 16:9 on 1360x768 would leave a 3 px bar; on 1366x768 it fits.
+        assert_eq!(fit_aspect(1360, 768, 1920, 1080), (0, 0, 1360, 768));
+        assert_eq!(fit_aspect(1366, 768, 1920, 1080), (0, 0, 1366, 768));
+        // 16:10 on 16:9 (10% bars) is still pillarboxed.
+        assert_eq!(fit_aspect(1920, 1080, 1680, 1050), (96, 0, 1728, 1080));
+    }
 
     #[test]
     fn windows_keeps_a_pixel_off_only_for_composed_flip() {
