@@ -16,7 +16,7 @@ body:
     attributes:
       label: VODKA version
       description: Shown at the bottom of the launcher sidebar.
-      placeholder: v0.4.12
+      placeholder: v0.4.13
     validations:
       required: true
 
