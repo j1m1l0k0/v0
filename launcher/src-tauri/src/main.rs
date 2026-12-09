@@ -3,6 +3,7 @@
 mod bindings;
 mod config;
 mod hardware;
+mod pcsetup;
 mod process;
 mod runtimes;
 mod settings;
@@ -242,7 +243,43 @@ async fn install_update(
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("fluxer", "https://fluxer.gg/KWtkSeP9"),
     ("kofi", "https://ko-fi.com/skuza"),
+    ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
+    ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
 ];
+
+/// The folder `vodka.exe` runs from (its runtimes, the MFG ini), or the
+/// launcher's own folder when vodka.exe is not chosen yet.
+fn runtime_root(state: &Launcher, config: &Config) -> PathBuf {
+    process::runtime_dir(&config.paths.larp_exe).unwrap_or_else(|_| state.base.clone())
+}
+
+#[tauri::command]
+async fn pc_checks(state: State<'_, Launcher>, config: Config, console: String, texture: String) -> Reply<Vec<pcsetup::Check>> {
+    let root = runtime_root(&state, &config);
+    async_runtime::spawn_blocking(move || pcsetup::run_checks(&config, &root, &console, &texture))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply<String> {
+    let root = runtime_root(&state, &config);
+    let result = async_runtime::spawn_blocking(move || pcsetup::apply(&id, &config, &root))
+        .await
+        .map_err(|error| error.to_string())?;
+    reply(result)
+}
+
+#[tauri::command]
+fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Vec<pcsetup::SaveSource> {
+    pcsetup::find_saves(&data_dir, extra.as_deref())
+}
+
+#[tauri::command]
+fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) -> Reply<String> {
+    let _settings = state.settings_io.lock().unwrap();
+    reply(pcsetup::import_saves(&source, &data_dir))
+}
 
 #[tauri::command]
 fn open_link(name: String) -> Reply<()> {
@@ -336,6 +373,10 @@ fn main() {
             install_update,
             open_logs,
             open_link,
+            pc_checks,
+            pc_fix,
+            find_saves,
+            import_saves,
         ])
         .run(tauri::generate_context!())
         .expect("LARP Launcher failed to start");

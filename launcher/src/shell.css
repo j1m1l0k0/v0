@@ -1447,3 +1447,26 @@ select:disabled {
 .runtimes-summary-top .card-title {
   white-space: nowrap;
 }
+
+/* PC Setup */
+.setup-row .runtime-actions {
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+.setup-flags {
+  font-size: 11px;
+  color: var(--fg-subtle);
+}
+.runtime-tag.setup-tag-bad {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+}
+.runtime-tag.setup-tag-warn {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+}
+.runtime-tag.setup-tag-ok {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+}

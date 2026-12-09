@@ -63,6 +63,8 @@ import type {
   ProcessStatus,
   PromptStyle,
   RuntimeProgress,
+  SaveSource,
+  SetupCheck,
   SettingsTab,
   ShaderStats,
   SprintMode,
@@ -78,6 +80,7 @@ import './shell.css'
 
 const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: 'Play', label: 'Play', icon: icons.play },
+  { id: 'Setup', label: 'PC Setup', icon: icons.setup },
   { id: 'Settings', label: 'Settings', icon: icons.settings },
   { id: 'Runtimes', label: 'Runtimes', icon: icons.runtimes },
   { id: 'Console', label: 'Console', icon: icons.console },
@@ -523,6 +526,7 @@ function ingestLogMetrics(line: LogLine): void {
  * ============================================================================ */
 
 function getPageTitleHtml(): string {
+  if (tab === 'Setup') return 'PC <b>Setup</b>'
   if (tab !== 'Play') return esc(tab)
   if (process?.active && process.kind === 'play') return 'Playing <b>GTA VI</b>'
   if (process?.active && process.kind === 'shaders') return 'Preparing <b>shaders</b>'
@@ -536,6 +540,8 @@ function getTopbarSubtitle(): string {
       return ready
         ? `VODKA v${boot?.appVersion ?? ''} · Quick settings save automatically and apply when the game starts.`
         : 'Two steps: point VODKA at the game and at vodka.exe. Everything else is set up for you.'
+    case 'Setup':
+      return 'Checks your PC for the usual causes of crashes and low FPS, and fixes them in one click.'
     case 'Settings':
       return 'Synced with settings.ini and the launcher config. Changes save automatically and apply the next time the game starts.'
     case 'Runtimes': {
@@ -2607,6 +2613,9 @@ function renderPane(): void {
     case 'Play':
       pane.innerHTML = renderPlay()
       break
+    case 'Setup':
+      pane.innerHTML = renderSetup()
+      break
     case 'Settings':
       pane.innerHTML = renderSettings()
       drawSettingsTabContent()
@@ -3071,6 +3080,206 @@ async function resetActiveSettingsTab(): Promise<void> {
   await flushSettingWrites(`${tabLabel} reset`)
 }
 
+/* ============================================================================
+ * PC Setup
+ * ============================================================================ */
+
+let setupChecks: SetupCheck[] = []
+let setupLoading = false
+let setupBusy: string | null = null
+let setupResults: Record<string, string> = {}
+let saveSources: SaveSource[] | null = null
+let savesExtra: string | null = null
+
+/** Mirrors `pcsetup::recommended_preset` (Rust): console and texture detail by VRAM. */
+function recommendedPreset(): { console: string; texture: string } | null {
+  const gb = (hardware?.vramBytes ?? 0) / 2 ** 30
+  if (gb <= 0) return null
+  if (gb < 7) return { console: 'series-s', texture: '2 levels down' }
+  if (gb < 11) return { console: 'series-s', texture: 'default' }
+  return null
+}
+
+async function refreshSetup(): Promise<void> {
+  if (setupLoading) return
+  setupLoading = true
+  if (tab === 'Setup') renderPane()
+  try {
+    const [checks, saves] = await Promise.all([
+      invoke<SetupCheck[]>('pc_checks', {
+        config,
+        console: config.launch.console,
+        texture: settingValue('texture_detail'),
+      }),
+      config.paths.dataDir
+        ? invoke<SaveSource[]>('find_saves', { dataDir: config.paths.dataDir, extra: savesExtra })
+        : Promise.resolve([] as SaveSource[]),
+    ])
+    setupChecks = checks
+    saveSources = saves
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    setupLoading = false
+    if (tab === 'Setup') renderPane()
+    updateSetupBadge()
+  }
+}
+
+function updateSetupBadge(): void {
+  const badge = el('nav-badge-setup')
+  if (!badge) return
+  const problems = setupChecks.filter(c => c.status === 'bad' || c.status === 'warn').length
+  badge.hidden = problems === 0
+  badge.textContent = String(problems)
+}
+
+async function applySetupFix(id: string): Promise<boolean> {
+  setupBusy = id
+  if (tab === 'Setup') renderPane()
+  try {
+    if (id === 'preset') {
+      const preset = recommendedPreset()
+      if (preset) {
+        if (config.launch.console !== preset.console) {
+          config.launch.console = preset.console
+          await saveConfig('Console: Series S')
+        }
+        if (preset.texture !== 'default' && settingValue('texture_detail') !== preset.texture) {
+          saveTitleSetting('texture_detail', preset.texture, 'Texture Detail')
+          await flushSettingWrites('Recommended settings')
+        }
+      }
+      setupResults[id] = 'Recommended settings applied.'
+    } else if (id === 'gpu') {
+      await invoke<void>('open_link', { name: 'larpcity-releases' })
+    } else if (id === 'driver') {
+      await invoke<void>('open_link', { name: 'nvidia-driver' })
+    } else {
+      setupResults[id] = await invoke<string>('pc_fix', { config, id })
+    }
+    return true
+  } catch (error) {
+    setupResults[id] = String(error)
+    return false
+  } finally {
+    setupBusy = null
+  }
+}
+
+async function applyAllSetupFixes(): Promise<void> {
+  // Links (AMD notice, driver page) are not fixes: leave them to their buttons.
+  const fixable = setupChecks.filter(c => c.fix && c.id !== 'gpu' && c.id !== 'driver')
+  for (const check of fixable) await applySetupFix(check.id)
+  await refreshSetup()
+  const reboot = fixable.some(c => c.reboot)
+  setNotice(reboot ? 'Recommended fixes applied. Restart Windows so the pagefile / GPU scheduling changes take effect.' : 'Recommended fixes applied.')
+}
+
+function renderSetupRow(check: SetupCheck): string {
+  const dot = check.status === 'ok' ? 'ok' : check.status === 'info' ? 'hollow' : 'warn'
+  const label = check.status === 'ok' ? 'OK' : check.status === 'bad' ? 'Fix needed' : check.status === 'warn' ? 'Recommended' : 'Info'
+  const busy = setupBusy === check.id
+  const result = setupResults[check.id]
+  const flags = [check.admin ? 'asks for admin' : '', check.reboot ? 'needs a restart' : ''].filter(Boolean).join(' · ')
+  return `
+    <article class="runtime-row setup-row" data-status="${esc(check.status)}">
+      <div class="runtime-info">
+        <div class="runtime-title-line">
+          <span class="dot ${dot}"></span>
+          <h2 class="runtime-title">${esc(check.title)}</h2>
+          <span class="runtime-tag setup-tag-${esc(check.status)}">${label}</span>
+        </div>
+        <p class="runtime-detail">${esc(check.detail)}</p>
+        ${result ? `<p class="runtime-files-note">${esc(result)}</p>` : ''}
+      </div>
+      <div class="runtime-actions">
+        ${
+          check.fix
+            ? `<button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" data-action="setup-fix" data-fix="${esc(check.id)}"${busy || setupBusy ? ' disabled' : ''} title="${esc(flags)}">
+                ${busy ? icons.refresh : icons.check}<span>${esc(busy ? 'Applying…' : check.fix)}</span>
+              </button>`
+            : ''
+        }
+        ${flags && check.fix ? `<span class="setup-flags">${esc(flags)}</span>` : ''}
+      </div>
+    </article>`
+}
+
+function renderSaves(): string {
+  if (!config.paths.dataDir) return ''
+  const list = saveSources ?? []
+  const rows = list.length
+    ? list
+        .map(src => {
+          const when = src.newest ? new Date(src.newest * 1000).toLocaleString() : 'unknown date'
+          return `
+            <article class="runtime-row">
+              <div class="runtime-info">
+                <div class="runtime-title-line">
+                  <span class="dot ok"></span>
+                  <h2 class="runtime-title">${esc(src.label)}</h2>
+                  <span class="runtime-tag">${src.slots} save${src.slots === 1 ? '' : 's'}</span>
+                </div>
+                <p class="runtime-detail">${esc(src.dataDir)} · newest ${esc(when)}</p>
+                ${setupResults['saves:' + src.dataDir] ? `<p class="runtime-files-note">${esc(setupResults['saves:' + src.dataDir])}</p>` : ''}
+              </div>
+              <div class="runtime-actions">
+                <button type="button" class="btn sm primary" data-action="saves-import" data-source="${esc(src.dataDir)}"${setupBusy ? ' disabled' : ''}>
+                  ${icons.download}<span>Import saves</span>
+                </button>
+              </div>
+            </article>`
+        })
+        .join('')
+    : `<div class="empty-state">${saveSources === null ? 'Looking for LarpCity saves…' : 'No LarpCity saves found automatically. Pick the LarpCity folder (the one with larp.exe or its data folder).'}</div>`
+  return `
+    <section class="runtimes-header-bar">
+      <div class="runtimes-summary">
+        <div class="runtimes-summary-top">
+          <span class="card-title">Coming from LarpCity?</span>
+        </div>
+        <div class="runtimes-dir"><span class="runtimes-dir-text">Bring your story saves over. Your current VODKA saves are backed up first, never deleted.</span></div>
+      </div>
+      <div class="runtimes-top-actions">
+        <button type="button" class="btn sm" data-action="saves-browse">${icons.folder}<span>Pick folder</span></button>
+      </div>
+    </section>
+    <section class="card" aria-label="LarpCity saves">${rows}</section>`
+}
+
+function renderSetup(): string {
+  const problems = setupChecks.filter(c => c.status === 'bad' || c.status === 'warn')
+  const fixable = setupChecks.filter(c => c.fix && c.id !== 'gpu' && c.id !== 'driver')
+  const needsAdmin = fixable.some(c => c.admin)
+  const list = setupChecks.length
+    ? setupChecks.map(renderSetupRow).join('')
+    : `<div class="empty-state">${setupLoading ? 'Checking your PC…' : 'Press Recheck to check your PC.'}</div>`
+  return `
+    <div class="runtimes-stack">
+      <section class="runtimes-header-bar">
+        <div class="runtimes-summary">
+          <div class="runtimes-summary-top">
+            <span class="card-title">PC Setup</span>
+            <span class="readiness-pill">
+              <span class="dot ${problems.length ? 'warn' : setupChecks.length ? 'ok' : 'hollow'}"></span>
+              <span>${setupLoading ? 'Checking…' : problems.length ? `${problems.length} to look at` : setupChecks.length ? 'All good' : 'Not checked'}</span>
+            </span>
+          </div>
+          <div class="runtimes-dir"><span class="runtimes-dir-text">${needsAdmin ? 'Some fixes ask for administrator approval once. ' : ''}Nothing changes until you press a button.</span></div>
+        </div>
+        <div class="runtimes-top-actions">
+          <button type="button" class="btn sm" data-action="setup-recheck"${setupLoading ? ' disabled' : ''}>${icons.refresh}<span>Recheck</span></button>
+          <button type="button" class="btn primary" data-action="setup-apply-all"${!fixable.length || setupBusy || setupLoading ? ' disabled' : ''}>
+            ${icons.check}<span>${fixable.length ? `Apply all recommended (${fixable.length})` : 'Nothing to fix'}</span>
+          </button>
+        </div>
+      </section>
+      <section class="card" aria-label="PC checks">${list}</section>
+      ${renderSaves()}
+    </div>`
+}
+
 function selectTab(next: Tab, focus = false): void {
   if (tab !== next) {
     tab = next
@@ -3080,6 +3289,7 @@ function selectTab(next: Tab, focus = false): void {
     if (canvas) canvas.scrollTop = 0
     if (tab === 'Settings' || tab === 'Play') void refreshSettings()
     if (tab === 'Runtimes' && !runtimeBusy) void refreshRuntimes()
+    if (tab === 'Setup') void refreshSetup()
   }
   if (focus) el('tab-' + next)?.focus()
 }
@@ -3232,6 +3442,46 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'open-link':
       await invoke<void>('open_link', { name: triggerBtn?.dataset.link ?? '' })
       break
+    case 'setup-recheck':
+      setupResults = {}
+      await refreshSetup()
+      break
+    case 'setup-fix': {
+      const id = triggerBtn?.dataset.fix ?? ''
+      if (id) {
+        await applySetupFix(id)
+        await refreshSetup()
+      }
+      break
+    }
+    case 'setup-apply-all':
+      await applyAllSetupFixes()
+      break
+    case 'saves-browse': {
+      const chosen = await open({ title: 'Select your LarpCity folder', directory: true, multiple: false })
+      if (typeof chosen === 'string') {
+        savesExtra = chosen
+        await refreshSetup()
+        if (!(saveSources ?? []).length) setNotice('No saves found in that folder (looked for data\\7952987A\\saves).', true)
+      }
+      break
+    }
+    case 'saves-import': {
+      const source = triggerBtn?.dataset.source ?? ''
+      if (source && config.paths.dataDir) {
+        setupBusy = 'saves'
+        renderPane()
+        try {
+          setupResults['saves:' + source] = await invoke<string>('import_saves', { source, dataDir: config.paths.dataDir })
+        } catch (error) {
+          setupResults['saves:' + source] = String(error)
+        } finally {
+          setupBusy = null
+          renderPane()
+        }
+      }
+      break
+    }
     case 'check-update':
       await checkForUpdates(true)
       break
@@ -3849,6 +4099,7 @@ function mountShell(): void {
                 <span class="nav-label">${item.label}</span>
                 <span class="nav-meta">
                   ${item.id === 'Runtimes' ? '<span class="nav-pill" id="nav-badge-runtimes" hidden>0</span>' : ''}
+                  ${item.id === 'Setup' ? '<span class="nav-pill" id="nav-badge-setup" hidden>0</span>' : ''}
                   ${item.id === 'Console' ? '<span class="dot live" id="nav-dot-console" hidden></span>' : ''}
                 </span>
               </button>`,
@@ -3994,6 +4245,17 @@ async function main(): Promise<void> {
   window.setTimeout(() => {
     void checkForUpdates(false)
   }, 1200)
+
+  // First start: open PC Setup once so new users see the recommended fixes.
+  let setupSeen = true
+  try {
+    setupSeen = localStorage.getItem('vodka.setupSeen') === '1'
+    localStorage.setItem('vodka.setupSeen', '1')
+  } catch {
+    // No storage: skip the first-run jump.
+  }
+  if (!setupSeen) selectTab('Setup')
+  else void refreshSetup()
 
   void invoke<Hardware>('hardware_info')
     .then(result => {

@@ -79,7 +79,7 @@ fn ps_single_quote(text: &str) -> String {
 }
 
 #[cfg(windows)]
-fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
+pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
     let script = format!(
         "$p = Start-Process -FilePath {} -ArgumentList 'nvprofile' -WorkingDirectory {} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
         ps_single_quote(&exe.to_string_lossy()),
@@ -92,7 +92,7 @@ fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
 }
 
 #[cfg(not(windows))]
-fn run_nvprofile_elevated(_exe: &Path, _root: &Path) -> bool {
+pub(crate) fn run_nvprofile_elevated(_exe: &Path, _root: &Path) -> bool {
     false
 }
 
