@@ -156,7 +156,8 @@ let pathStates: Record<keyof Paths, PathCheckState> = {
   bindings: { state: 'optional', detail: 'Optional' },
   shaderReplace: { state: 'optional', detail: 'Auto' },
 }
-let notice: { text: string; error: boolean } | undefined
+type NoticeAction = { label: string; action: string; primary?: boolean }
+let notice: { text: string; error: boolean; actions?: NoticeAction[] } | undefined
 let logLines: StoredLogLine[] = []
 let logFilter: LogFilter = 'all'
 let autoScroll = true
@@ -333,9 +334,72 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
  * Notices & Instant Auto-Save Persistence
  * ============================================================================ */
 
-function setNotice(text?: unknown, error = false): void {
-  notice = text === undefined || text === '' ? undefined : { text: String(text), error }
+function setNotice(text?: unknown, error = false, actions?: NoticeAction[]): void {
+  notice = text === undefined || text === '' ? undefined : { text: String(text), error, actions }
   renderNotice()
+}
+
+function refineFailureNotice(raw: string): { text: string; actions: NoticeAction[] } {
+  const isGpuReset = /0x887a000[567]|gpu driver reset|device removed/i.test(raw)
+  const isVramOrOom = /0xc0000409|out of vram/i.test(raw)
+  const missingFixes = setupChecks.filter(c => c.fix && c.id !== 'gpu' && c.id !== 'driver')
+  const warnings = setupChecks.filter(c => (c.status === 'bad' || c.status === 'warn') && !c.fix)
+
+  const actions: NoticeAction[] = []
+  if (missingFixes.length > 0) {
+    actions.push({ label: `Apply missing fixes (${missingFixes.length})`, action: 'setup-apply-all', primary: true })
+    actions.push({ label: 'Open PC Setup', action: 'notice-open-setup' })
+  }
+
+  if (isGpuReset || isVramOrOom) {
+    const code = /0x887a0006/i.test(raw)
+      ? '0x887A0006'
+      : /0x887a0007/i.test(raw)
+        ? '0x887A0007'
+        : isVramOrOom
+          ? '0xC0000409'
+          : '0x887A0005'
+    const prefix = isVramOrOom
+      ? `Out of VRAM / memory (${code})`
+      : `GPU Driver Reset / Device Removed (${code})`
+
+    if (missingFixes.length > 0) {
+      const names = missingFixes.map(c => c.title).join(', ')
+      return {
+        text: `${prefix}: ${missingFixes.length} PC Setup ${missingFixes.length === 1 ? 'fix is' : 'fixes are'} not applied yet (${names}). Apply them below and try again.`,
+        actions: [...actions, { label: 'Open Logs Folder', action: 'open-logs' }],
+      }
+    }
+
+    // All PC Setup fixes are already applied — only suggest settings not yet lowered.
+    const tips: string[] = []
+    const tex = Number(settingValue('texture_detail') ?? '0')
+    if (!Number.isNaN(tex) && tex >= 0) tips.push('lower Texture Detail (-1 or -2)')
+    const fg = String(settingValue('frame_generation') ?? 'off').toLowerCase()
+    if (fg !== 'off' && fg !== '0') tips.push('try Frame Generation Off')
+    const mode = String(settingValue('upscaler_mode') ?? '').toLowerCase()
+    if (mode === 'native' || mode === 'ultra quality' || mode === 'quality') {
+      tips.push('lower Upscaler Mode to Balanced or Performance')
+    }
+    const rt = String(settingValue('ray_tracing') ?? '').toLowerCase()
+    if (rt !== 'off' && rt !== '0') tips.push('try Ray Tracing Off to test stability')
+    if (warnings.length > 0) {
+      tips.push(`check ${warnings.map(w => w.title).join(', ')} in PC Setup`)
+    }
+    tips.push('close browsers and overlays (Discord, GeForce Experience, RivaTuner)')
+
+    const nextStep = tips.length > 0 ? `To reduce GPU memory pressure: ${tips.join('; ')}.` : ''
+    return {
+      text: `${prefix}: your PC Setup checks already pass. ${nextStep} If it keeps happening, share your logs from Open Logs Folder.`,
+      actions: [
+        { label: 'Open Graphics Settings', action: 'notice-open-graphics', primary: true },
+        { label: 'Open Logs Folder', action: 'open-logs' },
+      ],
+    }
+  }
+
+  actions.push({ label: 'Open Logs Folder', action: 'open-logs' })
+  return { text: raw, actions }
 }
 
 function renderNotice(): void {
@@ -347,7 +411,12 @@ function renderNotice(): void {
   }
   host.hidden = false
   host.classList.toggle('error', notice.error)
-  host.innerHTML = `<span>${esc(notice.text)}</span>
+  const actionsHtml = notice.actions?.length
+    ? `<div class="notice-actions">${notice.actions
+        .map(a => `<button type="button" class="btn sm${a.primary ? ' primary' : ''}" data-action="${esc(a.action)}"><span>${esc(a.label)}</span></button>`)
+        .join('')}</div>`
+    : ''
+  host.innerHTML = `<div class="notice-body"><span>${esc(notice.text)}</span>${actionsHtml}</div>
     <button type="button" class="notice-close" data-action="dismiss-notice" aria-label="Dismiss notice">${icons.close}</button>`
 }
 
@@ -3330,6 +3399,13 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'dismiss-notice':
       setNotice()
       break
+    case 'notice-open-setup':
+      selectTab('Setup')
+      break
+    case 'notice-open-graphics':
+      settingsTab = 'graphics'
+      selectTab('Settings')
+      break
     case 'hero-play':
     case 'topbar-launch':
       if (process?.active) await stopProcess()
@@ -4211,7 +4287,12 @@ async function main(): Promise<void> {
       if (!process.active) {
         stopping = false
         telemetry.startedAt = null
-        setNotice(process.message, process.failed)
+        if (process.failed && process.message) {
+          const refined = refineFailureNotice(process.message)
+          setNotice(refined.text, true, refined.actions)
+        } else {
+          setNotice(process.message, process.failed)
+        }
         if (process.kind === 'play') void refreshSettings()
       }
       updateChrome()

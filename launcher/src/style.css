@@ -610,6 +610,20 @@ dd {
   border-left-color: var(--danger);
 }
 
+.notice-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .notice-close {
   flex: none;
   display: grid;
