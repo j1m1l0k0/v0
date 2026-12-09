@@ -17,6 +17,38 @@ use zip::ZipArchive;
 use crate::{config::Config, process};
 
 pub const REPO: &str = "skuza-oss/vodka";
+
+/// Where releases are published. GitHub is asked first; the mirror on
+/// git.gtahub.st (Forgejo, same release JSON shape) is used when GitHub
+/// cannot be reached or its download fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    GitHub,
+    Mirror,
+}
+
+impl Source {
+    fn name(self) -> &'static str {
+        match self {
+            Source::GitHub => "GitHub",
+            Source::Mirror => "git.gtahub.st",
+        }
+    }
+
+    fn latest_api(self) -> String {
+        match self {
+            Source::GitHub => format!("https://api.github.com/repos/{REPO}/releases/latest"),
+            Source::Mirror => "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases/latest".to_owned(),
+        }
+    }
+
+    fn latest_page(self) -> String {
+        match self {
+            Source::GitHub => format!("https://github.com/{REPO}/releases/latest"),
+            Source::Mirror => "https://git.gtahub.st/skuza/vodka/releases/latest".to_owned(),
+        }
+    }
+}
 pub const ASSET_NAME: &str = "vodka-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -36,6 +68,8 @@ pub struct UpdateInfo {
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
     pub checksums_url: Option<String>,
+    /// Which release host this came from ("GitHub" or "git.gtahub.st").
+    pub source: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -150,7 +184,7 @@ fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
     None
 }
 
-fn allowed_github_url(url: &str) -> bool {
+fn allowed_update_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
@@ -162,6 +196,7 @@ fn allowed_github_url(url: &str) -> bool {
             | "objects.githubusercontent.com"
             | "release-assets.githubusercontent.com"
             | "uploads.github.com"
+            | "git.gtahub.st"
     )
 }
 
@@ -195,25 +230,39 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// The latest release, from GitHub or, when GitHub fails, from the mirror.
 pub fn check() -> Result<UpdateInfo> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    match check_source(Source::GitHub) {
+        Ok(info) => Ok(info),
+        Err(github) => check_source(Source::Mirror).map_err(|mirror| {
+            anyhow!("Could not check for updates. GitHub: {github:#}. git.gtahub.st: {mirror:#}")
+        }),
+    }
+}
+
+fn check_source(source: Source) -> Result<UpdateInfo> {
+    let url = source.latest_api();
     let client = http_client(Duration::from_secs(20))?;
-    let response = client
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
+    let mut request = client.get(&url).header("Accept", "application/json");
+    if source == Source::GitHub {
+        request = request
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+    }
+    let name = source.name();
+    let response = request
         .send()
-        .context("Checking GitHub Releases for VODKA updates")?;
+        .with_context(|| format!("Checking {name} for VODKA updates"))?;
     ensure!(
         response.status().is_success(),
-        "GitHub Releases returned HTTP {}",
+        "{name} returned HTTP {}",
         response.status()
     );
     let body = response
         .text()
-        .context("Reading GitHub release response")?;
-    let release: GitHubRelease =
-        serde_json::from_str(&body).context("Parsing GitHub release metadata")?;
+        .with_context(|| format!("Reading the {name} release response"))?;
+    let release: GitHubRelease = serde_json::from_str(&body)
+        .with_context(|| format!("Parsing the {name} release metadata"))?;
     let latest_version = release
         .tag_name
         .trim()
@@ -239,7 +288,7 @@ pub fn check() -> Result<UpdateInfo> {
             release.name
         },
         release_url: if release.html_url.is_empty() {
-            format!("https://github.com/{REPO}/releases/latest")
+            source.latest_page()
         } else {
             release.html_url
         },
@@ -247,6 +296,7 @@ pub fn check() -> Result<UpdateInfo> {
         asset_url: asset.map(|a| a.browser_download_url.clone()),
         asset_size: asset.map(|a| a.size),
         checksums_url: checksums.map(|a| a.browser_download_url.clone()),
+        source: name.to_owned(),
     })
 }
 
@@ -273,8 +323,8 @@ fn download_verified_zip(
         .as_deref()
         .context("Release is missing vodka-win64.zip")?;
     ensure!(
-        allowed_github_url(asset_url),
-        "Refusing download from non-GitHub host"
+        allowed_update_url(asset_url),
+        "Refusing download from an unknown host"
     );
 
     let checksums_url = info
@@ -282,8 +332,8 @@ fn download_verified_zip(
         .as_deref()
         .context("Release is missing SHA256SUMS.txt — cannot verify update integrity")?;
     ensure!(
-        allowed_github_url(checksums_url),
-        "Refusing checksums from non-GitHub host"
+        allowed_update_url(checksums_url),
+        "Refusing checksums from an unknown host"
     );
 
     emit_progress(
@@ -558,7 +608,23 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
     };
 
     let client = http_client(Duration::from_secs(300))?;
-    let temp = download_verified_zip(app, &client, &info, &install_dir)?;
+    let temp = match download_verified_zip(app, &client, &info, &install_dir) {
+        Ok(temp) => temp,
+        // GitHub answered the check but the download failed: take the same
+        // version from the mirror, verified against the mirror's checksums.
+        Err(github) if info.source == Source::GitHub.name() => {
+            let mirror = check_source(Source::Mirror).map_err(|e| {
+                anyhow!("Download from GitHub failed ({github:#}); the mirror could not be reached either ({e:#})")
+            })?;
+            ensure!(
+                mirror.latest_version == info.latest_version,
+                "Download from GitHub failed ({github:#}); the mirror does not have v{} yet",
+                info.latest_version
+            );
+            download_verified_zip(app, &client, &mirror, &install_dir)?
+        }
+        Err(error) => return Err(error),
+    };
 
     emit_progress(
         app,
@@ -681,13 +747,28 @@ mod tests {
 
     #[test]
     fn allowed_github_hosts_rejects_untrusted_urls() {
-        assert!(allowed_github_url(
+        assert!(allowed_update_url(
             "https://github.com/skuza-oss/vodka/releases/download/v0.2.0/vodka-win64.zip"
         ));
-        assert!(allowed_github_url(
+        assert!(allowed_update_url(
             "https://objects.githubusercontent.com/abc/vodka-win64.zip"
         ));
-        assert!(!allowed_github_url("http://github.com/skuza-oss/vodka"));
-        assert!(!allowed_github_url("https://evil.example.com/vodka-win64.zip"));
+        assert!(!allowed_update_url("http://github.com/skuza-oss/vodka"));
+        assert!(allowed_update_url(
+            "https://git.gtahub.st/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"
+        ));
+        assert!(!allowed_update_url("https://git.gtahub.st.evil.example/x.zip"));
+        assert!(!allowed_update_url("https://evil.example.com/vodka-win64.zip"));
+    }
+
+    /// Network: `cargo test -- --ignored mirror_release_is_usable`.
+    #[test]
+    #[ignore]
+    fn mirror_release_is_usable() {
+        let info = check_source(Source::Mirror).expect("mirror answers");
+        assert_eq!(info.source, "git.gtahub.st");
+        assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
+        assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
+        println!("mirror latest v{} {:?}", info.latest_version, info.asset_url);
     }
 }

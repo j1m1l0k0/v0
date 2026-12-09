@@ -8,6 +8,7 @@ VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`
 
 - Chat, help and news: [VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)
 - Support development: [Ko-fi](https://ko-fi.com/skuza)
+- Mirror (code and releases, used by the launcher when GitHub is down): [git.gtahub.st/skuza/vodka](https://git.gtahub.st/skuza/vodka)
 
 ## Requirements
 

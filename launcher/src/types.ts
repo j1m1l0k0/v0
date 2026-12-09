@@ -78,6 +78,7 @@ export interface UpdateInfo {
   assetUrl: string | null
   assetSize: number | null
   checksumsUrl: string | null
+  source?: string
 }
 
 export interface UpdateProgress {
