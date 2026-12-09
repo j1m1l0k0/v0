@@ -3229,6 +3229,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'open-logs':
       await invoke<void>('open_logs')
       break
+    case 'open-link':
+      await invoke<void>('open_link', { name: triggerBtn?.dataset.link ?? '' })
+      break
     case 'check-update':
       await checkForUpdates(true)
       break
@@ -3852,6 +3855,14 @@ function mountShell(): void {
             ).join('')}
           </nav>
           <div class="rail-footer">
+            <div class="rail-links">
+              <button type="button" class="rail-link" data-action="open-link" data-link="fluxer" title="Join the VODKA community on Fluxer">
+                ${icons.chat}<span class="rail-link-label">Community</span>
+              </button>
+              <button type="button" class="rail-link" data-action="open-link" data-link="kofi" title="Support VODKA on Ko-fi">
+                ${icons.heart}<span class="rail-link-label">Support</span>
+              </button>
+            </div>
             <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Check GitHub Releases for updates">
               <span class="rail-update-ver">v0.2.0</span>
               <span class="rail-update-label">Check updates</span>

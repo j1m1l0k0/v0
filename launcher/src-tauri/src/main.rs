@@ -238,6 +238,32 @@ async fn install_update(
     .map_err(|error| error.to_string())?
 }
 
+/// Community links the launcher may open. Only these fixed URLs are accepted.
+const COMMUNITY_LINKS: &[(&str, &str)] = &[
+    ("fluxer", "https://fluxer.gg/KWtkSeP9"),
+    ("kofi", "https://ko-fi.com/skuza"),
+];
+
+#[tauri::command]
+fn open_link(name: String) -> Reply<()> {
+    reply((|| {
+        let url = COMMUNITY_LINKS
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, url)| *url)
+            .context("Unknown link")?;
+        let explorer = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .context("The Windows folder could not be located")?
+            .join("explorer.exe");
+        process::command(explorer)
+            .arg(url)
+            .spawn()
+            .context("Opening the link in your browser")?;
+        Ok(())
+    })())
+}
+
 #[tauri::command]
 fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
     reply((|| {
@@ -309,6 +335,7 @@ fn main() {
             check_update,
             install_update,
             open_logs,
+            open_link,
         ])
         .run(tauri::generate_context!())
         .expect("LARP Launcher failed to start");

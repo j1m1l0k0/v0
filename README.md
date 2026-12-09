@@ -4,6 +4,11 @@ VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`
 
 **This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title. The project is independent of the game's developer and publisher. The layer uses replacement HLSL written by hand or adapted from the layer's own shader translation output. See `shaders/replace/README.md` in the source tree.
 
+## Community & support
+
+- Chat, help and news: [VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)
+- Support development: [Ko-fi](https://ko-fi.com/skuza)
+
 ## Requirements
 
 - Windows 10 or 11 x64 and an x86-64-v3 CPU with AVX2.

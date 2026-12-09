@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.8 — Community & Support Links
+
+Same emulator build as `v0.4.7` (`vodka.exe` and `shader-replace` unchanged); only the launcher and docs change:
+
+- **Launcher:** new **Community** (Fluxer server) and **Support** (Ko-fi) buttons at the bottom of the sidebar, above the version card. They open in your default browser.
+- **README:** links to the [VODKA Fluxer server](https://fluxer.gg/KWtkSeP9) and [Ko-fi](https://ko-fi.com/skuza).
+
 ## 0.4.7 — AMD RX 9070 XT `amdxc64.dll` Crash Fix, Async Opus/DSP Audio Crackling Cure, O(1) XMA Cursor & Fixed Launcher Crash Log Reader
 
 Drop-in stability & audio hotfix over `v0.4.6` built with **Fat LTO (`x86-64-v3`)** and `vodka-launcher.exe` `0.4.7`:
