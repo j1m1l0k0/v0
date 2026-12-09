@@ -380,6 +380,8 @@ struct RunReport {
     exit: ExitStatus,
     unknown_prepare: bool,
     compatibility_mode: bool,
+    /// The first Rust panic VODKA printed (`panicked at <file>:<line>`), if any.
+    panic: Option<String>,
 }
 
 struct Output {
@@ -498,7 +500,7 @@ impl Runner {
                         if kind == Kind::Profile && report.exit.code() == Some(2) {
                             "NVIDIA shader profile requires administrator rights".into()
                         } else {
-                            diagnose_exit(kind, report.exit, &root, &config.paths.data_dir)
+                            diagnose_exit(kind, &report, &root, &config.paths.data_dir)
                         }
                     }
                     Err(error) => {
@@ -590,6 +592,7 @@ impl Runner {
         thread::spawn(move || read_lines(stdout, "stdout", send));
         thread::spawn(move || read_lines(stderr, "stderr", error_send));
         let mut unknown_prepare = false;
+        let mut panic: Option<String> = None;
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
@@ -613,6 +616,11 @@ impl Runner {
             let mut update = None;
             for line in &lines {
                 let lower = line.text.to_ascii_lowercase();
+                if panic.is_none()
+                    && let Some(at) = lower.find("panicked at ")
+                {
+                    panic = Some(line.text[at..].trim().to_owned());
+                }
                 unknown_prepare |= lower.contains("prepare-shaders")
                     && (lower.contains("unrecognized subcommand")
                         || lower.contains("unknown command")
@@ -659,6 +667,7 @@ impl Runner {
             exit: exit.unwrap(),
             unknown_prepare,
             compatibility_mode: false,
+            panic,
         })
     }
 }
@@ -690,9 +699,27 @@ fn read_recent_crash_tail(root: &Path, data_dir: &Path) -> String {
     lines[start..].join("\n")
 }
 
-fn diagnose_exit(kind: Kind, status: ExitStatus, root: &Path, data_dir: &Path) -> String {
+fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -> String {
+    if let Some(panic) = &report.panic {
+        return diagnose_panic(kind, report.exit.code(), panic);
+    }
     let tail = read_recent_crash_tail(root, data_dir);
-    diagnose_exit_code(kind, status.code(), &tail)
+    diagnose_exit_code(kind, report.exit.code(), &tail)
+}
+
+/// VODKA stopped on an internal error of its own (a Rust panic). Those also
+/// end with 0xC0000409 (a panic on a thread that cannot unwind) or exit code
+/// 101, which must not be reported as a VRAM, pagefile or GPU problem.
+fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> String {
+    let code = code.map(|raw| format!(" ({:#010x})", raw as u32)).unwrap_or_default();
+    let mut at: String = panic.chars().take(160).collect();
+    if at.len() < panic.len() {
+        at.push('…');
+    }
+    format!(
+        "{} stopped on an internal VODKA error{code}: {at}. Update VODKA to the latest version; if it still happens, report it on GitHub with your logs (Console → Open Logs Folder).",
+        kind.label()
+    )
 }
 
 fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String {
@@ -744,6 +771,18 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panics_are_not_reported_as_vram_problems() {
+        let text = diagnose_panic(
+            Kind::Shaders,
+            Some(101),
+            "panicked at crates\\larp-shader\\src\\emit\\bitcode\\opt.rs:4211:27:",
+        );
+        assert!(text.contains("internal VODKA error (0x00000065)"));
+        assert!(text.contains("opt.rs:4211"));
+        assert!(!text.contains("VRAM"));
+    }
 
     #[test]
     fn shader_progress_accepts_both_cli_formats() {
