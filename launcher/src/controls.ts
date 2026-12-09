@@ -105,6 +105,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'ultrawide',
+    label: 'Ultrawide',
+    description: 'Loads the bundled VI-Ultrawide mod by outcome: renders at your monitor\'s own resolution (21:9, 32:9) with the HUD and menus fitted to it. Options in ultrawide\\uw-options.ini.',
+    control: 'toggle',
+  },
+  {
     key: 'skipIntro',
     label: 'Skip Intro Movies',
     description: 'Jumps straight past startup logos to the title screen.',
@@ -315,6 +321,7 @@ export const graphicsTabFields: string[] = [
   'display_mode',
   'hdr',
   'resolution',
+  'ultrawide',
   'frame_rate',
   'texture_detail',
   'gamma',

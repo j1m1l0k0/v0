@@ -27,6 +27,7 @@ memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
+larp-ultrawide.workspace = true
 tracing.workspace = true
 
 [features]

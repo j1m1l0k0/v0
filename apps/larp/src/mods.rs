@@ -4,6 +4,10 @@
 //! loader; its MFG Unlocker, `winmm.dll` and host-name parts are not part of
 //! this port). `LARP_NO_MODS=1` turns it off.
 //!
+//! `LARP_ULTRAWIDE=1` (the launcher's Ultrawide toggle) starts the built-in
+//! VI-Ultrawide by outcome (github.com/outcome/VI-Ultrawide, crate
+//! `larp-ultrawide`), its options in `ultrawide\uw-options.ini`.
+//!
 //! The `.asi` files beside a plugin host ([`ASI_HOSTS`], ViceHook) are left
 //! to that host, which loads them itself once it has loaded; if it fails to
 //! load, they are loaded here as without it.
@@ -125,6 +129,22 @@ fn mod_dirs() -> Vec<PathBuf> {
         }
     }
     dirs
+}
+
+/// Starts the built-in VI-Ultrawide ([`larp_ultrawide`]) when
+/// `LARP_ULTRAWIDE=1`, its options in `ultrawide\uw-options.ini` beside the
+/// executable. `game_dir` is the title's folder (its version check).
+pub fn start_ultrawide(game_dir: Option<&Path>) {
+    if !std::env::var("LARP_ULTRAWIDE").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("ultrawide"))) else {
+        return;
+    };
+    let started = larp_ultrawide::start(dir, game_dir.map(Path::to_path_buf));
+    let res = started.res.map_or("the title's own".to_string(), |(w, h)| format!("{w}x{h}"));
+    tracing::info!(res = %res, patching = started.patching, ini = %started.ini.display(), "ultrawide on");
+    eprintln!("Ultrawide on (VI-Ultrawide by outcome): {res} resolution; options in {}.", started.ini.display());
 }
 
 /// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), unless

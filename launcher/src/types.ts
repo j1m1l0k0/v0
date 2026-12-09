@@ -33,6 +33,7 @@ export interface LaunchOptions {
   subrenderWorkers: number
   lazyPipelines: boolean
   perfOverlay: boolean
+  ultrawide: boolean
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
