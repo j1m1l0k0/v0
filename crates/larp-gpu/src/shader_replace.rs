@@ -240,6 +240,23 @@ fn folder() -> Result<PathBuf, String> {
     })
 }
 
+/// Replacements that shipped broken and are no longer shipped. A launcher
+/// update only adds and overwrites files, so their `.dxil` can still be in
+/// an installed folder; skipping them by name keeps the translation in use.
+/// Take a name out of this list when a fixed replacement comes back.
+const RETIRED: &[&str] = &[
+    // Issue #16: vertex explosions on palms, plants and ground cover (v0.4.6–v0.4.8).
+    "adc5c689b0552cc2.mesh",
+    "89a622617919c92a.mesh",
+    "a6a6702e5c2a8ba9.mesh",
+    "b7a81f5b96f4ca93.mesh",
+];
+
+/// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
+fn retired(name: &str) -> bool {
+    RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
+}
+
 fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
@@ -252,6 +269,10 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
     for path in paths {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|n| retired(n)) {
+            tracing::info!(file = %path.display(), "shader replacement {name} is retired; the translation is used");
+            continue;
+        }
         match load(&path) {
             Ok((key, file)) => {
                 files.insert(key, file);
@@ -860,7 +881,16 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReplacementHash, key};
+    use super::{ReplacementHash, key, retired};
+
+    #[test]
+    fn retired_replacements_match_whole_names_only() {
+        assert!(retired("adc5c689b0552cc2.mesh.dxil"));
+        assert!(retired("b7a81f5b96f4ca93.mesh.views"));
+        assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
+        assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
+        assert!(!retired("0000caed66eea3b1.compute.dxil"));
+    }
 
     #[test]
     fn replacement_hash_preserves_the_filename_format() {
