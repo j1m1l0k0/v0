@@ -20,8 +20,26 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// Toggles of the panel so far, odd while it shows; [`UNREAD`] until the
-/// environment was read.
+/// The panel's size: off, simple (FPS, frame time, 1% low), or full.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Size {
+    Off = 0,
+    Simple = 1,
+    Full = 2,
+}
+
+impl Size {
+    pub fn of(n: u32) -> Size {
+        match n % 3 {
+            1 => Size::Simple,
+            2 => Size::Full,
+            _ => Size::Off,
+        }
+    }
+}
+
+/// Presses of F9 so far (`Size::of(TOGGLES)` cycles Off -> Simple -> Full -> Off);
+/// [`UNREAD`] until the environment was read.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
 
@@ -31,20 +49,35 @@ fn toggles() -> u32 {
     if t != UNREAD {
         return t;
     }
-    let on = std::env::var("LARP_PERF_OVERLAY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
-    let _ = TOGGLES.compare_exchange(UNREAD, u32::from(on), Ordering::AcqRel, Ordering::Acquire);
+    let start = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "off" => Size::Off,
+        "mini" | "small" | "simple" => Size::Simple,
+        _ => Size::Full,
+    };
+    let _ = TOGGLES.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }
 
-/// Shows the panel if it is hidden, hides it if it shows.
+/// Cycles the performance overlay: Off -> Simple -> Full -> Off.
 pub fn toggle() {
     toggles();
     // Under the sampler's lock, so that a panel being made as it is hidden
     // is not shown after.
-    let _sampler = sampler::lock();
-    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 2 == 0 {
-        sampler::clear();
-        super::hide_corner();
+    let mut held = sampler::lock();
+    let next = TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    match Size::of(next) {
+        Size::Off => {
+            *held = None;
+            sampler::clear();
+            super::hide_corner();
+        }
+        Size::Simple | Size::Full => {
+            // Preserve collected frame history when switching Simple -> Full
+            // and force an immediate redraw on the next frame.
+            if let Some(s) = held.as_mut() {
+                s.switch_session(next);
+            }
+        }
     }
 }
 
@@ -242,7 +275,7 @@ mod sampler {
 
     use super::super::{Band, CornerOutput, Panel, Place as OverlayPlace, Prepared, Row, Span, Tone, mark_shown, prepare_corner};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, TOGGLES, toggles};
+    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, toggles};
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
@@ -285,6 +318,12 @@ mod sampler {
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
             }
+        }
+
+        pub(super) fn switch_session(&mut self, toggles: u32) {
+            self.toggles = toggles;
+            // Force refresh on the very next present without discarding samples.
+            self.refreshed = Some(self.last.checked_sub(REFRESH).unwrap_or(self.last));
         }
 
         /// Copies into previously used buffers when the worker has returned them.
@@ -347,7 +386,7 @@ mod sampler {
 
     pub(in crate::overlay) fn drawn(output: CornerOutput) -> Option<Prepared> {
         let mut work = WORK.lock().unwrap_or_else(|e| e.into_inner());
-        if work.session % 2 == 0 {
+        if Size::of(work.session) == Size::Off {
             return None;
         }
         if work.output == Some(output) {
@@ -428,12 +467,12 @@ mod sampler {
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
-        if toggles() % 2 == 0 {
+        if Size::of(toggles()) == Size::Off {
             return;
         }
         let mut held = lock();
         let t = TOGGLES.load(Ordering::Acquire);
-        if t % 2 == 0 {
+        if Size::of(t) == Size::Off {
             return;
         }
         let now = Instant::now();
@@ -617,6 +656,14 @@ mod sampler {
                 head.push(span(3, "fps", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
+            if Size::of(self.toggles) == Size::Simple {
+                if let Some([one, _, _]) = super::frame_lows(self.minute.iter().copied()) {
+                    rows.push(line("1% low", rate_and_time(one), Tone::Value));
+                } else {
+                    rows.push(line("1% low", "-", Tone::Dim));
+                }
+                return Panel { columns: COLUMNS, rows };
+            }
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.

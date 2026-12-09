@@ -1,9 +1,22 @@
 # Changelog
 
-## Unreleased
+## 0.4.14 — City CPU Pack (+7% FPS), DualSense Adaptive Triggers & Haptics, DLAA / Ultra Quality, Simple F9 Overlay
 
-- **Native / DLAA upscaler mode:** `upscaler_mode = native` (launcher **Upscaler mode → Native / DLAA**, or the F10 overlay) renders at the full output resolution, so DLSS runs as DLAA (and FSR as Native AA). Series X only: the game cannot run at native resolution on Series S, so the option is hidden there, and a `native` left in `settings.ini` is used as Quality.
-- **Ultra Quality upscaler mode:** `upscaler_mode = ultra quality` renders at 0.77 of the output on each side (1472x832 at 1080p), between Quality and Native.
+Drop-in update over `v0.4.13` with **zero shader-cache or PSO-cache invalidation**:
+
+- **City CPU Performance Pack (+2.25 fps / +7.4% median in city A/B benchmark on RTX 3070, even larger on CPU-bound setups):**
+  - **8-shard fed graphics heap (`#3859`):** eliminates global mutex contention across worker threads and copies upload bytes outside the lock.
+  - **Pager refusal spin-loop backoff (`#3746`):** stops streaming threads from burning a full CPU core when VRAM budget saturates in the city.
+  - **Intel `CLZERO` load-time binary patching (`#4648`):** replaces Xbox `clzero` zeroing loops with native x86-64 thunks on Intel CPUs instead of trapping via Windows VEH exceptions.
+  - **Multi-threaded row-band texture detile (`#3635`):** splits large (>= 16 MiB) texture detiles across up to 4 threads.
+  - **Faster decompression, audio & memory:** `libdeflate 1.27` (3x faster zlib), `libopus 1.5.2`, XMA 2-level O(1) VLC + `quant_table()`, and 256 MB arena page retention (`LARP_ARENA_KEEP`, default 256 MB).
+  - **Direct GPU alias copies (`LARP_ALIAS_DIRECT`):** copies same-family aliased textures directly on the GPU; opt-in `LARP_ASYNC_COMPUTE=1` for true compute queue.
+- **DualSense adaptive triggers, PS5 rumble, light bar & USB haptics (#48, #52, #55):** ported from LarpCity (`#1525`, `#840`, `#1380`, `#1672`) with launcher controls under **Controls** (adaptive triggers, trigger strength, light bar, USB haptics).
+- **Native / DLAA and Ultra Quality upscaler modes (PR #46 by @endcerro):**
+  - **Native / DLAA (1.0):** renders at full output resolution (DLAA on DLSS, Native AA on FSR). Series X only (hidden and safely clamped to Quality on Series S).
+  - **Ultra Quality (0.77):** 1472x832 at 1080p, between Quality and Native, works on both profiles.
+- **Simple F9 Performance Overlay:** pressing **F9** now cycles **Off → Simple** (compact 2-row corner HUD: FPS, frame-gen rate, frame time, and 1% low) **→ Full** (graph, lows, GPU, CPU, busiest thread, RAM, VRAM breakdown, pipelines) **→ Off**. `LARP_PERF_OVERLAY=mini` starts in Simple mode.
+- **Controller tutorial pop-ups fix:** detects connected Xbox/XInput controllers at startup (matching PlayStation detection) so tutorial pop-ups show controller prompts instead of keyboard keys.
 
 ## 0.4.13 — Ultrawide, CPU in the Overlay
 

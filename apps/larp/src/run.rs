@@ -154,6 +154,8 @@ pub fn run(
                 SelectedPrompts::Auto => {
                     let at_start = if larp_hle::modules::gameinput::playstation::connected() {
                         Some(Style::PlayStation)
+                    } else if larp_hle::modules::gameinput::xinput_connected() {
+                        None
                     } else if mnk::enabled() {
                         Some(Style::KeyCaps)
                     } else {
