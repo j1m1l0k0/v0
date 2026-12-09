@@ -194,15 +194,25 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         .env("LARP_CACHE_DIR", &paths.cache_dir);
     let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
     let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
+        if !paths.shader_replace.is_dir() {
+            anyhow::bail!(
+                "The configured shader-replace folder does not exist: {}. Extract the full vodka-win64.zip archive or fix Shader Replacements in Settings -> Advanced.",
+                paths.shader_replace.display()
+            );
+        }
         Some(paths.shader_replace.clone())
     } else {
         [root.join("shader-replace"), source_shaders]
             .into_iter()
             .find(|path| path.is_dir())
     };
-    if let Some(dir) = shader_replace {
-        child.env("LARP_SHADER_REPLACE", dir);
-    }
+    let Some(dir) = shader_replace else {
+        anyhow::bail!(
+            "Missing 'shader-replace' folder next to vodka.exe ({}). Extract the full vodka-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
+            root.join("shader-replace").display()
+        );
+    };
+    child.env("LARP_SHADER_REPLACE", dir);
     if kind == Kind::Shaders {
         return Ok(child);
     }

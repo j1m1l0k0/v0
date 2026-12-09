@@ -64,6 +64,8 @@ pub enum Target {
     /// How the presentation window is shown (`larp_gpu::ask_display_mode`):
     /// 0 windowed, 1 borderless fullscreen (default; Alt+Enter toggles).
     DisplayMode,
+    /// HDR10 output (`larp_gpu::hdr::ask_hdr`): 0 off (SDR), 1 on (HDR10).
+    Hdr,
 }
 
 impl Target {
@@ -85,6 +87,7 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
+            Target::Hdr => Some("off"),
         }
     }
 
@@ -104,7 +107,8 @@ impl Target {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::ScreenEffect(_)
-            | Target::DisplayMode => false,
+            | Target::DisplayMode
+            | Target::Hdr => false,
         }
     }
 }
@@ -283,6 +287,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("borderless", 1.0), c("windowed", 0.0)],
         when: When::Now,
         env: Some("LARP_DISPLAY_MODE"),
+    },
+    Setting {
+        key: "hdr",
+        page: Page::Picture,
+        label: "HDR10",
+        about: "HDR10 output (BT.2020 PQ). Requires Windows HDR turned on for your display; falls back cleanly to SDR otherwise.",
+        target: Target::Hdr,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("the title queries HDR capability once at startup"),
+        env: Some("LARP_HDR"),
     },
     Setting {
         key: "frame_rate",

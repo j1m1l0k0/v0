@@ -1020,14 +1020,6 @@ function renderQuickGraphicsInner(): string {
           renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
       )}
       ${row(
-        'Ray tracing',
-        'Hardware ray tracing. Off is faster.',
-        renderSegmentedHtml('option', 'rt', config.launch.rt, [
-          { value: 'hardware', label: 'Hardware' },
-          { value: 'off', label: 'Off' },
-        ]),
-      )}
-      ${row(
         'FPS cap',
         'Highest frame rate the game runs at.',
         renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),

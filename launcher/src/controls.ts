@@ -83,8 +83,9 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'rt',
-    label: 'Ray Tracing',
-    description: 'Hardware ray tracing, or turned off for maximum frame rate.',
+    label: 'Ray Tracing (Advanced)',
+    description:
+      'GTA VI requires hardware ray tracing for lighting. Turning RT Off is only for GPUs without DXR and causes broken lighting and blown-out bloom.',
     control: 'segmented',
     choices: [
       ['hardware', 'Hardware'],
@@ -312,9 +313,9 @@ export const keybindGroups: KeybindGroupMeta[] = [
 export const graphicsTabFields: string[] = [
   'console',
   'display_mode',
+  'hdr',
   'resolution',
   'frame_rate',
-  'rt',
   'texture_detail',
   'gamma',
   'perfOverlay',
@@ -351,6 +352,7 @@ export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir'
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
+  'rt',
   'lazyPipelines',
   'subrenderWorkers',
   'mipBias',
@@ -369,6 +371,7 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
   display_mode: 'Borderless fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed uses a standard movable frame. Alt+Enter toggles anytime.',
+  hdr: 'HDR10 output (BT.2020 PQ). Requires Windows HDR enabled on an HDR display; falls back cleanly to SDR otherwise (applies on next launch).',
   resolution: 'Output display resolution.',
   frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS or FSR.',
@@ -399,6 +402,10 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   display_mode: [
     { value: 'default', label: 'Borderless', matches: ['default', 'borderless'] },
     { value: 'windowed', label: 'Windowed' },
+  ],
+  hdr: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
   ],
   frame_rate: [
     { value: 'default', label: 'Auto' },
