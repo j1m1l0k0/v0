@@ -102,6 +102,7 @@ const TITLE_CASE: Values = {
   quality: 'Quality',
   balanced: 'Balanced',
   performance: 'Perf',
+  'ultra quality': 'Ultra Quality',
   'ultra performance': 'Ultra Perf',
   '2x': '2×',
   '3x': '3×',
@@ -802,7 +803,7 @@ function dropNativeOnSeriesS(): void {
 
 function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   const def = definitions.get('upscaler_mode')
-  const choices = choicesFor('upscaler_mode', def?.choices ?? ['native', 'quality', 'balanced', 'performance', 'ultra performance'])
+  const choices = choicesFor('upscaler_mode', def?.choices ?? ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'])
   const current = settingValue('upscaler_mode')
   const opts: [string, string][] = [
     ['default', 'Auto'],
