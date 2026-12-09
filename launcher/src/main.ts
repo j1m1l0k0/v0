@@ -11,6 +11,7 @@ import {
   autoCenterOptions,
   friendlyDescriptions,
   gameTabLaunchFields,
+  dualsenseFields,
   gameTabPathKeys,
   graphicsTabFields,
   icons,
@@ -1783,6 +1784,11 @@ function renderKeybindsTab(): string {
         <span class="callout-icon">${icons.info}</span>
         <span class="callout-text"><strong>In-game preset: Classic.</strong> Make sure GTA VI's in-game controller scheme (<strong>Pause → Settings → Controls</strong>) is set to <strong>Classic</strong> so <strong>Shift</strong> sprints, <strong>Ctrl</strong> crouches, <strong>Space</strong> jumps, and PC key prompts match your bindings.</span>
       </div>
+    </div>
+
+    <div class="adv-section">
+      <h3 class="adv-section-title">DualSense Controller</h3>
+      <div class="flat-rows">${dualsenseFields.map(renderFieldByKey).join('')}</div>
     </div>
 
     <div class="adv-section">

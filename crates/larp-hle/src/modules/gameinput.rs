@@ -34,6 +34,9 @@ use crate::{HleExport, HleModule};
 pub(crate) mod menumouse;
 pub mod mnk;
 pub mod playstation;
+mod haptics;
+mod ps5_trigger;
+mod touchpad;
 pub(crate) use mnk::aim_settings;
 
 /// The F10 settings menu has the input.
@@ -158,6 +161,40 @@ impl LastInput {
             3 => Some(Self::PlayStationPad),
             _ => None,
         }
+    }
+}
+
+/// Installs the DualSense adaptive-trigger, R2 vehicle notch, PS5 rumble curve,
+/// dynamic light bar and USB PadHaptics hooks (ported from larpcity/larp
+/// #1525/#1380/#1672). Call once the title is mapped, before it runs.
+pub fn install_dualsense_triggers() {
+    #[cfg(windows)]
+    {
+        playstation::install_hook();
+        haptics::install();
+    }
+}
+
+/// Stops rumble and releases DualSense adaptive triggers on all open
+/// PlayStation pads (larpcity/larp#875); `true` when a pad was told to.
+pub fn stop_playstation_rumble() -> bool {
+    #[cfg(windows)]
+    {
+        playstation::stop_rumble()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Releases DualSense adaptive triggers, stops rumble on PlayStation pads and
+/// stops USB PadHaptics. Safe from any exit path, more than once.
+pub fn shutdown() {
+    #[cfg(windows)]
+    {
+        haptics::stop();
+        playstation::stop_rumble();
     }
 }
 
@@ -480,8 +517,14 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency.
-            rumble_motors: if index == PAD { 0x3 } else { 0 },
+            // Low and high frequency, plus the trigger motors when the
+            // DualSense hooks are on (their levels drive the trigger rumble
+            // fallback; larpcity/larp#1525).
+            rumble_motors: if index == PAD {
+                if playstation::hooks_enabled() { 0xF } else { 0x3 }
+            } else {
+                0
+            },
             ..Default::default()
         };
         Device {
@@ -670,7 +713,6 @@ impl Hub {
 
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        playstation::init();
         let hub = Hub::new(source);
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
@@ -698,9 +740,16 @@ impl Hub {
     fn rumble(&self) {
         let wanted = self.rumble.swap(0, Ordering::Relaxed);
         if wanted & RUMBLE_SET != 0 {
+            let (low, high) = ((wanted >> 16) as u16, wanted as u16);
             let mut rumbler = lock(&self.rumbler);
             for slot in 0..PADS {
-                rumbler(slot, (wanted >> 16) as u16, wanted as u16);
+                rumbler(slot, low, high);
+            }
+            drop(rumbler);
+            // PlayStation pads read over HID: their readers send the speeds
+            // with the next report (with the adaptive triggers and light bar).
+            for &id in PS_IDS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                playstation::rumble(id, low, high);
             }
         }
     }
@@ -726,7 +775,15 @@ impl Hub {
         // Native Windows HID PlayStation fallback (USB + Bluetooth, zero SDL3 required):
         // if SDL3 didn't already open a PlayStation pad, merge native HID DualSense/DS4 input.
         let sdl_has_ps = ps_slots.iter().any(|&p| p);
-        let hid_ps_pad = if sdl_has_ps { None } else { playstation::pad() };
+        let hid_ps_pad = if sdl_has_ps || playstation::mode() == playstation::Mode::Off {
+            PS_IDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            None
+        } else {
+            let mut pads = Vec::new();
+            playstation::pads_into(&mut pads);
+            *PS_IDS.lock().unwrap_or_else(|e| e.into_inner()) = pads.iter().map(|&(id, _)| id).collect();
+            pads.first().map(|&(_, pad)| pad)
+        };
         let any_ps_pressed = pads
             .iter()
             .zip(ps_slots.iter())
@@ -1291,12 +1348,15 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index != PAD {
         return;
     }
-    let [low, high, ..] = if params.is_null() {
+    let [low, high, left_trigger, right_trigger] = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
+    if playstation::enabled() {
+        playstation::set_levels(left_trigger, right_trigger);
+    }
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls
@@ -1309,6 +1369,10 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
 }
 
 const RUMBLE_SET: u64 = 1 << 32;
+
+/// The connection ids of the PlayStation pads read over HID at the last poll
+/// (their rumble goes to them by id).
+static PS_IDS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     tracing::warn!(
         slot = format_args!("{SLOT:#x}"),

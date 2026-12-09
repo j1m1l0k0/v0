@@ -199,6 +199,17 @@ pub fn run(
             }
         }
     }
+    // DualSense adaptive triggers, R2 notch, PS5 rumble curve, light bar and
+    // USB haptics (ported from larpcity/larp #1525/#1380/#1672): hooks into
+    // the title before it runs, and their release when `run` returns.
+    larp_hle::modules::gameinput::install_dualsense_triggers();
+    struct PadReleaseGuard;
+    impl Drop for PadReleaseGuard {
+        fn drop(&mut self) {
+            larp_hle::modules::gameinput::shutdown();
+        }
+    }
+    let _pad_release = PadReleaseGuard;
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.

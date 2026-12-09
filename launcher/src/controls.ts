@@ -105,6 +105,45 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'dsTriggers',
+    label: 'DualSense Adaptive Triggers',
+    description: 'Sends the game\'s own PS5 trigger effects to L2/R2 (gun resistance, the throttle notch in cars), with the PS5 rumble curve and the light bar. USB and Bluetooth; turns on by itself when a DualSense is connected.',
+    control: 'toggle',
+  },
+  {
+    key: 'dsTriggerStrength',
+    label: 'Trigger Strength',
+    description: 'How stiff the adaptive triggers feel.',
+    control: 'select',
+    choices: [
+      ['strong', 'Strong (PS5)'],
+      ['medium', 'Medium'],
+      ['weak', 'Weak'],
+      ['off', 'Off'],
+    ],
+  },
+  {
+    key: 'dsLightbar',
+    label: 'Light Bar',
+    description: 'Dynamic follows the game (police lights flash red and blue, as on PS5).',
+    control: 'select',
+    choices: [
+      ['dynamic', 'Dynamic (game)'],
+      ['off', 'Off'],
+      ['blue', 'Blue'],
+      ['red', 'Red'],
+      ['amber', 'Amber'],
+      ['magenta', 'Magenta'],
+      ['white', 'White'],
+    ],
+  },
+  {
+    key: 'dsHaptics',
+    label: 'DualSense Haptics (USB)',
+    description: 'Plays the game\'s PS5 haptic effects on the controller\'s actuators. USB cable only; the controller speaker stays silent.',
+    control: 'toggle',
+  },
+  {
     key: 'ultrawide',
     label: 'Ultrawide',
     description: 'Loads the bundled VI-Ultrawide mod by outcome: renders at your monitor\'s own resolution (21:9, 32:9) with the HUD and menus fitted to it. Options in ultrawide\\uw-options.ini.',
@@ -327,6 +366,9 @@ export const graphicsTabFields: string[] = [
   'gamma',
   'perfOverlay',
 ]
+
+/** DualSense options shown on the Controls page. */
+export const dualsenseFields: string[] = ['dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
 
 /** Post-processing & screen effect toggles shown under Graphics. */
 export const postfxFields: string[] = [

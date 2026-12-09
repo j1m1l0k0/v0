@@ -356,6 +356,20 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             if launch.perf_overlay { "1" } else { "0" },
         )
         .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
+    // DualSense: left unset when on, so they turn on only while a PlayStation
+    // pad is connected (`1` would force the PS5 rumble curve on Xbox pads too).
+    if !launch.ds_triggers {
+        child.env("LARP_DS_TRIGGERS", "0");
+    }
+    if !launch.ds_haptics {
+        child.env("LARP_DS_HAPTICS", "0");
+    }
+    if matches!(launch.ds_trigger_strength.as_str(), "strong" | "medium" | "weak" | "off") {
+        child.env("LARP_DS_TRIGGER_STRENGTH", &launch.ds_trigger_strength);
+    }
+    if launch.ds_lightbar != "dynamic" && !launch.ds_lightbar.is_empty() {
+        child.env("LARP_DS_LIGHTBAR", &launch.ds_lightbar);
+    }
     if let Some(bias) = launch.mip_bias {
         child.env("LARP_MIP_BIAS", bias.to_string());
     }

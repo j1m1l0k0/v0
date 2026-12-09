@@ -34,6 +34,10 @@ export interface LaunchOptions {
   lazyPipelines: boolean
   perfOverlay: boolean
   ultrawide: boolean
+  dsTriggers: boolean
+  dsTriggerStrength: string
+  dsLightbar: string
+  dsHaptics: boolean
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
