@@ -424,7 +424,7 @@ export const friendlyDescriptions: Record<string, string> = {
   resolution: 'Output display resolution.',
   frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS or FSR.',
-  upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS.',
+  upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (Series X only, needs the most VRAM).',
   ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.',
   upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR).',
   upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',

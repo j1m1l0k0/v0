@@ -135,8 +135,27 @@ fn asked_upscaler() -> u32 {
 }
 
 fn asked_for() -> u64 {
-    u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
+    u64::from(asked_scale().to_bits()) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
 }
+
+/// The scale asked for, as the console can take it: the title asserts
+/// (`+0x2219650`) on a Series S rendering at the output's size (Native /
+/// DLAA), so there a native scale is answered as Quality (0.667).
+fn asked_scale() -> f32 {
+    let scale = f32::from_bits(ASKED_SCALE.load(Relaxed));
+    if scale >= NATIVE && crate::console::current() == crate::console::Console::SeriesS {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!("upscaler: Native / DLAA is not supported on Series S; Quality (0.667) is used instead");
+        }
+        return 2.0 / 3.0;
+    }
+    scale
+}
+
+/// A render-to-output ratio at or above this is native (DLAA): as
+/// [`perf_quality`] tells it.
+const NATIVE: f32 = 0.98;
 
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
 /// number) for the default. From any thread, taken at the title's frame
@@ -1124,14 +1143,17 @@ fn once_failed(what: &str, result: u32) {
 
 /// The perf-quality value for a render-to-output ratio. A size on the
 /// title's grid ([`GRID`]) lies a little to either side of its mode's
-/// ratio.
+/// ratio. Ultra Quality (0.77) is told as MaxQuality: NGX has a value for
+/// UltraQuality (4) but refuses to make a feature with it (0xBAD00010,
+/// for DLSS and Ray Reconstruction alike), and takes any render size up to
+/// the output's under MaxQuality.
 fn perf_quality(ratio: f32) -> i32 {
     match ratio {
-        r if r >= 0.98 => 5,  // DLAA
-        r if r >= 0.65 => 2,  // MaxQuality (0.667)
-        r if r >= 0.57 => 1,  // Balanced (0.58)
-        r if r >= 0.49 => 0,  // MaxPerf (0.5)
-        _ => 3,               // UltraPerformance (0.333)
+        r if r >= NATIVE => 5, // DLAA
+        r if r >= 0.65 => 2,   // MaxQuality (0.667; Ultra Quality's 0.77 too)
+        r if r >= 0.57 => 1,   // Balanced (0.58)
+        r if r >= 0.49 => 0,   // MaxPerf (0.5)
+        _ => 3,                // UltraPerformance (0.333)
     }
 }
 
@@ -1710,4 +1732,23 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::perf_quality;
+
+    /// Each mode's render width on the title's grid, at the common output
+    /// widths, gives that mode's perf-quality value.
+    #[test]
+    fn perf_quality_by_mode_on_the_grid() {
+        let modes = [(1.0, 5), (0.77, 2), (2.0 / 3.0, 2), (0.58, 1), (0.5, 0), (1.0 / 3.0, 3)];
+        for output in [1280, 1920, 2560, 3440, 3840] {
+            for (scale, expected) in modes {
+                let lines = (f64::from(output) * scale / 16.0 + 0.5).floor() as i32;
+                let width = lines.min(output / 16).max(1) * 16;
+                assert_eq!(perf_quality(width as f32 / output as f32), expected, "{output} at {scale}");
+            }
+        }
+    }
 }

@@ -99,9 +99,11 @@ const TITLE_CASE: Values = {
   on: 'On',
   boost: 'Boost',
   hardware: 'Hardware',
+  native: 'Native / DLAA',
   quality: 'Quality',
   balanced: 'Balanced',
   performance: 'Perf',
+  'ultra quality': 'Ultra Quality',
   'ultra performance': 'Ultra Perf',
   '2x': '2×',
   '3x': '3×',
@@ -783,9 +785,26 @@ function renderResolutionSelectHtml(id: string): string {
     </div>`
 }
 
+/** The game asserts at a native render size on Series S, so Native / DLAA is Series X only. */
+function isSeriesS(): boolean {
+  return config.launch.console === 'series-s'
+}
+
+/** A setting's choices as this console can take them. */
+function choicesFor(key: string, choices: string[]): string[] {
+  return key === 'upscaler_mode' && isSeriesS() ? choices.filter(c => c !== 'native') : choices
+}
+
+/** On Series S a saved Native / DLAA becomes Quality. */
+function dropNativeOnSeriesS(): void {
+  if (isSeriesS() && settingValue('upscaler_mode') === 'native') {
+    saveTitleSetting('upscaler_mode', 'quality', 'Upscaler Mode (Native is Series X only)')
+  }
+}
+
 function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   const def = definitions.get('upscaler_mode')
-  const choices = def?.choices ?? ['quality', 'balanced', 'performance', 'ultra performance']
+  const choices = choicesFor('upscaler_mode', def?.choices ?? ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'])
   const current = settingValue('upscaler_mode')
   const opts: [string, string][] = [
     ['default', 'Auto'],
@@ -1184,7 +1203,7 @@ function renderTitleSettingRow(def: Definition): string {
         : 'Auto'
     const opts: [string, string][] = [
       ['default', defaultLabel],
-      ...def.choices.map(choice => [choice, formatChoiceLabel(choice)] as [string, string]),
+      ...choicesFor(def.key, def.choices).map(choice => [choice, formatChoiceLabel(choice)] as [string, string]),
     ]
     const attr = isRes ? 'data-option="resolution"' : `data-setting="${esc(def.key)}"`
     controlHtml = `
@@ -2957,6 +2976,7 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
 
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
   Object.assign(config.launch, { [key]: value })
+  if (key === 'console') dropNativeOnSeriesS()
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? 'Resolution' : field?.label ?? key
   const valStr = typeof value === 'boolean' ? (value ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
@@ -3151,6 +3171,7 @@ async function applySetupFix(id: string): Promise<boolean> {
           config.launch.console = preset.console
           await saveConfig('Console: Series S')
         }
+        dropNativeOnSeriesS()
         if (preset.texture !== 'default' && settingValue('texture_detail') !== preset.texture) {
           saveTitleSetting('texture_detail', preset.texture, 'Texture Detail')
           await flushSettingWrites('Recommended settings')
