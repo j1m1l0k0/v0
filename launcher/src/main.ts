@@ -3856,11 +3856,13 @@ function mountShell(): void {
           </nav>
           <div class="rail-footer">
             <div class="rail-links">
-              <button type="button" class="rail-link" data-action="open-link" data-link="fluxer" title="Join the VODKA community on Fluxer">
-                ${icons.chat}<span class="rail-link-label">Community</span>
+              <button type="button" class="rail-link fluxer" data-action="open-link" data-link="fluxer" title="Join the VODKA server on Fluxer">
+                <span class="rail-link-icon">${icons.chat}</span>
+                <span class="rail-link-text"><strong>Join Fluxer</strong><small>VODKA community</small></span>
               </button>
-              <button type="button" class="rail-link" data-action="open-link" data-link="kofi" title="Support VODKA on Ko-fi">
-                ${icons.heart}<span class="rail-link-label">Support</span>
+              <button type="button" class="rail-link kofi" data-action="open-link" data-link="kofi" title="Support VODKA on Ko-fi">
+                <span class="rail-link-icon">${icons.kofi}</span>
+                <span class="rail-link-text"><strong>Support VODKA</strong><small>Buy me a Ko-fi</small></span>
               </button>
             </div>
             <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Check GitHub Releases for updates">

@@ -224,43 +224,75 @@ select:disabled {
   padding: 0;
 }
 
-/* community + support links above the version card */
+/* community + support links above the version card, each in its brand colour */
 .rail-links {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  margin-bottom: 8px;
+  gap: 8px;
+  margin-bottom: 10px;
 }
 
 .rail-link {
+  --link-bg: #4641d9;
+  --link-hi: #5752ec;
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 34px;
-  padding: 0 12px;
+  min-height: 50px;
+  padding: 8px 12px;
   border: 0;
   border-radius: var(--r);
-  background: transparent;
-  color: var(--fg-muted);
-  font-size: 13px;
-  font-weight: 600;
+  background: var(--link-bg);
+  color: #fff;
   cursor: pointer;
   text-align: left;
+  transition: background 120ms ease;
 }
 
-.rail-link svg {
-  width: 16px;
-  height: 16px;
-  flex: none;
+.rail-link.kofi {
+  --link-bg: #1e9fd6;
+  --link-hi: #2db2ea;
 }
 
 .rail-link:hover {
-  background: var(--raise);
-  color: var(--fg);
+  background: var(--link-hi);
 }
 
-.rail-link:hover svg {
-  color: var(--accent);
+.rail-link-icon {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  flex: none;
+}
+
+.rail-link-icon svg {
+  width: 20px;
+  height: 20px;
+}
+
+.rail-link-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.2;
+  overflow: hidden;
+}
+
+.rail-link-text strong {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 800;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rail-link-text small {
+  font-size: 11.5px;
+  font-weight: 600;
+  opacity: 0.82;
+  white-space: nowrap;
 }
 
 /* the version card at the bottom of the rail, like DHR's rider card */
@@ -1343,7 +1375,7 @@ select:disabled {
   .wordmark-by,
   .nav-label,
   .nav-meta,
-  .rail-link-label,
+  .rail-link-text,
   .rail-update-label {
     display: none;
   }
