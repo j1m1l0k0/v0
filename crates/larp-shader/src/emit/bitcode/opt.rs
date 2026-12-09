@@ -4206,18 +4206,24 @@ impl Module {
         const UNIFORM_INDEX: u8 = 1;
         const NON_UNIFORM_INDEX: u8 = 2;
         let mut kinds = vec![0u8; self.insts.len()];
-        for inst in &self.insts {
-            let Op::Call(f, args) = &inst.op else { continue };
-            if !self.funcs[*f as usize].name.starts_with("dx.op.createHandleFromHeap") {
-                continue;
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                let Some(inst) = self.insts.get(id as usize) else { continue };
+                let Op::Call(f, args) = &inst.op else { continue };
+                let Some(func) = self.funcs.get(*f as usize) else { continue };
+                if !func.name.starts_with("dx.op.createHandleFromHeap") {
+                    continue;
+                }
+                let (Some(&V::Inst(index)), Some(&flag)) = (args.get(1), args.get(3)) else {
+                    continue;
+                };
+                if let Some(slot) = kinds.get_mut(index as usize) {
+                    *slot |= match self.int_k(flag) {
+                        Some((_, 0)) => UNIFORM_INDEX,
+                        _ => NON_UNIFORM_INDEX,
+                    };
+                }
             }
-            let (Some(&V::Inst(index)), Some(&flag)) = (args.get(1), args.get(3)) else {
-                continue;
-            };
-            kinds[index as usize] |= match self.int_k(flag) {
-                Some((_, 0)) => UNIFORM_INDEX,
-                _ => NON_UNIFORM_INDEX,
-            };
         }
         kinds
     }
@@ -5988,18 +5994,26 @@ impl Module {
         // Keep `nonUniformIndex = true` on handles that feed `dx.op.getDimensions`
         // (directly or via `annotateHandle`) to prevent AMD `amdxc64.dll+0x861b9f` crashes.
         let mut keep_nu = vec![false; self.insts.len()];
-        for inst in &self.insts {
-            if let Op::Call(f, args) = &inst.op
-                && self.funcs[*f as usize].name == "dx.op.getDimensions"
-                && let Some(&V::Inst(mut h)) = args.get(1)
-            {
-                keep_nu[h as usize] = true;
-                if let Op::Call(af, aargs) = &self.insts[h as usize].op
-                    && self.funcs[*af as usize].name == "dx.op.annotateHandle"
-                    && let Some(&V::Inst(inner)) = aargs.get(1)
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                let Some(inst) = self.insts.get(id as usize) else { continue };
+                if let Op::Call(f, args) = &inst.op
+                    && self.funcs.get(*f as usize).is_some_and(|func| func.name == "dx.op.getDimensions")
+                    && let Some(&V::Inst(mut h)) = args.get(1)
                 {
-                    h = inner;
-                    keep_nu[h as usize] = true;
+                    if let Some(slot) = keep_nu.get_mut(h as usize) {
+                        *slot = true;
+                    }
+                    if let Some(h_inst) = self.insts.get(h as usize)
+                        && let Op::Call(af, aargs) = &h_inst.op
+                        && self.funcs.get(*af as usize).is_some_and(|func| func.name == "dx.op.annotateHandle")
+                        && let Some(&V::Inst(inner)) = aargs.get(1)
+                    {
+                        h = inner;
+                        if let Some(slot) = keep_nu.get_mut(h as usize) {
+                            *slot = true;
+                        }
+                    }
                 }
             }
         }
