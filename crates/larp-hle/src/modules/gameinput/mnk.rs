@@ -1781,6 +1781,18 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
         }
     }
     crate::mouselook::window_message(hwnd, message, lparam);
+    if !MENU_OPEN.load(Relaxed)
+        && matches!(
+            message,
+            wm::WM_LBUTTONDOWN
+                | wm::WM_RBUTTONDOWN
+                | wm::WM_MBUTTONDOWN
+                | wm::WM_XBUTTONDOWN
+                | wm::WM_MOUSEWHEEL
+        )
+    {
+        super::note_input(super::LastInput::KeyboardMouse);
+    }
     // The title's menus and map: the cursor shows and is theirs.
     let ui = crate::mouselook::ui_mode();
     if ui != UiMode::None {

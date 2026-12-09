@@ -498,7 +498,7 @@ impl Runner {
                         if kind == Kind::Profile && report.exit.code() == Some(2) {
                             "NVIDIA shader profile requires administrator rights".into()
                         } else {
-                            format!("{} ended with {}", kind.label(), report.exit)
+                            diagnose_exit(kind, report.exit, &config.paths.data_dir)
                         }
                     }
                     Err(error) => {
@@ -660,6 +660,76 @@ impl Runner {
             unknown_prepare,
             compatibility_mode: false,
         })
+    }
+}
+
+fn read_recent_crash_tail(data_dir: &Path) -> String {
+    let dir = config::data_dir(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let path = dir.join("7952987A").join("crashes.log");
+    let Ok(meta) = fs::metadata(&path) else {
+        return String::new();
+    };
+    if let Ok(modified) = meta.modified()
+        && modified.elapsed().is_ok_and(|age| age > Duration::from_secs(120))
+    {
+        return String::new();
+    }
+    let Ok(text) = fs::read_to_string(&path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(24);
+    lines[start..].join("\n")
+}
+
+fn diagnose_exit(kind: Kind, status: ExitStatus, data_dir: &Path) -> String {
+    let tail = read_recent_crash_tail(data_dir);
+    diagnose_exit_code(kind, status.code(), &tail)
+}
+
+fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String {
+    let Some(raw) = code else {
+        return format!("{} ended unexpectedly", kind.label());
+    };
+    let hex = raw as u32;
+    let lower = crash_tail.to_ascii_lowercase();
+    match hex {
+        0xC000_0005 => {
+            if lower.contains("amdxc64.dll") {
+                "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, delete the cache folder, and try Series S.".into()
+            } else if lower.contains("nvwgf2umx.dll") || lower.contains("sl.interposer") || lower.contains("mfgunlocker") {
+                "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
+            } else if lower.contains("larp-image-") {
+                "Crash (0xC0000005 inside game code): Check that your Windows pagefile is System Managed (at least 2x RAM) and verify your game .rpf files are not corrupted.".into()
+            } else {
+                "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.".into()
+            }
+        }
+        0x887A_0005 | 0x887A_0006 => {
+            "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, run Apply NVIDIA Profile in Settings -> Advanced (sets 2 GB shader heap). On 8 GB GPUs, use Series S and close browsers/overlays.".into()
+        }
+        0xC000_0409 => {
+            "Out of VRAM / Pagefile or Integrated GPU selected (0xC0000409): Set vodka.exe to High Performance GPU in Windows Graphics Settings, use Series S, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
+        }
+        0x8000_0003 => {
+            if lower.contains("+0x3e42541") {
+                "Game Assertion (0x80000003): Missing data\\ttdb\\graphics\\ttdb_graphics.ttpf in your game folder. Re-verify your game dump.".into()
+            } else if lower.contains("+0x2237178") || lower.contains("+0x2237320") {
+                "Game Assertion (0x80000003): Missing or corrupted appdata0.rpf. Ensure game_scarlett_master.exe is in the same folder as your .rpf files.".into()
+            } else if lower.contains("+0x2219650") {
+                "Game Assertion (0x80000003): Series S does not support Native/DLAA upscaler mode. Set Upscaler Mode to Quality or Performance.".into()
+            } else if lower.contains("+0x1ce6e13") || lower.contains("+0x29defb1") {
+                "Game Assertion (0x80000003): Corrupted or truncated .rpf archive in your game folder. Re-copy your game files.".into()
+            } else if lower.contains("+0x2215c35") || lower.contains("+0x23cf683") {
+                "30-Second Hang Watchdog (0x80000003): First-time shader/pipeline compile took over 30s. Simply click Play again — compiled shaders are already saved!".into()
+            } else {
+                "Game Assertion / Breakpoint (0x80000003): Check data\\7952987A\\crashes.log for the +0x offset, or verify your game files.".into()
+            }
+        }
+        78 => {
+            "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which GTA VI requires (RTX 20-series / RX 6000-series or newer).".into()
+        }
+        _ => format!("{} ended with exit code {raw} ({hex:#010x})", kind.label()),
     }
 }
 

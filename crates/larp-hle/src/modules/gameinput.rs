@@ -33,6 +33,7 @@ use crate::{HleExport, HleModule};
 
 pub(crate) mod menumouse;
 pub mod mnk;
+pub mod playstation;
 pub(crate) use mnk::aim_settings;
 
 /// The F10 settings menu has the input.
@@ -126,6 +127,49 @@ impl PadState {
     }
 }
 
+/// The kind of device the player used last, for live auto-switching prompts
+/// (`LARP_PROMPTS=auto`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastInput {
+    /// A key, a mouse button/wheel, or deliberate mouse movement.
+    KeyboardMouse,
+    /// An Xbox / generic host pad read through XInput or SDL.
+    Pad,
+    /// A DualSense / DualSense Edge / DualShock 4 read over native HID or SDL.
+    PlayStationPad,
+}
+
+/// [`LastInput`] encoded as a u8; 0 until any input is seen.
+static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+impl LastInput {
+    const fn code(self) -> u8 {
+        match self {
+            Self::KeyboardMouse => 1,
+            Self::Pad => 2,
+            Self::PlayStationPad => 3,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::KeyboardMouse),
+            2 => Some(Self::Pad),
+            3 => Some(Self::PlayStationPad),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn note_input(input: LastInput) {
+    LAST_INPUT.store(input.code(), Ordering::Relaxed);
+}
+
+/// The kind of device the player used last; `None` until any input is seen.
+pub fn last_input() -> Option<LastInput> {
+    LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
+}
+
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -205,6 +249,10 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
+    /// Whether the pad in host slot `slot` is a PlayStation controller.
+    fn pad_is_playstation(&self, _slot: usize) -> bool {
+        false
+    }
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
     /// What sets a pad's motor speeds on the host (slot; low frequency,
@@ -622,6 +670,7 @@ impl Hub {
 
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
+        playstation::init();
         let hub = Hub::new(source);
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
@@ -663,20 +712,45 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys) = {
+        let (pads, ps_slots, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let ps_slots: [bool; PADS] = std::array::from_fn(|slot| source.pad_is_playstation(slot));
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, keys)
+            (pads, ps_slots, keys)
         };
+        // Native Windows HID PlayStation fallback (USB + Bluetooth, zero SDL3 required):
+        // if SDL3 didn't already open a PlayStation pad, merge native HID DualSense/DS4 input.
+        let sdl_has_ps = ps_slots.iter().any(|&p| p);
+        let hid_ps_pad = if sdl_has_ps { None } else { playstation::pad() };
+        let any_ps_pressed = pads
+            .iter()
+            .zip(ps_slots.iter())
+            .any(|(p, &is_ps)| is_ps && p.is_some_and(|s| s.pressed()))
+            || hid_ps_pad.is_some_and(|s| s.pressed());
+        let any_xbox_pressed = pads
+            .iter()
+            .zip(ps_slots.iter())
+            .any(|(p, &is_ps)| !is_ps && p.is_some_and(|s| s.pressed()));
+        if any_ps_pressed {
+            note_input(LastInput::PlayStationPad);
+            menumouse::on_pad_activity();
+            HOST_PAD_USED.store(true, Ordering::Relaxed);
+        } else if any_xbox_pressed {
+            note_input(LastInput::Pad);
+        }
         stats::host_pads(&pads, now());
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pad, keys) = held_at_menu(menu_input(merged(&pads), perf_key(keys)));
+        let mut host_pad = merged(&pads);
+        if let Some(ps) = hid_ps_pad {
+            host_pad = with_keys(host_pad, &ps);
+        }
+        let (pad, keys) = held_at_menu(menu_input(host_pad, perf_key(keys)));
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);
@@ -732,6 +806,9 @@ impl State {
             None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
             None => fallback(&keys),
         };
+        if !pad.pressed() && (!keys.is_empty() || typed.pressed()) {
+            note_input(LastInput::KeyboardMouse);
+        }
         self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events

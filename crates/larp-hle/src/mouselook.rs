@@ -402,6 +402,11 @@ fn raw_input(lparam: isize) {
         if mouse.lLastX != 0 || mouse.lLastY != 0 {
             crate::vehicle::note_mouse_motion();
         }
+        // Require at least 4 raw counts in a single packet so nudging the desk
+        // does not switch live prompts back to keyboard/mouse.
+        if mouse.lLastX.saturating_abs().saturating_add(mouse.lLastY.saturating_abs()) >= 4 {
+            crate::modules::gameinput::note_input(crate::modules::gameinput::LastInput::KeyboardMouse);
+        }
         if STICK_ROUTED.load(Ordering::Relaxed) {
             STICK_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
             STICK_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);

@@ -207,6 +207,16 @@ unsafe fn text(s: *const c_char) -> String {
     }
 }
 
+fn is_playstation_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("dualsense")
+        || lower.contains("dualshock")
+        || lower.contains("playstation")
+        || lower.contains("ps5")
+        || lower.contains("ps4")
+        || lower.contains("sony")
+}
+
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
@@ -215,6 +225,8 @@ struct Snapshot {
     down: u32,
     /// The changes of the slot's state the thread has seen.
     changes: u32,
+    /// Whether this pad is a PlayStation controller (DualSense / DualShock 4).
+    is_playstation: bool,
 }
 
 /// Between the thread and the source.
@@ -239,6 +251,10 @@ impl Source for Sdl {
         };
         self.packets.read(slot, pad.changes, pad.down, &pad.state);
         Some(pad.state)
+    }
+
+    fn pad_is_playstation(&self, slot: usize) -> bool {
+        lock(&self.shared.pads)[slot].is_some_and(|p| p.is_playstation)
     }
 
     fn keys(&mut self) -> Vec<KeyState> {
@@ -478,7 +494,8 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            tracing::info!(slot, "host pads: connected: {name}");
+            let is_playstation = is_playstation_name(&name);
+            tracing::info!(slot, is_playstation, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
@@ -492,6 +509,7 @@ impl Thread<'_> {
                 state: raw.state(),
                 down: raw.down(),
                 changes: self.changes[slot],
+                is_playstation,
             });
         }
     }
@@ -511,6 +529,7 @@ impl Thread<'_> {
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],
+                    is_playstation: is_playstation_name(&pad.name),
                 });
             }
         }
