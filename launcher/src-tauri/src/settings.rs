@@ -265,6 +265,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn upscaler_mode_native_loads_by_text_and_number() {
+        for line in ["upscaler_mode = native\r\n", "upscaler_mode = 1.0\r\n"] {
+            let temp = tempfile::tempdir().unwrap();
+            let text = format!("[picture]\r\n{line}");
+            atomic_write(&path(temp.path()), text.as_bytes()).unwrap();
+            assert_eq!(load(temp.path()).unwrap()["upscaler_mode"], "native", "{line}");
+        }
+    }
+
+    #[test]
     fn round_trip_preserves_comments_sections_and_f10_edits() {
         let temp = tempfile::tempdir().unwrap();
         let original = concat!(

@@ -56,6 +56,8 @@ frame_generation = 2x
 reflex = on
 ```
 
+`upscaler_mode` takes `native` (DLAA: full resolution, Series X only), `quality`, `balanced`, `performance` or `ultra performance`.
+
 FSR is also available for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). The benchmark figures below count native rendered frames with frame generation disabled.
 
 ### PC Setup

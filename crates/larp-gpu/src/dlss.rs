@@ -135,8 +135,27 @@ fn asked_upscaler() -> u32 {
 }
 
 fn asked_for() -> u64 {
-    u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
+    u64::from(asked_scale().to_bits()) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
 }
+
+/// The scale asked for, as the console can take it: the title asserts
+/// (`+0x2219650`) on a Series S rendering at the output's size (Native /
+/// DLAA), so there a native scale is answered as Quality (0.667).
+fn asked_scale() -> f32 {
+    let scale = f32::from_bits(ASKED_SCALE.load(Relaxed));
+    if scale >= NATIVE && crate::console::current() == crate::console::Console::SeriesS {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!("upscaler: Native / DLAA is not supported on Series S; Quality (0.667) is used instead");
+        }
+        return 2.0 / 3.0;
+    }
+    scale
+}
+
+/// A render-to-output ratio at or above this is native (DLAA): as
+/// [`perf_quality`] tells it.
+const NATIVE: f32 = 0.98;
 
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
 /// number) for the default. From any thread, taken at the title's frame
@@ -1127,7 +1146,7 @@ fn once_failed(what: &str, result: u32) {
 /// ratio.
 fn perf_quality(ratio: f32) -> i32 {
     match ratio {
-        r if r >= 0.98 => 5,  // DLAA
+        r if r >= NATIVE => 5, // DLAA
         r if r >= 0.65 => 2,  // MaxQuality (0.667)
         r if r >= 0.57 => 1,  // Balanced (0.58)
         r if r >= 0.49 => 0,  // MaxPerf (0.5)

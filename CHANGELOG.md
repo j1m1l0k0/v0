@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Native / DLAA upscaler mode:** `upscaler_mode = native` (launcher **Upscaler mode → Native / DLAA**, or the F10 overlay) renders at the full output resolution, so DLSS runs as DLAA (and FSR as Native AA). Series X only: the game cannot run at native resolution on Series S, so the option is hidden there, and a `native` left in `settings.ini` is used as Quality.
+
 ## 0.4.13 — Ultrawide, CPU in the Overlay
 
 - **Ultrawide support (#35):** new **Ultrawide** toggle in the Graphics page. With it on, the game renders at your monitor's own resolution (21:9 such as 3440x1440, 32:9 such as 5120x1440, or any other shape) with the HUD, menus and loading art laid out for it. This is [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) v0.1.9 by **outcome**, built into `vodka.exe`; thanks to outcome for it. Options (fixed resolution, FOV, HUD size) are in `ultrawide\uw-options.ini`. Off by default.
