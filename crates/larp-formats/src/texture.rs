@@ -973,7 +973,7 @@ impl Layout {
                 rest = tail;
                 let band_start = at;
                 at = band_end;
-                let run = move || {
+                let mut run = move || {
                     for u in u0..u1 {
                         tile_row(src, band, band_start, (u / tile_rows) as u32, u % tile_rows);
                     }
