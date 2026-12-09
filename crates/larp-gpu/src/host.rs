@@ -313,6 +313,7 @@ type SmallList = (
     Vec<std::sync::Arc<crate::shadow::Shadow>>,
 );
 static SMALL_LISTS: Mutex<Vec<SmallList>> = Mutex::new(Vec::new());
+static SMALL_COMPUTE_LISTS: Mutex<Vec<SmallList>> = Mutex::new(Vec::new());
 
 /// The copy queue's lists ([`Host::copy_send`]), each with the submission
 /// it went ahead of and the lease of the allocator it was recorded from:
@@ -323,9 +324,19 @@ static COPY_LISTS: Mutex<Vec<CopyList>> = Mutex::new(Vec::new());
 
 /// Keeps `small`, closed and sent ahead of submission `number`, with the
 /// copies it names ([`SMALL_LISTS`]).
-fn keep_small(number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
+fn keep_small(number: u64, small: Small, held: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
+    keep_small_for(false, number, small, held);
+}
+
+fn keep_small_for(
+    compute: bool,
+    number: u64,
+    (lease, list): Small,
+    held: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+) {
     lease.closed();
-    SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list, held));
+    let pool = if compute { &SMALL_COMPUTE_LISTS } else { &SMALL_LISTS };
+    pool.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list, held));
 }
 
 /// Keeps `copy`, closed and sent ahead of submission `number` on the copy
@@ -1713,7 +1724,7 @@ fn create() -> windows::core::Result<Host> {
             ..Default::default()
         })?;
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: crate::queues::COMPUTE_TYPE,
+            Type: crate::queues::compute_type(),
             ..Default::default()
         })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -1822,6 +1833,9 @@ pub(crate) struct HostList {
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
     pub(crate) list7: ID3D12GraphicsCommandList7,
+    /// True when this host list is backed by a `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+    /// allocator (`LARP_ASYNC_COMPUTE=1`).
+    pub(crate) compute: bool,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -1962,7 +1976,7 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 pub(crate) enum SubmissionTail<'a> {
     Title(&'a HostList),
     CopyBack(&'a HostList, &'a ID3D12GraphicsCommandList),
-    Prelude(Small),
+    Prelude(bool, Small),
 }
 
 impl SubmissionTail<'_> {
@@ -1970,7 +1984,7 @@ impl SubmissionTail<'_> {
         match self {
             Self::Title(title) => &title.list,
             Self::CopyBack(_, list) => list,
-            Self::Prelude((_, list)) => list,
+            Self::Prelude(_, (_, list)) => list,
         }
     }
 
@@ -1994,14 +2008,14 @@ impl SubmissionTail<'_> {
                 owner.close_behind(list);
                 lists.push(Some((*list).clone().into()));
             }
-            Self::Prelude(small) => {
+            Self::Prelude(compute, small) => {
                 // SAFETY: this thread owns the open list and its allocator lease.
                 let closed = unsafe { small.1.Close() }.and_then(|()| small.1.cast());
                 match closed {
                     Ok(list) => lists.push(Some(list)),
                     Err(e) => fail(format_args!("the submission prelude did not close ({e})")),
                 }
-                keep_small(number, small, Vec::new());
+                keep_small_for(compute, number, small, Vec::new());
             }
         }
     }
@@ -6600,24 +6614,30 @@ impl Host {
     /// A new list, open for recording on one of this thread's allocators.
     #[track_caller]
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
-        self.counted_list(true)
+        self.counted_list(true, false)
+    }
+
+    /// A new list for either graphics (`compute = false`) or compute (`compute = true`).
+    #[track_caller]
+    pub(crate) fn new_list_for(&self, compute: bool) -> windows::core::Result<HostList> {
+        self.counted_list(true, compute)
     }
 
     /// A new list, closed and on no allocator, as one given back is
     /// ([`HostList::release`]): [`HostList::reset`] opens it.
     #[track_caller]
     pub(crate) fn new_closed_list(&self) -> windows::core::Result<HostList> {
-        self.counted_list(false)
+        self.counted_list(false, false)
     }
 
     #[track_caller]
-    fn counted_list(&self, open: bool) -> windows::core::Result<HostList> {
+    fn counted_list(&self, open: bool, compute: bool) -> windows::core::Result<HostList> {
         crate::made::at("host list", 0);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list(open);
+        let list = self.make_list(open, compute);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -6677,20 +6697,22 @@ impl Host {
     /// [`Host::closed_list`] for a host list's copy-back,
     /// counted as a prelude ([`LISTS`]).
     #[track_caller]
-    fn copy_back_list(&self) -> Option<ID3D12GraphicsCommandList> {
+    fn copy_back_list(&self, compute: bool) -> Option<ID3D12GraphicsCommandList> {
         LISTS[1].fetch_add(1, Ordering::Relaxed);
-        self.closed_list(crate::allocators::DIRECT)
+        self.closed_list(crate::queues::allocator_kind(compute))
     }
 
     /// A host list, open on one of this thread's allocators or closed on
     /// none.
-    fn make_list(&self, open: bool) -> windows::core::Result<HostList> {
+    fn make_list(&self, open: bool, compute: bool) -> windows::core::Result<HostList> {
         let _zone = larp_tracy::zone!("host list made");
+        let kind = crate::queues::allocator_kind(compute);
+        let is_compute = kind == crate::allocators::COMPUTE;
         let (lease, list) = if open {
-            let (lease, list) = crate::allocators::create(crate::allocators::DIRECT, &self.device)?;
+            let (lease, list) = crate::allocators::create(kind, &self.device)?;
             (Some(lease), list)
         } else {
-            (None, crate::allocators::closed_list(crate::allocators::DIRECT, &self.device)?)
+            (None, crate::allocators::closed_list(kind, &self.device)?)
         };
         {
             #[cfg(feature = "diagnostics")]
@@ -6699,6 +6721,7 @@ impl Host {
             Ok(HostList {
                 list,
                 list7,
+                compute: is_compute,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
@@ -6785,9 +6808,16 @@ impl Host {
     /// submission has finished, or a new one. [`keep_small`] keeps it once
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
+        self.small_list_for(false)
+    }
+
+    fn small_list_for(&self, compute: bool) -> Option<Small> {
+        let kind = crate::queues::allocator_kind(compute);
+        let is_compute = kind == crate::allocators::COMPUTE;
         let finished = FINISHED.load(Ordering::Acquire);
         let kept = {
-            let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            let pool_lock = if is_compute { &SMALL_COMPUTE_LISTS } else { &SMALL_LISTS };
+            let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
             // Those whose submission has finished give their allocators back.
             for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
                 *lease = None;
@@ -6796,9 +6826,9 @@ impl Host {
         };
         let list = match kept {
             Some(list) => list,
-            None => self.closed_list(crate::allocators::DIRECT)?,
+            None => self.closed_list(kind)?,
         };
-        match crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, &list)) {
+        match crate::submitzones::host(|| crate::allocators::open(kind, &list)) {
             Ok(lease) => Some((lease, list)),
             Err(e) => {
                 tracing::warn!(error = %e, "submissions: a list sent ahead of one did not open");
@@ -6811,6 +6841,7 @@ impl Host {
     /// on the preceding title recording if it still belongs to this group.
     fn flush_prelude(
         &self,
+        queue: usize,
         number: u64,
         prelude: &mut Vec<PreludeWork<CardFill>>,
         tail: Option<&HostList>,
@@ -6830,16 +6861,17 @@ impl Host {
             Self::record_prelude(&title.list, prelude, Some(&title.list7));
             return false;
         }
-        self.open_prelude(prelude).close(number, lists);
+        self.open_prelude(queue, prelude).close(number, lists);
         true
     }
 
-    fn open_prelude(&self, prelude: &mut Vec<PreludeWork<CardFill>>) -> SubmissionTail<'static> {
-        let Some(small) = self.small_list() else {
+    fn open_prelude(&self, queue: usize, prelude: &mut Vec<PreludeWork<CardFill>>) -> SubmissionTail<'static> {
+        let compute = queue == crate::queues::COMPUTE && crate::queues::async_compute();
+        let Some(small) = self.small_list_for(compute) else {
             fail(format_args!("no host list for the submission prelude"));
         };
         Self::record_prelude(&small.1, prelude, None);
-        SubmissionTail::Prelude(small)
+        SubmissionTail::Prelude(compute, small)
     }
 
     fn record_prelude(
@@ -9997,7 +10029,7 @@ impl Host {
             let separate = false;
             let standalone = if send_title_list || write_mark || separate {
                 let tail = title_tail.take();
-                let standalone = self.flush_prelude(this_submission, &mut prelude, tail, &mut lists);
+                let standalone = self.flush_prelude(queue, this_submission, &mut prelude, tail, &mut lists);
                 if let Some(title) = tail {
                     title.finish_pending_close();
                 }
@@ -10037,9 +10069,9 @@ impl Host {
         let mut tail = if share_trailing_prelude(title_tail.is_some(), !prelude.is_empty(), late && fold_barriers) {
             // This maintenance follows the last fence mark. Copy-backs and
             // compares can use its open recording in the same fence group.
-            Some(self.open_prelude(&mut prelude))
+            Some(self.open_prelude(queue, &mut prelude))
         } else {
-            self.flush_prelude(this_submission, &mut prelude, title_tail, &mut lists);
+            self.flush_prelude(queue, this_submission, &mut prelude, title_tail, &mut lists);
             title_tail.map(SubmissionTail::Title)
         };
         crate::cardzones::layers_before(runs.len(), queue);
@@ -10978,7 +11010,8 @@ impl HostList {
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
-        let lease = crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, list))?;
+        let kind = if self.compute { crate::allocators::COMPUTE } else { crate::allocators::DIRECT };
+        let lease = crate::submitzones::host(|| crate::allocators::open(kind, list))?;
         leases[side] = Some(lease);
         Ok(())
     }
@@ -11777,7 +11810,7 @@ impl HostList {
 
     /// Opens the fallback when the final fence group has no open title list.
     pub(crate) fn open_behind(&self) -> Option<SubmissionTail<'_>> {
-        let list = self.behind.get_or_init(|| host().and_then(|h| h.copy_back_list())).as_ref()?;
+        let list = self.behind.get_or_init(|| host().and_then(|h| h.copy_back_list(self.compute))).as_ref()?;
         if let Err(e) = self.open_side(LEASE_BEHIND, list) {
             fail(format_args!("a host list of texture copies back did not open ({e})"));
         }

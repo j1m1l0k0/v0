@@ -827,7 +827,7 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        host: crate::host::host().and_then(|h| match h.new_list() {
+        host: crate::host::host().and_then(|h| match h.new_list_for(kind == 2) {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "command lists: no host command list");

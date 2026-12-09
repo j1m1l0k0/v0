@@ -1153,9 +1153,114 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (`LARP_ASYNC_COMPUTE=1`).
+fn compute_sync(sync: u32) -> u32 {
+    // Valid on COMPUTE: ALL, COMPUTE_SHADING, COPY, EXECUTE_INDIRECT,
+    // BUILD/COPY/EMIT_POSTBUILD_INFO RTAS, CLEAR_UAV, SPLIT.
+    const VALID: u32 = 0x1 | 0x80 | 0x200 | 0x800 | 0x80_0000 | 0x100_0000 | 0x200_0000 | 0x400_0000 | 0x8000_0000;
+    if sync == SYNC_NONE || sync == SYNC_ALL {
+        return sync;
+    }
+    let kept = sync & VALID;
+    if kept & SYNC_ALL != 0 {
+        return SYNC_ALL;
+    }
+    if sync & !VALID != 0 {
+        kept | SYNC_COMPUTE_SHADING
+    } else {
+        kept
+    }
+}
+
+/// Sanitizes an enhanced-barrier `D3D12_BARRIER_ACCESS` mask for a
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list.
+fn compute_access(access: u32, sync: u32) -> u32 {
+    if sync == SYNC_NONE {
+        return ACCESS_NO_ACCESS;
+    }
+    if access == ACCESS_NO_ACCESS {
+        return ACCESS_NO_ACCESS;
+    }
+    // Valid on COMPUTE: COMMON(0), CONSTANT_BUFFER(0x2), UAV(0x10), SRV(0x80),
+    // INDIRECT_ARGUMENT(0x200), COPY_DEST(0x400), COPY_SOURCE(0x800),
+    // RTAS_READ(0x100000), RTAS_WRITE(0x200000).
+    const VALID: u32 = 0x2 | 0x10 | 0x80 | 0x200 | 0x400 | 0x800 | 0x10_0000 | 0x20_0000;
+    access & VALID
+}
+
+/// Sanitizes an enhanced-barrier `D3D12_BARRIER_LAYOUT` value for a
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list.
+fn compute_layout(layout: u32) -> u32 {
+    match layout {
+        LAYOUT_UNDEFINED
+        | LAYOUT_COMMON
+        | LAYOUT_GENERIC_READ
+        | LAYOUT_UNORDERED_ACCESS
+        | LAYOUT_SHADER_RESOURCE
+        | LAYOUT_COPY_SOURCE
+        | LAYOUT_COPY_DEST
+        | 24..=29 => layout,
+        // DIRECT_QUEUE_* (16..=21) -> COMPUTE_QUEUE_* (24..=29)
+        16..=21 => layout + 8,
+        // Graphics-only layouts (RENDER_TARGET, DEPTH_STENCIL_*, RESOLVE_*, etc.)
+        _ => LAYOUT_COMMON,
+    }
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    let on_compute = crate::queues::async_compute()
+        && unsafe { list7.GetType() }
+            == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    if on_compute {
+        let g: Vec<Global> = globals
+            .iter()
+            .map(|b| {
+                let sb = compute_sync(b.sync[0]);
+                let sa = compute_sync(b.sync[1]);
+                Global {
+                    sync: [sb, sa],
+                    access: [compute_access(b.access[0], sb), compute_access(b.access[1], sa)],
+                }
+            })
+            .collect();
+        let t: Vec<Texture> = textures
+            .iter()
+            .map(|b| {
+                let sb = compute_sync(b.sync[0]);
+                let sa = compute_sync(b.sync[1]);
+                Texture {
+                    sync: [sb, sa],
+                    access: [compute_access(b.access[0], sb), compute_access(b.access[1], sa)],
+                    layout: [compute_layout(b.layout[0]), compute_layout(b.layout[1])],
+                    ..*b
+                }
+            })
+            .collect();
+        let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
+        let mut count = 0;
+        if !g.is_empty() {
+            groups[count] = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: g.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g.as_ptr().cast() },
+            };
+            count += 1;
+        }
+        if !t.is_empty() {
+            groups[count] = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: t.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: t.as_ptr().cast() },
+            };
+            count += 1;
+        }
+        // SAFETY: an open compute list; `g` and `t` outlive the call.
+        unsafe { list7.Barrier(&groups[..count]) };
+        return;
+    }
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
