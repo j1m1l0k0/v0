@@ -3,7 +3,7 @@
 ## Unreleased
 
 - **Native / DLAA upscaler mode:** `upscaler_mode = native` (launcher **Upscaler mode → Native / DLAA**, or the F10 overlay) renders at the full output resolution, so DLSS runs as DLAA (and FSR as Native AA). Series X only: the game cannot run at native resolution on Series S, so the option is hidden there, and a `native` left in `settings.ini` is used as Quality.
-- **Ultra Quality upscaler mode:** `upscaler_mode = ultra quality` renders at 0.77 of the output on each side (1472x832 at 1080p), between Quality and Native, and runs DLSS in its Ultra Quality mode.
+- **Ultra Quality upscaler mode:** `upscaler_mode = ultra quality` renders at 0.77 of the output on each side (1472x832 at 1080p), between Quality and Native.
 
 ## 0.4.13 — Ultrawide, CPU in the Overlay
 

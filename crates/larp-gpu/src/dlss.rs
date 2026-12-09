@@ -1143,12 +1143,14 @@ fn once_failed(what: &str, result: u32) {
 
 /// The perf-quality value for a render-to-output ratio. A size on the
 /// title's grid ([`GRID`]) lies a little to either side of its mode's
-/// ratio.
+/// ratio. Ultra Quality (0.77) is told as MaxQuality: NGX has a value for
+/// UltraQuality (4) but refuses to make a feature with it (0xBAD00010,
+/// for DLSS and Ray Reconstruction alike), and takes any render size up to
+/// the output's under MaxQuality.
 fn perf_quality(ratio: f32) -> i32 {
     match ratio {
         r if r >= NATIVE => 5, // DLAA
-        r if r >= 0.74 => 4,   // UltraQuality (0.77)
-        r if r >= 0.65 => 2,   // MaxQuality (0.667)
+        r if r >= 0.65 => 2,   // MaxQuality (0.667; Ultra Quality's 0.77 too)
         r if r >= 0.57 => 1,   // Balanced (0.58)
         r if r >= 0.49 => 0,   // MaxPerf (0.5)
         _ => 3,                // UltraPerformance (0.333)
@@ -1740,7 +1742,7 @@ mod tests {
     /// widths, gives that mode's perf-quality value.
     #[test]
     fn perf_quality_by_mode_on_the_grid() {
-        let modes = [(1.0, 5), (0.77, 4), (2.0 / 3.0, 2), (0.58, 1), (0.5, 0), (1.0 / 3.0, 3)];
+        let modes = [(1.0, 5), (0.77, 2), (2.0 / 3.0, 2), (0.58, 1), (0.5, 0), (1.0 / 3.0, 3)];
         for output in [1280, 1920, 2560, 3440, 3840] {
             for (scale, expected) in modes {
                 let lines = (f64::from(output) * scale / 16.0 + 0.5).floor() as i32;
