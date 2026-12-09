@@ -460,6 +460,8 @@ struct Voice {
     /// Decoded samples and encoded bytes of one frame.
     frame: Vec<i16>,
     encoded: Vec<u8>,
+    /// Within-packet frame index for O(1) sequential XMA reads (LarpCity `#3828`).
+    frame_cursor: xma::PacketCursor,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -478,6 +480,7 @@ impl Voice {
             pcm,
             frame,
             encoded,
+            frame_cursor: xma::PacketCursor::default(),
             skip,
             ended: false,
             dry_since: None,
@@ -940,6 +943,7 @@ fn input_ready(context: Context, voice: &mut Voice, tuning: &Tuning, valid: u32)
         voice.pcm.extend(&voice.frame);
     }
     voice.ended = true;
+    voice.frame_cursor = xma::PacketCursor::default();
     voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
     mark_input_invalid(context);
     false
@@ -955,6 +959,7 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
     let mut current = context.field(4, 31, 1);
     if valid & (1 << current) == 0 {
         current = 1 - current;
+        voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(4, 31, 1, current);
         context.set_field(2, 0, 26, 0);
     }
@@ -963,6 +968,7 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
         _ => (context.get(6), context.field(1, 0, 12)),
     };
     let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+        voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(0, 20 + current, 1, 0);
         context.set_field(2, 0, 26, 0);
         return true;
@@ -970,9 +976,11 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
     let mut at = context.field(2, 0, 26) as usize;
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
+        voice.frame_cursor = xma::PacketCursor::default();
     }
-    let Some(frame) = xma::read_frame_into(data, at, &mut voice.encoded) else {
+    let Some(frame) = xma::read_frame_into_with_cursor(data, at, &mut voice.encoded, &mut voice.frame_cursor) else {
         // This input is used up. A refill of the same slot starts from its first packet.
+        voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(0, 20 + current, 1, 0);
         context.set_field(2, 0, 26, 0);
         return true;
@@ -1015,6 +1023,7 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
     voice.pcm.extend(&pcm[skip..]);
     if let Some(skip) = next_skip {
         voice.skip = skip;
+        voice.frame_cursor = xma::PacketCursor::default();
     }
     if next == 0 {
         context.set_field(0, 20 + current, 1, 0);

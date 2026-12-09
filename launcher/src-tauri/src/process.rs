@@ -498,7 +498,7 @@ impl Runner {
                         if kind == Kind::Profile && report.exit.code() == Some(2) {
                             "NVIDIA shader profile requires administrator rights".into()
                         } else {
-                            diagnose_exit(kind, report.exit, &config.paths.data_dir)
+                            diagnose_exit(kind, report.exit, &root, &config.paths.data_dir)
                         }
                     }
                     Err(error) => {
@@ -663,9 +663,17 @@ impl Runner {
     }
 }
 
-fn read_recent_crash_tail(data_dir: &Path) -> String {
-    let dir = config::data_dir(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-    let path = dir.join("7952987A").join("crashes.log");
+fn read_recent_crash_tail(root: &Path, data_dir: &Path) -> String {
+    let mut candidates = Vec::new();
+    if !data_dir.as_os_str().is_empty() {
+        candidates.push(data_dir.join("7952987A").join("crashes.log"));
+    }
+    if let Ok(default_dir) = config::data_dir(root) {
+        candidates.push(default_dir.join("7952987A").join("crashes.log"));
+    }
+    let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
+        return String::new();
+    };
     let Ok(meta) = fs::metadata(&path) else {
         return String::new();
     };
@@ -682,8 +690,8 @@ fn read_recent_crash_tail(data_dir: &Path) -> String {
     lines[start..].join("\n")
 }
 
-fn diagnose_exit(kind: Kind, status: ExitStatus, data_dir: &Path) -> String {
-    let tail = read_recent_crash_tail(data_dir);
+fn diagnose_exit(kind: Kind, status: ExitStatus, root: &Path, data_dir: &Path) -> String {
+    let tail = read_recent_crash_tail(root, data_dir);
     diagnose_exit_code(kind, status.code(), &tail)
 }
 

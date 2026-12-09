@@ -4196,11 +4196,43 @@ impl Module {
         pending.clear();
     }
 
+    /// Per instruction: how the handles `createHandleFromHeap` makes with it as their index
+    /// take it (`1` = uniform, `2` = non-uniform, `0` = none).
+    ///
+    /// Keeps a `getDimensions` non-uniform handle's index separate from a uniform load handle's
+    /// index in [`Self::merge`] so AMD's `amdxc64` does not crash (`+0x861b9f`, read `0x8`,
+    /// LarpCity `#1723`).
+    fn heap_index_kinds(&self) -> Vec<u8> {
+        const UNIFORM_INDEX: u8 = 1;
+        const NON_UNIFORM_INDEX: u8 = 2;
+        let mut kinds = vec![0u8; self.insts.len()];
+        for inst in &self.insts {
+            let Op::Call(f, args) = &inst.op else { continue };
+            if !self.funcs[*f as usize].name.starts_with("dx.op.createHandleFromHeap") {
+                continue;
+            }
+            let (Some(&V::Inst(index)), Some(&flag)) = (args.get(1), args.get(3)) else {
+                continue;
+            };
+            kinds[index as usize] |= match self.int_k(flag) {
+                Some((_, 0)) => UNIFORM_INDEX,
+                _ => NON_UNIFORM_INDEX,
+            };
+        }
+        kinds
+    }
+
     /// One walk over the dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
+        let mut index_kinds = self.heap_index_kinds();
+        let kinds_apart = |kinds: &[u8], i: u32, first: V| {
+            let V::Inst(f) = first else { return false };
+            let (a, b) = (kinds[i as usize], kinds[f as usize]);
+            a != 0 && b != 0 && a != b
+        };
         let effects = self.effects();
         let tree = self.dominator_tree();
         let immutable_reads = passes & (FIXED | IDIOMS) != 0 && !self.stores_to_buffers();
@@ -4329,10 +4361,14 @@ impl Module {
                     // that of another.
                     key.push((ty.0 as usize, V::Global(u32::MAX)));
                     match joins.get(&key) {
-                        Some(&first) => {
+                        Some(&first) if !kinds_apart(&index_kinds, p, first) => {
+                            if let V::Inst(f) = first {
+                                index_kinds[f as usize] |= index_kinds[p as usize];
+                            }
                             repl[p as usize] = Some(first);
                             changed = true;
                         }
+                        Some(_) => {}
                         None => {
                             joins.insert(key, V::Inst(p));
                         }
@@ -4409,11 +4445,15 @@ impl Module {
                         fast_fp: self.fast_fp,
                     };
                     match known.get_or_insert(&ctx, i) {
-                        Lookup::Hit(first) => {
+                        Lookup::Hit(first) if !kinds_apart(&index_kinds, i, first) => {
+                            if let V::Inst(f) = first {
+                                index_kinds[f as usize] |= index_kinds[i as usize];
+                            }
                             repl[i as usize] = Some(first);
                             changed = true;
                             continue;
                         }
+                        Lookup::Hit(_) => {}
                         Lookup::Inserted(hash) => known_undo.push((hash, i)),
                         Lookup::Unkeyable => {}
                     }
@@ -4439,7 +4479,12 @@ impl Module {
                         consts: &self.consts,
                         fast_fp: self.fast_fp,
                     };
-                    if let Lookup::Hit(first) = read.get_or_insert(&ctx, i) {
+                    if let Lookup::Hit(first) = read.get_or_insert(&ctx, i)
+                        && !kinds_apart(&index_kinds, i, first)
+                    {
+                        if let V::Inst(f) = first {
+                            index_kinds[f as usize] |= index_kinds[i as usize];
+                        }
                         repl[i as usize] = Some(first);
                         changed = true;
                         continue;
@@ -5940,6 +5985,24 @@ impl Module {
     /// provably wave-uniform.
     fn fold_uniform_wave_reads(&mut self) -> bool {
         let uni = self.wave_uniform_set();
+        // Keep `nonUniformIndex = true` on handles that feed `dx.op.getDimensions`
+        // (directly or via `annotateHandle`) to prevent AMD `amdxc64.dll+0x861b9f` crashes.
+        let mut keep_nu = vec![false; self.insts.len()];
+        for inst in &self.insts {
+            if let Op::Call(f, args) = &inst.op
+                && self.funcs[*f as usize].name == "dx.op.getDimensions"
+                && let Some(&V::Inst(mut h)) = args.get(1)
+            {
+                keep_nu[h as usize] = true;
+                if let Op::Call(af, aargs) = &self.insts[h as usize].op
+                    && self.funcs[*af as usize].name == "dx.op.annotateHandle"
+                    && let Some(&V::Inst(inner)) = aargs.get(1)
+                {
+                    h = inner;
+                    keep_nu[h as usize] = true;
+                }
+            }
+        }
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut clear_nu: Vec<usize> = Vec::new();
         let mut any_repl = false;
@@ -5960,6 +6023,7 @@ impl Module {
                     repl[id] = Some(arg);
                     any_repl = true;
                 } else if name == "dx.op.createHandleFromHeap"
+                    && !keep_nu[id]
                     && let Some(&idx) = args.get(1)
                     && let Some(&nu) = args.get(3)
                     && self.int_k(nu) == Some((1, 1))
