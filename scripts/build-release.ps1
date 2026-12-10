@@ -66,7 +66,7 @@ function Get-BuildIds([byte[]]$Bytes) {
 
 # Throws unless the executable carries exactly the expected build ID.
 function Assert-BuildId([string]$Name, [byte[]]$Bytes, [string]$Expected) {
-    $ids = Get-BuildIds $Bytes
+    $ids = @(Get-BuildIds $Bytes)
     if ($ids.Count -ne 1 -or $ids[0] -ne $Expected) {
         $found = if ($ids.Count) { $ids -join ', ' } else { 'none (a build made outside this script)' }
         throw "$Name has build ID $found, expected $Expected. Refusing to package a stale or foreign build."
@@ -132,7 +132,7 @@ if ($SkipBuild) {
             throw "Release executable missing at '$path'. Run the script without -SkipBuild first."
         }
     }
-    $ids = Get-BuildIds ([IO.File]::ReadAllBytes($exe))
+    $ids = @(Get-BuildIds ([IO.File]::ReadAllBytes($exe)))
     if ($ids.Count -ne 1 -or -not $ids[0].StartsWith($commit.Substring(0, 12) + '-')) {
         throw "'$exe' was not built by this script from commit $($commit.Substring(0, 12)). Run without -SkipBuild."
     }
