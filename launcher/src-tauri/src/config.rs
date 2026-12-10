@@ -320,6 +320,23 @@ pub fn data_dir(path: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+pub fn is_launcher_exe(path: &Path) -> bool {
+    let by_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            n.eq_ignore_ascii_case("vodka-launcher.exe")
+                || n.eq_ignore_ascii_case("larp-launcher.exe")
+        });
+    if by_name {
+        return true;
+    }
+    if let (Ok(given), Ok(current)) = (path.canonicalize(), std::env::current_exe().and_then(|p| p.canonicalize())) {
+        return given == current;
+    }
+    false
+}
+
 pub fn validate_path(key: &str, path: &Path) -> Result<()> {
     match key {
         "gameDir" => {
@@ -335,6 +352,10 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
                 "Select the VODKA executable (vodka.exe)"
+            );
+            ensure!(
+                !is_launcher_exe(path),
+                "That is the launcher itself (vodka-launcher.exe). Select vodka.exe instead."
             );
         }
         "dataDir" => {
