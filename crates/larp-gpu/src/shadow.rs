@@ -3841,13 +3841,25 @@ pub(crate) fn kept_report(frames: f64) {
 }
 
 /// `f` of the copy a kept answer of the calling thread gives for `[address,
-/// end)`, if one does.
+/// end)`, if one does. Checks slot 0 first so the hottest answer hits in O(1).
+#[inline]
 fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
     let opened = OPENED.load(Ordering::Acquire);
     KEPT_ANSWERS.with_borrow(|(kept, _)| {
         kept.iter()
             .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
             .map(|k| f(&k.copy))
+    })
+}
+
+/// Same as [`kept`], returning the full valid span `(from, until, end)` alongside the copy.
+#[inline]
+fn kept_with_span(address: u64, end: u64) -> Option<(Arc<Shadow>, u64, u64, u64)> {
+    let opened = OPENED.load(Ordering::Acquire);
+    KEPT_ANSWERS.with_borrow(|(kept, _)| {
+        kept.iter()
+            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
+            .map(|k| (Arc::clone(&k.copy), k.from, k.until, k.end))
     })
 }
 
@@ -4366,6 +4378,65 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
 #[track_caller]
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     found(address, len).map(Found::shared)
+}
+
+/// Like [`find`], also returning the valid address span `(from, until, end)`
+/// over which the same registered non-object buffer answers any query
+/// `[a, a + l)` with `from <= a < until` and `a + l <= end` until `stage::seq()`
+/// changes (`buffers_mut()`). Used by `draw::Memo`'s range-based MRU cache so
+/// consecutive indirect draws / vertex / index / CBV reads at different offsets
+/// inside the same buffer avoid repeating `BUFFERS.read()` + `BTreeMap` walks.
+#[track_caller]
+pub(crate) fn find_with_span(address: u64, len: u64) -> Option<(Arc<Shadow>, u64, u64, u64)> {
+    let end = address.checked_add(len.max(1))?;
+    if crate::pieces::holds(address, len) {
+        return crate::pieces::answer(address)
+            .map(|s| (s, address, address.saturating_add(1), end));
+    }
+    #[cfg(feature = "diagnostics")]
+    if crate::pager::in_arena(address as usize, 1) {
+        crate::pieces::arena_asked(address, std::panic::Location::caller());
+    }
+    if let Some(hit) = kept_with_span(address, end) {
+        #[cfg(feature = "diagnostics")]
+        KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        return Some(hit);
+    }
+    // Fast read-lock lookup returning the full `holding_span` when already materialized.
+    {
+        let map = buffers();
+        if let Some((key, from, until)) = holding_span(&map, address, end) {
+            let entry = &map[&key];
+            if let Some(shadow) = &entry.shadow {
+                if entry.object.is_none() {
+                    if shadow.fed {
+                        #[cfg(feature = "diagnostics")]
+                        KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                        keep(Kept {
+                            opened: OPENED.load(Ordering::Acquire),
+                            from,
+                            until,
+                            end: entry.end,
+                            copy: std::rc::Rc::new(shadow.clone()),
+                        });
+                    }
+                    note_small(shadow);
+                    return Some((shadow.clone(), from, until, entry.end));
+                }
+                if let Some(object) = &entry.object && object.in_class() {
+                    return Some((shadow.clone(), address, address.saturating_add(1), end));
+                }
+            }
+        }
+    }
+    // Cold path: materialize shadow or resolve loose window (exact-only span).
+    let opened = OPENED.load(Ordering::Acquire);
+    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
+        if kept.iter().any(|k| k.opened != opened) {
+            kept.retain(|k| k.opened == opened);
+        }
+    });
+    lookup(address, len, end).map(|s| (s, address, address.saturating_add(1), end))
 }
 
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an

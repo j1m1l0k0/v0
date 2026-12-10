@@ -62,11 +62,21 @@ fn run(every: u64, trim: bool) {
         let views = find();
         done.retain(|view| views.contains(view));
         let mapped: u64 = views.iter().map(|v| v.len as u64).sum();
-        // What came back in views taken out at earlier looks (still mapped).
-        let back: u64 = done.iter().map(|v| resident(v.base, v.len)).sum();
         let fresh: Vec<_> = views.iter().filter(|v| !done.contains(v)).collect();
-        let before: u64 = fresh.iter().map(|v| resident(v.base, v.len)).sum();
-        let mut after = before;
+        // `resident()` issues hundreds of `K32QueryWorkingSetEx` syscalls across
+        // gigabytes of DXCache mappings, holding the process working-set lock
+        // for ~15-19 seconds per look. Only query working-set residency in
+        // diagnostic `report` mode where no trimming occurs.
+        let back: u64 = if !trim {
+            done.iter().map(|v| resident(v.base, v.len)).sum()
+        } else {
+            0
+        };
+        let before: u64 = if !trim {
+            fresh.iter().map(|v| resident(v.base, v.len)).sum()
+        } else {
+            0
+        };
         let mut skipped = 0;
         if trim && !fresh.is_empty() {
             for &view in &fresh {
@@ -76,28 +86,27 @@ fn run(every: u64, trim: bool) {
                     done.push(view.clone());
                 }
             }
-            after = fresh.iter().map(|v| resident(v.base, v.len)).sum();
         }
         let mb = |b: u64| b >> 20;
         tracing::info!(
             "driver shader cache (LARP_DRIVER_CACHE_TRIM), look {look} of {LOOKS}: {} views of {} MB mapped; new views {} \
-             with {} MB in the working set{}; views taken out earlier back in the working set {} MB; pieces skipped as the range was no longer that view {} (must be 0); {} ms",
+             {}; pieces skipped as the range was no longer that view {} (must be 0); {} ms",
             views.len(),
             mb(mapped),
             fresh.len(),
-            mb(before),
-            if trim && !fresh.is_empty() {
-                format!(
-                    ", {} MB after taking them out ({} MB released)",
-                    mb(after),
-                    mb(before.saturating_sub(after))
-                )
-            } else if trim {
-                String::new()
+            if trim {
+                if fresh.is_empty() {
+                    "already trimmed".to_owned()
+                } else {
+                    "trimmed from working set".to_owned()
+                }
             } else {
-                " (report: left in)".to_owned()
+                format!(
+                    "with {} MB in the working set (report: left in); earlier views {} MB resident",
+                    mb(before),
+                    mb(back),
+                )
             },
-            mb(back),
             skipped,
             t0.elapsed().as_millis(),
         );
@@ -131,19 +140,29 @@ fn mapped_path(at: usize) -> Option<String> {
 /// The views of the driver's shader cache in the process.
 fn find() -> Vec<CacheView> {
     use windows_sys::Win32::System::Memory::MEM_MAPPED;
+    const MIN_CACHE_REGION: usize = 4 << 20;
     let mut views = Vec::new();
     let mut at = 0usize;
+    let mut steps = 0u32;
     while let Some(m) = query(at) {
         let base = m.BaseAddress as usize;
         // One entry per view: its first region (a view's regions share its allocation base).
+        // Skip small mapped regions before invoking `K32GetMappedFileNameW` (kernel path lookup),
+        // since NVIDIA DXCache `.nvph` mappings are multi-megabyte/gigabyte views.
         if m.Type == MEM_MAPPED
             && m.AllocationBase as usize == base
+            && m.RegionSize >= MIN_CACHE_REGION
             && let Some(path) = mapped_path(base).filter(|p| is_driver_cache(p))
         {
             let len = view_len(base);
             if len > 0 {
                 views.push(CacheView { base, len, path });
             }
+        }
+        steps = steps.wrapping_add(1);
+        if steps.is_multiple_of(256) {
+            // Yield periodically so VirtualQuery does not starve D3D12/game address-space locks.
+            std::thread::yield_now();
         }
         match base.checked_add(m.RegionSize) {
             Some(next) if next > at => at = next,

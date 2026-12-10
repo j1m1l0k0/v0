@@ -219,7 +219,7 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = held(&WORDS).take().unwrap_or_else(|| Vec::with_capacity(chunk() + 256));
+        let fresh = take_word_buf();
         let words = std::mem::replace(&mut self.words, fresh);
         recording.handed.fetch_add(1, Release);
         let schedule = {
@@ -290,10 +290,70 @@ impl Pool {
     }
 }
 
+/// Thread-local word-buffer cache so recording & translator threads recycle
+/// 384-word chunks without hitting the global `WORDS` mutex on every hand-over.
+const TLS_WORDS_MAX: usize = 8;
+const TLS_WORDS_BATCH: usize = 4;
+
+thread_local! {
+    static TLS_WORDS: std::cell::RefCell<Vec<Vec<u64>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_word_buf() -> Vec<u64> {
+    if let Ok(Some(buf)) = TLS_WORDS.try_with(|c| c.borrow_mut().pop()) {
+        return buf;
+    }
+    let mut pulled = [const { None }; TLS_WORDS_BATCH];
+    let mut n = 0;
+    {
+        let mut pool = held(&WORDS);
+        while n < TLS_WORDS_BATCH {
+            if let Some(s) = pool.take() {
+                pulled[n] = Some(s);
+                n += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    if n == 0 {
+        return Vec::with_capacity(chunk() + 256);
+    }
+    let first = pulled[0].take().unwrap();
+    if n > 1 {
+        let _ = TLS_WORDS.try_with(|c| {
+            let mut local = c.borrow_mut();
+            for slot in &mut pulled[1..n] {
+                if let Some(s) = slot.take() {
+                    local.push(s);
+                }
+            }
+        });
+    }
+    first
+}
+
 fn give_back(streams: Vec<Vec<u64>>) {
-    let mut words = held(&WORDS);
-    for s in streams {
-        words.keep(s);
+    if streams.is_empty() {
+        return;
+    }
+    let mut spill = Vec::new();
+    let kept_local = TLS_WORDS.try_with(|c| {
+        let mut local = c.borrow_mut();
+        for mut s in streams {
+            if s.capacity() <= 16 * CHUNK && local.len() < TLS_WORDS_MAX {
+                s.clear();
+                local.push(s);
+            } else {
+                spill.push(s);
+            }
+        }
+    });
+    if kept_local.is_err() || !spill.is_empty() {
+        let mut words = held(&WORDS);
+        for s in spill {
+            words.keep(s);
+        }
     }
 }
 
@@ -312,6 +372,11 @@ pub(crate) struct Recording {
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
+    /// Number of threads currently waiting on [`Self::moved`]; avoids calling
+    /// `Condvar::notify_all()` on every chunk when no submitter is waiting.
+    waiters: std::sync::atomic::AtomicU32,
+    /// Mirror of `inner.back` for lock-free reads once created.
+    back_ptr: std::sync::atomic::AtomicUsize,
     /// Told when chunks are translated and when it is done.
     moved: Condvar,
     abandoned: AtomicBool,
@@ -339,6 +404,8 @@ impl Recording {
             kind,
             inner: Mutex::default(),
             done: AtomicBool::new(false),
+            waiters: std::sync::atomic::AtomicU32::new(0),
+            back_ptr: std::sync::atomic::AtomicUsize::new(0),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
             handed: AtomicU64::new(0),
@@ -352,6 +419,10 @@ impl Recording {
 
     /// The list of ours it went to (null: none yet).
     fn back(&self) -> This {
+        let p = self.back_ptr.load(Acquire);
+        if p != 0 {
+            return p as This;
+        }
         held(&self.inner).back as This
     }
 
@@ -387,9 +458,12 @@ impl Recording {
             if finished {
                 return;
             }
+            self.waiters.fetch_add(1, AcqRel);
             // (Timed: a chunk handed after the check is told too, but a
             // claim of ours races the thread that takes it.)
-            drop(self.moved.wait_timeout(inner, std::time::Duration::from_millis(2)));
+            let res = self.moved.wait_timeout(inner, std::time::Duration::from_millis(2));
+            self.waiters.fetch_sub(1, Release);
+            drop(res);
         }
     }
 
@@ -406,11 +480,17 @@ impl Recording {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
-                    self.moved.notify_all();
+                    let wake = self.waiters.load(Acquire) != 0;
+                    drop(inner);
+                    if wake {
+                        self.moved.notify_all();
+                    }
                     return;
                 };
                 if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
+                    let b = back_list(self.kind) as usize;
+                    inner.back = b;
+                    self.back_ptr.store(b, Release);
                 }
                 (chunk, inner.back as This)
             };
@@ -419,14 +499,22 @@ impl Recording {
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             self.translated.fetch_add(1, Release);
+            let wake = self.waiters.load(Acquire) != 0;
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
                 self.done.store(true, Release);
                 drop(inner);
                 give_back(kept);
+                if wake {
+                    self.moved.notify_all();
+                }
+            } else {
+                drop(inner);
+                if wake {
+                    self.moved.notify_all();
+                }
             }
-            self.moved.notify_all();
         }
     }
 }

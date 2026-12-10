@@ -1646,8 +1646,8 @@ fn streamline_frame(
     // and regaining focus immediately re-arms Streamline DLSS-G.
     let focused = unsafe {
         swap_chain.GetHwnd().ok().is_none_or(|hwnd| {
-            let fg = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
-            fg.is_null() || fg == hwnd.0
+            let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+            fg.0.is_null() || fg == hwnd
         })
     };
     static WAS_FOCUSED: AtomicBool = AtomicBool::new(true);
