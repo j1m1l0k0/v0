@@ -162,12 +162,23 @@ static PRESENTS: AtomicBool = AtomicBool::new(false);
 
 /// The frames shown to each of the title's while XeSS FG generates now (0: not generating).
 static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
+/// If the user asked for a higher multiplier than Intel's SDK allows on this GPU
+/// (e.g. 3x/4x on NVIDIA/AMD, where Intel caps `libxess_fg` to 2x), stores the
+/// capped multiplier (`> 0`) so the overlay and logs can explain why.
+static CAPPED_TO: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 
 /// For the overlay: XeSS FG's version and the multiplier while it generates.
 pub(crate) fn status() -> Option<(String, u32)> {
     let each = SHOWN_EACH.load(Relaxed);
     (each > 1).then(|| (VERSION.get().cloned().unwrap_or_default(), each))
+}
+
+/// If XeSS FG was clamped below the requested multiplier (Intel caps non-Intel
+/// GPUs at 2x), returns `(requested, active)`.
+pub(crate) fn capped() -> Option<(u32, u32)> {
+    let cap = CAPPED_TO.load(Relaxed);
+    (cap > 0 && asked() > cap).then(|| (asked(), cap))
 }
 
 fn resolve_xess_dir() -> Result<std::path::PathBuf, String> {
@@ -413,6 +424,21 @@ pub(crate) fn swap_chain(
     // SAFETY: a made context and room for the answer.
     unsafe { (api.properties)(fg, &mut props) };
     let interpolated = (asked() - 1).min(props.max_supported_interpolations.max(1));
+    let most = props.max_supported_interpolations.saturating_add(1);
+    let actual = interpolated.saturating_add(1);
+    if asked() > most {
+        CAPPED_TO.store(actual, Relaxed);
+        tracing::warn!(
+            asked = asked(),
+            most,
+            "XeSS frame generation: requested {}x, but Intel libxess_fg caps non-Intel GPUs at {}x (3x/4x require Intel Arc); running at {}x",
+            asked(),
+            most,
+            actual,
+        );
+    } else {
+        CAPPED_TO.store(0, Relaxed);
+    }
     // SAFETY: as above.
     unsafe { (api.set_interpolated)(fg, interpolated) };
     // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.

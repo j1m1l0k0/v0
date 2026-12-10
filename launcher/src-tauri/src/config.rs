@@ -56,6 +56,8 @@ pub struct LaunchOptions {
     pub perf_overlay: bool,
     pub ultrawide: bool,
     pub allow_tearing: bool,
+    pub vsync: bool,
+    pub weather_fix: bool,
     pub ds_triggers: bool,
     pub ds_trigger_strength: String,
     pub ds_lightbar: String,
@@ -84,6 +86,8 @@ impl Default for LaunchOptions {
             perf_overlay: false,
             ultrawide: false,
             allow_tearing: true,
+            vsync: false,
+            weather_fix: false,
             ds_triggers: true,
             ds_trigger_strength: "strong".into(),
             ds_lightbar: "dynamic".into(),
@@ -194,6 +198,10 @@ impl Config {
                 let clamped = config.launch.subrender_workers.clamp(5, 8);
                 if clamped != config.launch.subrender_workers {
                     config.launch.subrender_workers = clamped;
+                    dirty = true;
+                }
+                if config.launch.rt != "hardware" {
+                    config.launch.rt = "hardware".into();
                     dirty = true;
                 }
                 if dirty {
@@ -447,6 +455,18 @@ mod tests {
             config.validate().unwrap_err().to_string(),
             "Choose a supported DLSS INT8 mode"
         );
+    }
+
+    #[test]
+    fn migrates_legacy_rt_off_to_hardware() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("launcher-config.json"),
+            r#"{"launch": {"rt": "off"}}"#,
+        )
+        .unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.launch.rt, "hardware");
     }
 
     #[test]

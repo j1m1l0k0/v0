@@ -247,6 +247,23 @@ function isNvidiaGpu(): boolean {
   return !hardware?.gpu || /nvidia|geforce|rtx|gtx/i.test(hardware.gpu)
 }
 
+function isIntelGpu(): boolean {
+  return Boolean(hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu))
+}
+
+function frameGenerationOptions(): SegmentedOption[] {
+  const gen = settingValue('frame_generator')
+  const xessNonIntel = gen === 'xess' && !isIntelGpu()
+  const fsrOnly2x = gen === 'fsr'
+  if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
+  const reason = fsrOnly2x
+    ? 'FSR Frame Generation supports 2× only.'
+    : 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'
+  return segmentedTitleControls.frame_generation.map(opt =>
+    opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
+  )
+}
+
 function larpRootDir(): string {
   return config.paths.larpExe.replace(/[\\/][^\\/]+$/, '')
 }
@@ -528,6 +545,15 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   if (nextValue === 'default') delete values[key]
   else values[key] = nextValue
   pendingSettingWrites[key] = nextValue
+
+  // Clamp 3x/4x down to 2x when switching to a generator that caps this GPU at 2x.
+  if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()))) {
+    const fg = settingValue('frame_generation')
+    if (fg === '3x' || fg === '4x') {
+      values.frame_generation = '2x'
+      pendingSettingWrites.frame_generation = '2x'
+    }
+  }
 
   const readable = label ?? definitions.get(key)?.label ?? key
   const valLabel = nextValue === 'default' ? 'Auto' : formatChoiceLabel(nextValue)
@@ -823,7 +849,9 @@ function renderSegmentedHtml(
   return `<div class="segmented" role="radiogroup" aria-label="${esc(key)}">${options
     .map(opt => {
       const pressed = opt.matches ? opt.matches.includes(current) : current === opt.value
-      return `<button type="button" class="seg-btn" data-seg-kind="${kind}" data-seg-key="${esc(key)}" data-seg-value="${esc(opt.value)}" aria-pressed="${pressed}"${disabled ? ' disabled' : ''}>${esc(opt.label)}</button>`
+      const isDisabled = disabled || Boolean(opt.disabled)
+      const titleAttr = opt.title ? ` title="${esc(opt.title)}"` : ''
+      return `<button type="button" class="seg-btn" data-seg-kind="${kind}" data-seg-key="${esc(key)}" data-seg-value="${esc(opt.value)}" aria-pressed="${pressed}"${titleAttr}${isDisabled ? ' disabled' : ''}>${esc(opt.label)}</button>`
     })
     .join('')}</div>`
 }
@@ -1165,8 +1193,12 @@ function renderQuickGraphicsInner(): string {
       )}
       ${row(
         'Frame generation',
-        'Inserts generated frames between rendered ones.',
-        renderSegmentedHtml('setting', 'frame_generation', fg, segmentedTitleControls.frame_generation) +
+        !fgOff && gen === 'xess' && !isIntelGpu()
+          ? 'Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).'
+          : !fgOff && gen === 'fsr'
+            ? 'AMD FSR inserts 1 generated frame (2×) on any GPU.'
+            : 'Inserts generated frames between rendered ones.',
+        renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
           renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
       )}
       ${row(
@@ -1306,7 +1338,8 @@ function renderTitleSettingRow(def: Definition): string {
         <span class="slider-readout ${sl.isDefault ? 'is-default' : ''}" id="slider-readout-${esc(def.key)}">${esc(sl.text)}</span>
       </div>`
   } else if (!isRes && segmentedTitleControls[def.key]) {
-    controlHtml = renderSegmentedHtml('setting', def.key, current, segmentedTitleControls[def.key], dim.disabled)
+    const segOptions = def.key === 'frame_generation' ? frameGenerationOptions() : segmentedTitleControls[def.key]
+    controlHtml = renderSegmentedHtml('setting', def.key, current, segOptions, dim.disabled)
   } else if (!isRes && isBinarySwitchDef(def)) {
     controlHtml = renderSegmentedHtml(
       'setting',

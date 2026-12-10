@@ -82,17 +82,6 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
-    key: 'rt',
-    label: 'Ray Tracing (Advanced)',
-    description:
-      'GTA VI requires hardware ray tracing for lighting. Turning RT Off is only for GPUs without DXR and causes broken lighting and blown-out bloom.',
-    control: 'segmented',
-    choices: [
-      ['hardware', 'Hardware'],
-      ['off', 'Off'],
-    ],
-  },
-  {
     key: 'useMfgUnlocker',
     label: 'Built-in MFG-Unlocker',
     description: 'Automatically unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30/40 GPUs.',
@@ -156,9 +145,21 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'vsync',
+    label: 'VSync',
+    description: 'Locks presents to your display refresh (sync interval 1) to eliminate screen tearing, including with DLSS Frame Generation when supported by your driver.',
+    control: 'toggle',
+  },
+  {
     key: 'skipIntro',
     label: 'Skip Intro Movies',
     description: 'Jumps straight past startup logos to the title screen.',
+    control: 'toggle',
+  },
+  {
+    key: 'weatherFix',
+    label: 'Dynamic Weather Fix (Experimental)',
+    description: 'Fixes stuck weather locks, seasonal schedule progression, and day-0 forecast wraparound (ported from sov87/larp-weather-fix). Off by default.',
     control: 'toggle',
   },
   {
@@ -368,6 +369,7 @@ export const graphicsTabFields: string[] = [
   'resolution',
   'ultrawide',
   'allowTearing',
+  'vsync',
   'frame_rate',
   'texture_detail',
   'gamma',
@@ -406,12 +408,11 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['skipIntro']
+export const gameTabLaunchFields: string[] = ['skipIntro', 'weatherFix']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
-  'rt',
   'lazyPipelines',
   'subrenderWorkers',
   'mipBias',
@@ -433,13 +434,13 @@ export const friendlyDescriptions: Record<string, string> = {
   hdr: 'HDR10 output (BT.2020 PQ). Requires Windows HDR enabled on an HDR display; falls back cleanly to SDR otherwise (applies on next launch).',
   resolution: 'Output display resolution.',
   frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
-  upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS or FSR.',
+  upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.',
   upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (Series X only, needs the most VRAM).',
   ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.',
   upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR).',
   upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',
-  frame_generation: 'Inserts generated frames between rendered frames for smoother motion.',
-  frame_generator: 'DLSS uses NVIDIA Streamline (highest image quality); FSR works on any GPU.',
+  frame_generation: 'Inserts generated frames between rendered frames for smoother motion (FSR is 2×; XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc).',
+  frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); FSR works on any GPU (2×); XeSS runs at 2× on NVIDIA/AMD and 2×–4× on Intel Arc.',
   reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
   texture_detail: 'Lowering texture detail saves VRAM on 8 GB GPUs.',
   motion_blur: 'Camera and object motion blur.',
@@ -458,6 +459,8 @@ export interface SegmentedOption {
   value: string
   label: string
   matches?: string[]
+  disabled?: boolean
+  title?: string
 }
 
 export const segmentedTitleControls: Record<string, SegmentedOption[]> = {

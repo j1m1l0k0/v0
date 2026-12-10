@@ -228,6 +228,54 @@ fn overlay_theme_env(theme: &config::Theme) -> String {
     parts.join(";")
 }
 
+/// The `LARP_*` variables `prepare_command` sets (or leaves unset on purpose) from the
+/// launcher's settings. The settings page's own launch keys (`SETTINGS` entries with an `env`,
+/// such as `LARP_RESOLUTION`) are managed too, through [`is_managed_larp_env`].
+const MANAGED_LARP_ENV_KEYS: &[&str] = &[
+    "LARP_LOG",
+    "LARP_GAME_DIR",
+    "LARP_CACHE_DIR",
+    "LARP_SHADER_REPLACE",
+    "LARP_DATA_DIR",
+    "LARP_DLSS_PATH",
+    "LARP_FSR_PATH",
+    "LARP_XESS_PATH",
+    "LARP_STREAMLINE_DIR",
+    "LARP_MNK_BINDINGS",
+    "LARP_OVERLAY_THEME",
+    "LARP_XESS_FG",
+    "LARP_MFG_UNLOCKER",
+    "LARP_DLSS_PRESET",
+    "LARP_DLSS_INT8",
+    "LARP_DLSS_INT8_DIR",
+    "LARP_OWNED",
+    "LARP_RT",
+    "LARP_SUBRENDER_WORKERS",
+    "LARP_LAZY_PIPELINES",
+    "LARP_PERF_OVERLAY",
+    "LARP_ULTRAWIDE",
+    "LARP_NO_TEARING",
+    "LARP_VSYNC",
+    "LARP_WEATHER_FIX",
+    "LARP_DS_TRIGGERS",
+    "LARP_DS_HAPTICS",
+    "LARP_DS_TRIGGER_STRENGTH",
+    "LARP_DS_LIGHTBAR",
+    "LARP_MIP_BIAS",
+    "LARP_DSTORAGE_CACHE_GB",
+];
+
+/// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
+/// so a value from an earlier run or the launcher's own environment cannot leak into this one.
+/// Any other `LARP_*` variable is a user's diagnostic or tuning override and passes through.
+fn is_managed_larp_env(upper_name: &str) -> bool {
+    MANAGED_LARP_ENV_KEYS.contains(&upper_name)
+        || SETTINGS
+            .iter()
+            .filter_map(|def| def.env)
+            .any(|key| key.eq_ignore_ascii_case(upper_name))
+}
+
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let paths = &config.paths;
     ensure!(
@@ -241,9 +289,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    // Clear only the launcher's own `LARP_*` keys: user overrides such as
+    // `LARP_PIPELINE_WORKERS` or `LARP_RT_FAST_TRACE` reach the game (#57, #66).
     for (key, _) in std::env::vars_os() {
         let name = key.to_string_lossy().to_ascii_uppercase();
-        if name.starts_with("LARP_") {
+        if is_managed_larp_env(&name) {
             child.env_remove(key);
         }
     }
@@ -390,7 +440,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
 
     child
-        .env("LARP_RT", &launch.rt)
+        .env("LARP_RT", "hardware")
         .env(
             "LARP_SUBRENDER_WORKERS",
             launch.subrender_workers.to_string(),
@@ -406,6 +456,12 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
     if !launch.allow_tearing {
         child.env("LARP_NO_TEARING", "1");
+    }
+    if launch.vsync {
+        child.env("LARP_VSYNC", "1");
+    }
+    if launch.weather_fix {
+        child.env("LARP_WEATHER_FIX", "1");
     }
     // DualSense: left unset when on, so they turn on only while a PlayStation
     // pad is connected (`1` would force the PS5 rumble curve on Xbox pads too).
@@ -1079,5 +1135,108 @@ mod tests {
             resolve_mfg_unlocker(&root, &game, &launch, true).unwrap(),
             None
         );
+    }
+
+    /// Every `"LARP_*"` key literal in `prepare_command`'s source, so a key added there later
+    /// without adding it to [`MANAGED_LARP_ENV_KEYS`] fails this test.
+    fn prepare_command_literal_keys() -> Vec<String> {
+        let source = include_str!("process.rs");
+        let start = source.find("fn prepare_command(").expect("prepare_command in process.rs");
+        // (up to its closing brace, the first line that is only `}`, whatever the line endings)
+        let mut keys = Vec::new();
+        let mut closed = false;
+        for line in source[start..].lines() {
+            if line.trim_end() == "}" {
+                closed = true;
+                break;
+            }
+            let mut rest = line;
+            while let Some(at) = rest.find("\"LARP_") {
+                let tail = &rest[at + 1..];
+                let end = tail.find('"').expect("closing quote");
+                keys.push(tail[..end].to_owned());
+                rest = &tail[end + 1..];
+            }
+        }
+        assert!(closed, "end of prepare_command");
+        keys
+    }
+
+    #[test]
+    fn every_key_prepare_command_sets_is_managed() {
+        let literals = prepare_command_literal_keys();
+        // (a sanity check that the scan found the body: these are set on every launch)
+        for key in ["LARP_LOG", "LARP_GAME_DIR", "LARP_RT", "LARP_NO_TEARING", "LARP_XESS_FG", "LARP_XESS_PATH"] {
+            assert!(literals.iter().any(|k| k == key), "{key} not found in prepare_command");
+        }
+        for key in &literals {
+            assert!(is_managed_larp_env(key), "{key} is set by prepare_command but not managed");
+        }
+        for def in SETTINGS {
+            if let Some(key) = def.env {
+                assert!(is_managed_larp_env(&key.to_ascii_uppercase()), "SETTINGS env key {key} not managed");
+            }
+        }
+
+        // And what a launch with every optional key turned on really sets.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        let runtime = game.join("bin").join("dlss-int8");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(runtime.join("dlssg_sm86.dll"), b"marker").unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("vodka.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let launch = &mut config.launch;
+        launch.resolution = "1920x1080".into();
+        launch.dlss_preset = "k".into();
+        launch.dlss_int8 = "m-int8".into();
+        launch.ultimate_edition = true;
+        launch.allow_tearing = false;
+        launch.ds_triggers = false;
+        launch.ds_haptics = false;
+        launch.ds_trigger_strength = "weak".into();
+        launch.ds_lightbar = "off".into();
+        launch.mip_bias = Some(-0.5);
+        launch.dstorage_cache_gb = Some(4);
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        let set: Vec<String> = child
+            .get_envs()
+            .filter(|(_, value)| value.is_some())
+            .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
+            .filter(|key| key.starts_with("LARP_"))
+            .collect();
+        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB"] {
+            assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
+        }
+        for key in &set {
+            assert!(is_managed_larp_env(key), "{key} is set by prepare_command but not managed");
+        }
+    }
+
+    #[test]
+    fn unmanaged_larp_overrides_pass_through() {
+        for key in [
+            "LARP_PIPELINE_WORKERS",
+            "LARP_SL_BUFFERS",
+            "LARP_RT_FAST_TRACE",
+            "LARP_SLFG_NO_CAMERA",
+            "LARP_SHADER_OPT",
+            "LARP_NO_MODS",
+        ] {
+            assert!(!is_managed_larp_env(key), "{key} is a user override and must not be cleared");
+        }
+        // (a managed key matches whatever case the variable was set in)
+        assert!(is_managed_larp_env("LARP_RESOLUTION"));
+        assert!(is_managed_larp_env("LARP_CACHE_DIR"));
     }
 }

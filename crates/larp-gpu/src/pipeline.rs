@@ -1075,6 +1075,14 @@ pub fn wait_until_all_made() {
     make::wait_until_all_made();
 }
 
+/// How many of `max` threads compiling host pipelines may compile at once
+/// with the host's commit headroom now (`make::effective_compile_slots`):
+/// for an offline warm of the cache, by the same line a run's bulk
+/// compile is throttled at.
+pub fn compile_slots(max: usize) -> usize {
+    make::effective_compile_slots(max, crate::host::available_commit_headroom())
+}
+
 /// Before the host device is made (`blobs::prepare_host`).
 pub(crate) fn prepare_host() {
     blobs::prepare_host();
