@@ -299,8 +299,41 @@ struct Plan {
     summaries: Vec<Summary>,
 }
 
+/// Fast zero-allocation lower-bound weight estimate for `lists` so small
+/// submissions (~85%+ of calls) skip `FastSet`, `line()` locking/cloning,
+/// and per-list `Summary` heap allocations completely.
+fn quick_weight(lists: &[This], threshold: u64) -> u64 {
+    use super::Step;
+    let mut total = 0u64;
+    for &l in lists {
+        for h in crate::list::host_lists_of(l) {
+            let d = h.deferred();
+            total += 1 + d.copies.len() as u64;
+            if total >= threshold {
+                return total;
+            }
+            for step in &d.copies {
+                match step {
+                    &Step::Copy(_, _, len, _) | &Step::Fill(_, _, len, _) => {
+                        total += (len >> 16) as u64;
+                        if total >= threshold {
+                            return total;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    total
+}
+
 /// Plans the cuts of `lists` (the call's lists that run at once).
 fn plan(lists: &[This]) -> Plan {
+    plan_with(lists, min_weight())
+}
+
+fn plan_with(lists: &[This], threshold: u64) -> Plan {
     let n = lists.len();
     let mut seen = super::FastSet::<This>::default();
     if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
@@ -320,7 +353,7 @@ fn plan(lists: &[This]) -> Plan {
         summary.run |= crate::list::has_setup_sync(list);
         summary
     }).collect();
-    let bounds = cut_bounds_with(&sums, parts(), min_weight());
+    let bounds = cut_bounds_with(&sums, parts(), threshold);
     Plan { bounds, hosts: counts, summaries: sums }
 }
 
@@ -420,9 +453,14 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         add(SMALL, 1);
         return false;
     }
+    let threshold = min_weight();
+    if quick_weight(lists, threshold) < threshold {
+        add(SMALL, 1);
+        return false;
+    }
     let planning = Instant::now();
     let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
-    let plan = plan(lists);
+    let plan = plan_with(lists, threshold);
     add(PLAN_US, planning.elapsed().as_micros() as u64);
     let groups = plan.bounds.len() - 1;
     if groups == 1 {

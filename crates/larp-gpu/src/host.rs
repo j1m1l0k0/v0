@@ -9944,7 +9944,6 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         tick();
-        crate::pipeline::maybe_sync_driver_compilers();
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the

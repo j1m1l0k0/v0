@@ -674,26 +674,108 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
+///
+/// Batch-aware submission drain (VODKA Wave 8): closes and marks every front
+/// list in the batch upfront, promotes still-queued recordings of this
+/// blocking submission to the front of [`READY`] ahead of next-frame lists,
+/// and lets the submitting thread steal & translate any queued recording in
+/// the batch before ever sleeping on a condvar.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut out = Vec::with_capacity(lists.len());
+    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
+    let mut pending: Vec<Arc<Recording>> = Vec::new();
     for &l in lists {
         if !is_front(l) {
             out.push(l);
+            slots.push(None);
             continue;
         }
         let front = front(l);
         front.close();
         front.submitted = true;
-        let Some(recording) = front.recording.clone() else { continue };
-        if !recording.done() {
-            recording.wait(true);
-        }
-        let back = recording.back();
-        if !back.is_null() {
-            out.push(back);
+        if let Some(recording) = front.recording.clone() {
+            if !recording.done() {
+                pending.push(recording.clone());
+            }
+            out.push(std::ptr::null());
+            slots.push(Some(recording));
         }
     }
-    out
+    if !pending.is_empty() {
+        // Promote every queued recording in this blocking submission to the
+        // front of `READY` (preserving batch order) and immediately claim one
+        // for this thread if available.
+        let mut first_claimed: Option<Arc<Recording>> = None;
+        {
+            let mut ready = held(&READY);
+            if !ready.is_empty() {
+                let mut promoted: Vec<Arc<Recording>> = Vec::new();
+                for rec in &pending {
+                    if !rec.done()
+                        && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec))
+                        && let Some(r) = ready.remove(pos)
+                    {
+                        promoted.push(r);
+                    }
+                }
+                if let Some((first, rest)) = promoted.split_first() {
+                    first_claimed = Some(first.clone());
+                    for r in rest.iter().rev() {
+                        ready.push_front(r.clone());
+                    }
+                }
+            }
+        }
+        if let Some(rec) = first_claimed {
+            rec.run_guarded();
+        }
+        // Drain all remaining incomplete recordings: prefer stealing any
+        // queued item in this batch over sleeping on an in-flight item.
+        loop {
+            pending.retain(|r| !r.done());
+            if pending.is_empty() {
+                break;
+            }
+            let claimed = {
+                let mut ready = held(&READY);
+                let mut found = None;
+                for rec in &pending {
+                    if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec)) {
+                        found = ready.remove(pos);
+                        break;
+                    }
+                }
+                found
+            };
+            if let Some(rec) = claimed {
+                rec.run_guarded();
+                continue;
+            }
+            // All remaining recordings are actively running on `larp-list-*`
+            // threads; wait briefly on the first one.
+            let target = &pending[0];
+            let inner = held(&target.inner);
+            if !target.done() {
+                target.waiters.fetch_add(1, AcqRel);
+                let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
+                target.waiters.fetch_sub(1, Release);
+                drop(res);
+            }
+        }
+    }
+    let mut final_out = Vec::with_capacity(out.len());
+    for (i, slot) in slots.into_iter().enumerate() {
+        match slot {
+            None => final_out.push(out[i]),
+            Some(recording) => {
+                let back = recording.back();
+                if !back.is_null() {
+                    final_out.push(back);
+                }
+            }
+        }
+    }
+    final_out
 }
 
 /// Before the title rewrites a global block's table (once a frame): while the

@@ -1384,7 +1384,7 @@ fn in_world_requested_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        (logical / 2).clamp(2, 4).max(in_world_worker_cap())
+        (logical / 3).clamp(2, 3).max(in_world_worker_cap())
     })
 }
 
@@ -1481,32 +1481,15 @@ fn sync_worker_priority(bulk: bool, current_bulk: &mut Option<bool>) {
     }
 }
 
-/// Fast 1-ns periodic hook called from `Host::submit` so lazily spawned
-/// `"D3D Background Thread 0..N"` and NVIDIA shader compiler worker threads
-/// are lowered to `THREAD_PRIORITY_LOWEST` even when `larp-pipelines` is idle.
-#[inline]
-pub(crate) fn maybe_sync_driver_compilers() {
-    static NEXT_CALL: AtomicU64 = AtomicU64::new(0);
-    // Check once every 256 submissions (~5–10s at 30–60 fps).
-    let n = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
-    if n & 255 == 0 {
-        sync_driver_compiler_priority(bulk_building());
-    }
-}
-
-/// Original VODKA optimization: lowers D3D12/NVIDIA background shader compiler
-/// pool threads (`"D3D Background Thread *"` in `D3D12Core.dll`, `nvgpucomp64.dll`,
-/// or worker pools of >=3 identical-start threads in `nvwgf2umx.dll`) to
-/// `THREAD_PRIORITY_LOWEST (-2)` (or `LARP_NV_COMPILER_PRIO`) once in-world
-/// gameplay starts, and restores `NORMAL` during bulk startup/loading builds.
-/// Live 6C/12T city-spin profiles showed 6 `"D3D Background Thread"`s running
-/// `nvgpucomp64!nvGetCompilerInterface` consuming 42.3% of all active CPU
-/// (~1.25 full cores) at `NORMAL` priority during gameplay.
+/// Opt-in driver shader compiler thread throttling (`LARP_THROTTLE_NV_COMPILER=1`).
+/// Disabled by default: lowering `"D3D Background Thread 0..N"` below `NORMAL`
+/// causes multi-second priority-inversion stalls whenever `larp-list-*` waits
+/// synchronously inside `CreateGraphicsPipelineState`.
 fn sync_driver_compiler_priority(bulk: bool) {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     if !*ENABLED.get_or_init(|| {
-        !std::env::var("LARP_THROTTLE_NV_COMPILER")
-            .is_ok_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("off"))
+        std::env::var("LARP_THROTTLE_NV_COMPILER")
+            .is_ok_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("on"))
     }) {
         return;
     }

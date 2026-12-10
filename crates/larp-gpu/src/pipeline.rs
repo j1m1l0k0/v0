@@ -989,7 +989,6 @@ mod created;
 pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
-pub(crate) use make::maybe_sync_driver_compilers;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
