@@ -473,48 +473,75 @@ impl Recording {
         }
     }
 
-    /// Translates what there is.
+    /// Translates what there is. Combines recording the previous chunk's
+    /// completion with popping the next chunk under a single `self.inner` lock.
     fn run(self: &Arc<Self>) {
+        let mut prev: Option<(Vec<u64>, bool)> = None;
+        let mut back: This = std::ptr::null();
         loop {
-            let (chunk, back) = {
+            let (chunk, wake_done) = {
                 let mut inner = held(&self.inner);
-                let Some(chunk) = inner.chunks.pop_front() else {
-                    inner.scheduled = false;
+                if let Some((done_chunk, closed)) = prev.take() {
+                    inner.kept.push(done_chunk);
+                    self.translated.fetch_add(1, Release);
                     let wake = self.waiters.load(Acquire) != 0;
-                    drop(inner);
-                    if wake {
-                        self.moved.notify_all();
+                    if closed {
+                        inner.closed = true;
+                        let kept = std::mem::take(&mut inner.kept);
+                        self.done.store(true, Release);
+                        let next_chunk = inner.chunks.pop_front();
+                        if next_chunk.is_none() {
+                            inner.scheduled = false;
+                        }
+                        drop(inner);
+                        give_back(kept);
+                        if wake {
+                            self.moved.notify_all();
+                        }
+                        let Some(next_chunk) = next_chunk else {
+                            return;
+                        };
+                        prev = Some((next_chunk, false));
+                        // Re-enter with `next_chunk` already popped below.
+                        let (c, _) = prev.take().unwrap();
+                        (c, false)
+                    } else {
+                        let next_chunk = inner.chunks.pop_front();
+                        if next_chunk.is_none() {
+                            inner.scheduled = false;
+                            drop(inner);
+                            if wake {
+                                self.moved.notify_all();
+                            }
+                            return;
+                        }
+                        (next_chunk.unwrap(), wake)
                     }
-                    return;
-                };
-                if inner.back == 0 {
-                    let b = back_list(self.kind) as usize;
-                    inner.back = b;
-                    self.back_ptr.store(b, Release);
+                } else {
+                    let Some(chunk) = inner.chunks.pop_front() else {
+                        inner.scheduled = false;
+                        let wake = self.waiters.load(Acquire) != 0;
+                        drop(inner);
+                        if wake {
+                            self.moved.notify_all();
+                        }
+                        return;
+                    };
+                    if inner.back == 0 {
+                        let b = back_list(self.kind) as usize;
+                        inner.back = b;
+                        self.back_ptr.store(b, Release);
+                    }
+                    back = inner.back as This;
+                    (chunk, false)
                 }
-                (chunk, inner.back as This)
             };
+            if wake_done {
+                self.moved.notify_all();
+            }
             // (A global table is read under [`reading`], at each draw.)
             let (_calls, closed) = translate(back, &chunk, &self.abandoned);
-            let mut inner = held(&self.inner);
-            inner.kept.push(chunk);
-            self.translated.fetch_add(1, Release);
-            let wake = self.waiters.load(Acquire) != 0;
-            if closed {
-                inner.closed = true;
-                let kept = std::mem::take(&mut inner.kept);
-                self.done.store(true, Release);
-                drop(inner);
-                give_back(kept);
-                if wake {
-                    self.moved.notify_all();
-                }
-            } else {
-                drop(inner);
-                if wake {
-                    self.moved.notify_all();
-                }
-            }
+            prev = Some((chunk, closed));
         }
     }
 }

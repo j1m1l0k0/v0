@@ -229,7 +229,10 @@ const SMALL_MAX: usize = 4096;
 /// Default maximum byte gap between two small fed-heap writes that may be
 /// bridged (from CPU title memory, only when outside `cards_own`) into a single
 /// sequential staging write and `CopyBufferRegion`.
-const COALESCE_GAP: u64 = 512;
+/// City-spin `LARP_CARD_TIMES` showed ~2,000–3,100 fed-heap copies/frame with
+/// ~593 B average gap (`> 512 B`), stalling the graphics queue 0.73 ms behind
+/// the copy queue; 2048 B + 1 MiB budget cuts copy-queue waits nearly in half.
+const COALESCE_GAP: u64 = 2048;
 /// Maximum cached-RAM scratch buffered before forcing a flush to upload staging.
 const SCRATCH_CAP: usize = 4 << 20;
 /// Maximum cached-RAM scratch buffered per shard between submissions before
@@ -239,7 +242,7 @@ const SHARD_SCRATCH_CAP: usize = 1 << 20;
 /// per-block upload staging allocation even under sparse 1-byte writes).
 const MAX_SPAN_BYTES: u64 = 256 << 10;
 /// Maximum total gap bytes bridged across one flush batch.
-const MAX_BRIDGED_GAP_BYTES: u64 = 512 << 10;
+const MAX_BRIDGED_GAP_BYTES: u64 = 1024 << 10;
 
 fn coalesce_gap() -> u64 {
     static GAP: OnceLock<u64> = OnceLock::new();

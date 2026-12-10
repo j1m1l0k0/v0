@@ -1524,7 +1524,7 @@ fn sync_driver_compiler_priority(bulk: bool) {
         use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
         use windows_sys::Win32::System::Threading::{
             GetCurrentProcess, GetCurrentProcessId, OpenThread, SetThreadPriority,
-            THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL,
+            THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
             THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
         };
 
@@ -1684,7 +1684,7 @@ fn sync_driver_compiler_priority(bulk: bool) {
                 .ok()
                 .and_then(|s| s.trim().parse::<i32>().ok())
                 .map(|p| p.clamp(-15, 0))
-                .unwrap_or(THREAD_PRIORITY_LOWEST)
+                .unwrap_or(THREAD_PRIORITY_BELOW_NORMAL)
         });
         let target_prio = if bulk { THREAD_PRIORITY_NORMAL } else { in_world_prio };
         let mut changed = 0usize;
