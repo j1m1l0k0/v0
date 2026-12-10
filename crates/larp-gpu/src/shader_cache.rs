@@ -67,6 +67,99 @@ pub fn stats() -> (u64, u64) {
 /// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
+/// Feeds a Rust source file into `hash` with comments (`//...`, `/*...*/`) and
+/// inconsequential whitespace stripped so comment-only edits never invalidate
+/// the translated shader cache.
+fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
+    let bytes = source.as_bytes();
+    let mut norm = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_str = false;
+    let mut in_char = false;
+    let mut block_depth = 0usize;
+    let mut last_ws = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if block_depth > 0 {
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+                if block_depth == 0 && !last_ws {
+                    norm.push(b' ');
+                    last_ws = true;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_str {
+            norm.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                norm.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            last_ws = false;
+            i += 1;
+            continue;
+        }
+        if in_char {
+            norm.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                norm.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_char = false;
+            }
+            last_ws = false;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            if !last_ws {
+                norm.push(b' ');
+                last_ws = true;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+        } else if b == b'\'' && i + 2 < bytes.len() && (bytes[i + 1] == b'\\' || bytes[i + 2] == b'\'') {
+            in_char = true;
+        }
+        norm.push(b);
+        last_ws = false;
+        i += 1;
+    }
+    while norm.last() == Some(&b' ') {
+        norm.pop();
+    }
+    hash.update(&(norm.len() as u64).to_le_bytes());
+    hash.update(&norm);
+}
+
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -79,8 +172,7 @@ fn build() -> &'static [u8; 32] {
         }
         let mut hash = blake3::Hasher::new();
         for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
+            hash_source_normalized(&mut hash, source);
         }
         hash.update(&limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the

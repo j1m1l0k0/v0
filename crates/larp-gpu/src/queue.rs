@@ -61,6 +61,9 @@ enum Held {
 /// it and freed with this lock and [`RELEASING`] held ([`release`]): who
 /// reads a queue through it holds one of the two.
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Lock-free mirror of `WAITING.len()` so `release_held()` skips the mutex
+/// completely when no queue is waiting.
+static WAITING_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
@@ -305,6 +308,7 @@ fn submit_cut(this: This, lists: &[This]) {
         let mut waiting = lock(&WAITING);
         if !waiting.contains(&(this as usize)) {
             waiting.push(this as usize);
+            WAITING_LEN.store(waiting.len(), Ordering::Release);
         }
     }
     // What ran may be what another queue waits for, and what was just
@@ -333,6 +337,9 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
 pub(crate) fn release_held(all: bool, by: Releaser) {
+    if WAITING_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
     if lock(&WAITING).is_empty() {
         return;
     }
@@ -527,7 +534,9 @@ fn drain_held(all: bool) {
                 moved = true;
             }
             if held.is_empty() {
-                lock(&WAITING).retain(|&w| w != q);
+                let mut waiting = lock(&WAITING);
+                waiting.retain(|&w| w != q);
+                WAITING_LEN.store(waiting.len(), Ordering::Release);
             }
         }
         if !moved {
@@ -683,6 +692,7 @@ extern "system" fn release(this: This) -> u32 {
         let one = releasing(Releaser::Queue);
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
+        WAITING_LEN.store(waiting.len(), Ordering::Release);
         (one, waiting)
     });
     // `LARP_OPT_RELEASE_HELD`: a holder of `RELEASING` too, so it reads the
@@ -703,6 +713,14 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // Lists whose calls are written down: the lists of ours made from them.
+        let made;
+        let lists = if crate::list::thin_on() {
+            made = crate::list::thin_submitted(lists);
+            &made[..]
+        } else {
+            lists
+        };
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]

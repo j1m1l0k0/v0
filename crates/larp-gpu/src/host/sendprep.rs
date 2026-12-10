@@ -25,7 +25,20 @@ const REPORT: u8 = 1;
 const LIVE: u8 = 2;
 
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
-const MIN_WEIGHT: u64 = 256;
+/// Defaults to 512 on <=12T CPUs to avoid over-splitting into 6-8 submits/frame
+/// while CPU-bound, and 256 on larger CPUs (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
+fn min_weight() -> u64 {
+    static MIN: OnceLock<u64> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("LARP_SEND_AS_PREPARED_MIN_WEIGHT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or_else(|| {
+                let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+                if logical <= 12 { 512 } else { 256 }
+            })
+    })
+}
 
 /// Boundaries looked at and found not closed, at most, in one call.
 const MAX_TRIES: usize = 4;
@@ -44,7 +57,7 @@ fn mode() -> u8 {
             tracing::info!(
                 mode = name(m),
                 parts = parts(),
-                min_weight = MIN_WEIGHT,
+                min_weight = min_weight(),
                 "send as prepared: {}",
                 if m == REPORT {
                     "groups planned and timed, behaviour unchanged"
@@ -66,13 +79,20 @@ fn name(m: u8) -> &'static str {
 }
 
 /// `LARP_SEND_AS_PREPARED_PARTS`: the most groups a call is split into.
+/// Defaults to 2 on <=12T CPUs (cuts extra ExecuteCommandLists overhead while
+/// still overlapping GPU work) and 3 on >12T CPUs.
 fn parts() -> usize {
     static PARTS: OnceLock<usize> = OnceLock::new();
     *PARTS.get_or_init(|| {
+        let default = if std::thread::available_parallelism().map_or(8, |n| n.get()) <= 12 {
+            2usize
+        } else {
+            3usize
+        };
         std::env::var("LARP_SEND_AS_PREPARED_PARTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(3usize)
+            .unwrap_or(default)
             .clamp(2, 3)
     })
 }
@@ -279,8 +299,42 @@ struct Plan {
     summaries: Vec<Summary>,
 }
 
+/// Fast zero-allocation lower-bound weight estimate for `lists` so small
+/// submissions (~85%+ of calls) skip `FastSet`, `line()` locking/cloning,
+/// and per-list `Summary` heap allocations completely.
+fn quick_weight(lists: &[This], threshold: u64) -> u64 {
+    use super::Step;
+    let mut total = 0u64;
+    for &l in lists {
+        for h in crate::list::host_lists_of(l) {
+            let d = h.deferred();
+            total += 1 + d.copies.len() as u64;
+            if total >= threshold {
+                return total;
+            }
+            for step in &d.copies {
+                match step {
+                    &Step::Copy(_, _, len, _) | &Step::Fill(_, _, len, _) => {
+                        total += (len >> 16) as u64;
+                        if total >= threshold {
+                            return total;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    total
+}
+
 /// Plans the cuts of `lists` (the call's lists that run at once).
+#[cfg(test)]
 fn plan(lists: &[This]) -> Plan {
+    plan_with(lists, min_weight())
+}
+
+fn plan_with(lists: &[This], threshold: u64) -> Plan {
     let n = lists.len();
     let mut seen = super::FastSet::<This>::default();
     if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
@@ -300,14 +354,19 @@ fn plan(lists: &[This]) -> Plan {
         summary.run |= crate::list::has_setup_sync(list);
         summary
     }).collect();
-    let bounds = cut_bounds(&sums, parts());
+    let bounds = cut_bounds_with(&sums, parts(), threshold);
     Plan { bounds, hosts: counts, summaries: sums }
 }
 
+#[cfg(test)]
 fn cut_bounds(sums: &[Summary], groups: usize) -> Vec<usize> {
+    cut_bounds_with(sums, groups, 256)
+}
+
+fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize> {
     let n = sums.len();
     let total: u64 = sums.iter().map(|s| s.weight).sum();
-    if total < MIN_WEIGHT {
+    if total < threshold {
         add(SMALL, 1);
         return vec![0, n];
     }
@@ -395,9 +454,14 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         add(SMALL, 1);
         return false;
     }
+    let threshold = min_weight();
+    if quick_weight(lists, threshold) < threshold {
+        add(SMALL, 1);
+        return false;
+    }
     let planning = Instant::now();
     let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
-    let plan = plan(lists);
+    let plan = plan_with(lists, threshold);
     add(PLAN_US, planning.elapsed().as_micros() as u64);
     let groups = plan.bounds.len() - 1;
     if groups == 1 {

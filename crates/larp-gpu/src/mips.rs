@@ -575,7 +575,16 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     };
     let (hosted, found, found_hashes) = match found {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
-        None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
+        None => {
+            let h = shape.as_deref().and_then(Hosted::for_handle);
+            // Pre-create the D3D12 host texture on `larp-mips-textures` immediately
+            // while dstorage reads + detiles (5-20 ms head start) so Host::mips_send
+            // does not stall on D3D12MA::CreateResource (larpcity #3092).
+            if let Some(ref hosted) = h {
+                made_ahead(hosted);
+            }
+            (h, false, None)
+        }
     };
     if shape.is_none() {
         premise(PLACE, || {
@@ -1169,7 +1178,7 @@ fn make_early(hosted: Arc<Hosted>) {
     hosted.early_dealt_with();
 }
 
-const EARLY_MOST: u64 = 256;
+const EARLY_MOST: u64 = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Given {
@@ -1849,9 +1858,23 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// The store's look at the card's memory once per frame (`Host::mips_send`,
+/// larpcity #3035): avoids acquiring the global `MIPS` mutex on every split
+/// submission within the same frame.
+///
+/// NOTE: Do NOT call `ID3D12Device1::SetResidencyPriority` on `Hosted::made()`
+/// resources — they are placed resources (`CreatePlacedResource` inside D3D12MA
+/// heaps), and the D3D12 spec forbids `SetResidencyPriority` on placed resources
+/// (triggers `DXGI_ERROR_INVALID_CALL` 0x887A0001 when VRAM crosses threshold).
 pub(crate) fn submission() {
+    static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    if LAST_TRIM_FRAME.load(Relaxed) == frame {
+        return;
+    }
+    if LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
+        return;
+    }
     with_mips(|m| m.store.trim());
 }
 
@@ -1988,6 +2011,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let key = crate::resource::placed_desc_key(&l.desc);
     let shape = crate::texevents::handle_shape(&key, 0);
     let hosted = shape.as_deref().and_then(Hosted::for_loaded);
+    if let Some(ref h) = hosted {
+        made_ahead(h);
+    }
     let texture = l.texture;
     let range = Range {
         kind: Kind::Whole,

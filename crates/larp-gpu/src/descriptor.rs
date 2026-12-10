@@ -350,7 +350,7 @@ pub(crate) extern "system" fn increment_size(_: This, kind: u32) -> u32 {
 /// What our render target views hold: the resource and the view
 /// description, turned into a host view when a command uses them.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RtvRecord {
     tag: u32,
     described: u32,
@@ -598,22 +598,44 @@ fn shape_hash(shape: &Shape) -> u64 {
     h
 }
 
+/// Bits of a [`SHAPE_INDEX`] entry that hold `index + 1` (up to [`SHAPES`],
+/// which is `1 << 22`, so `1..=SHAPES` fits in 23 bits). The top 9 bits store
+/// a hash tag so linear-probe collisions reject in 1 cycle without chasing
+/// [`SHAPE_PAGES`].
+const SHAPE_INDEX_MASK: u32 = (1 << 23) - 1;
+const SHAPE_TAG_SHIFT: u32 = 23;
+const SHAPE_TAG_MASK: u32 = !SHAPE_INDEX_MASK;
+
+#[inline(always)]
+fn shape_tag(h: u64) -> u32 {
+    ((h as u32) << SHAPE_TAG_SHIFT) & SHAPE_TAG_MASK
+}
+
 /// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
 /// place for its number if it has none.
 fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
     const _: () = assert!((SHAPES * 2).is_power_of_two());
+    const _: () = assert!(SHAPES <= SHAPE_INDEX_MASK as usize);
+    let mask = (SHAPES * 2) - 1;
     let mut at = (h >> (64 - (SHAPES * 2).trailing_zeros())) as usize;
+    let tag = shape_tag(h);
     loop {
-        match SHAPE_INDEX[at].load(std::sync::atomic::Ordering::Acquire) {
-            0 => return Err(at),
-            n if shape_at(n as usize - 1) == Some(shape) => return Ok(n - 1),
-            _ => at = (at + 1) % (SHAPES * 2),
+        let entry = SHAPE_INDEX[at].load(std::sync::atomic::Ordering::Acquire);
+        if entry == 0 {
+            return Err(at);
         }
+        if (entry & SHAPE_TAG_MASK) == tag {
+            let n = (entry & SHAPE_INDEX_MASK) - 1;
+            if shape_at(n as usize) == Some(shape) {
+                return Ok(n);
+            }
+        }
+        at = (at + 1) & mask;
     }
 }
 
-/// Places of a thread's [`SHAPE_NUMBERS`].
-const SHAPE_NUMBERS_KEPT: usize = 1 << 12;
+/// Sets of a thread's 2-way [`SHAPE_NUMBERS`] cache (4096 sets × 2 ways = 8192 entries).
+const SHAPE_NUMBERS_SETS: usize = 1 << 12;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -631,11 +653,19 @@ pub(crate) fn shapes_line(frames: f64) {
     );
 }
 
+#[derive(Clone)]
+struct CachedShape {
+    hash: u64,
+    number: u32,
+    shape: Shape,
+}
+
 thread_local! {
-    /// The numbers of the shapes the thread named last, each at the place
-    /// its words hash to: a shape's number never changes, so the title's
-    /// creates of placed views mostly find it here, with no lock.
-    static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The numbers of the shapes the thread named last, 2-way set-associative
+    /// with full 64-bit hash tag check before comparing the 116-byte `Shape`:
+    /// slashes conflict misses and avoids full tuple compares on mismatch.
+    static SHAPE_NUMBERS: std::cell::RefCell<Vec<[Option<CachedShape>; 2]>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The number of `shape` ([`Views::shape`]): from the thread's own list
@@ -645,10 +675,18 @@ fn shape_number(shape: Shape) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let h = shape_hash(&shape);
-    let at = h as usize % SHAPE_NUMBERS_KEPT;
-    let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
-        Some(Some((s, n))) if *s == shape => Some(*n),
-        _ => None,
+    let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
+    let known = SHAPE_NUMBERS.with_borrow_mut(|kept| {
+        let ways = kept.get_mut(set)?;
+        if let Some(c) = &ways[0] && c.hash == h && c.shape == shape {
+            return Some(c.number);
+        }
+        if let Some(c) = &ways[1] && c.hash == h && c.shape == shape {
+            let number = c.number;
+            ways.swap(0, 1);
+            return Some(number);
+        }
+        None
     });
     if known.is_some() {
         #[cfg(feature = "diagnostics")]
@@ -669,9 +707,11 @@ fn shape_number(shape: Shape) -> Option<u32> {
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
         if kept.is_empty() {
-            kept.resize(SHAPE_NUMBERS_KEPT, None);
+            kept.resize_with(SHAPE_NUMBERS_SETS, || [None, None]);
         }
-        kept[at] = Some((shape, n));
+        let ways = &mut kept[set];
+        ways[1] = ways[0].take();
+        ways[0] = Some(CachedShape { hash: h, number: n, shape });
     });
     Some(n)
 }
@@ -822,7 +862,7 @@ impl Views {
         let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
         let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
-        SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
+        SHAPE_INDEX[place].store(shape_tag(h) | (at as u32 + 1), std::sync::atomic::Ordering::Release);
         Some(at as u32)
     }
 
@@ -1160,6 +1200,8 @@ fn write_record(handle: u64, view: View) -> bool {
 /// (not 0); in a view's slot (32 bytes) with the five words `carried`
 /// after them ([`Record::carried`]).
 fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
+    // A view made straight into a persistent table in a rewrite.
+    crate::tablefill::will_write(handle, 1);
     let _writing = writing(handle);
     match carried {
         Some([a, b, c, d, e]) => {
@@ -1236,17 +1278,24 @@ pub(crate) fn writing(handle: u64) -> Writing {
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
+#[inline]
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
-    use std::sync::atomic::{Ordering, fence};
+    use std::sync::atomic::Ordering;
     let stripe = stripe(handle);
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
         let before = stripe.load(Ordering::Acquire);
-        if before.is_multiple_of(STRIPE_DONE) {
+        if before & (STRIPE_DONE - 1) == 0 {
             let words = read_words::<N>(handle);
-            // The words are read before the stripe is read again.
-            fence(Ordering::Acquire);
+            // The words are read before the stripe is read again. On x86-64 TSO
+            // loads are already ordered with respect to later loads, so a compiler
+            // fence suffices without emitting an extra barrier; other architectures
+            // use an acquire fence.
+            #[cfg(target_arch = "x86_64")]
+            std::sync::atomic::compiler_fence(Ordering::Acquire);
+            #[cfg(not(target_arch = "x86_64"))]
+            std::sync::atomic::fence(Ordering::Acquire);
             if stripe.load(Ordering::Relaxed) == before {
                 #[cfg(feature = "diagnostics")]
                 if again {
@@ -1265,9 +1314,28 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
 
 /// The first `N` words at `handle`: at a 16-byte boundary (a slot of the
 /// title's heaps) by 16-byte loads, each one access.
+#[inline]
 fn read_words<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(target_arch = "x86_64")]
-    if handle.is_multiple_of(16) {
+    if handle & 15 == 0 {
+        if N == 8 {
+            // Fast path for full 32-byte view records (two aligned 16-byte loads,
+            // no zero-init or chunk copy loop).
+            let p = handle as *const core::arch::x86_64::__m128i;
+            // SAFETY: 32-byte descriptor slot, 16-byte aligned; volatile ensures
+            // each 16-byte half is loaded whole.
+            let pair = unsafe { [p.read_volatile(), p.add(1).read_volatile()] };
+            let mut out = [0u32; N];
+            // SAFETY: `N == 8`, so `out` is 32 bytes matching `[__m128i; 2]`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (&raw const pair).cast::<u32>(),
+                    out.as_mut_ptr(),
+                    8,
+                );
+            }
+            return out;
+        }
         let mut words = [0; N];
         for (k, part) in words.chunks_mut(4).enumerate() {
             // SAFETY: inside the slot (16 bytes at least, 32 for a view's
@@ -1505,12 +1573,14 @@ pub(crate) enum DecodedRecord {
 }
 
 /// Takes a coherent snapshot of the view slot for table comparison and decoding.
+#[inline]
 pub(crate) fn record_words(handle: u64) -> [u64; 4] {
     // SAFETY: Both arrays have the same size and every bit pattern is valid.
     unsafe { std::mem::transmute(read_record::<8>(handle)) }
 }
 
 /// Decodes a valid view slot record from 4 pre-read `u64` words.
+#[inline]
 pub(crate) fn record_from_words(words: [u64; 4]) -> Option<DecodedRecord> {
     // SAFETY: `[u64; 4]` is 32 bytes, matching eight `u32` words.
     let [tag, i, generation, a, b, c, d, e]: [u32; 8] = unsafe { std::mem::transmute(words) };
@@ -1628,6 +1698,9 @@ fn event_record(handle: u64, view: View) {
     let carried = stage::carry(&host, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // A persistent table's lock, if this is one's slot in a rewrite, before
+    // the host heap's lock below, not under it.
+    crate::tablefill::will_write(handle, 1);
     apart_from_makings(handle, || {
         crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
         write_words(handle, i, generation, Some(carried));
@@ -1718,6 +1791,10 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // the last slot back where the destination overlaps the source past
         // its start, as a copy of the whole range would.
         let back = dst > src && dst < src + len;
+        // Before the first slot changes (`crate::list::thin`).
+        if kind == VIEWS_KIND {
+            crate::tablefill::will_write(dst, len);
+        }
         for k in 0..u64::from(count) {
             let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
             let _writing = writing(dst + at);

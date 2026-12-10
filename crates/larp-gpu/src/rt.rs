@@ -1157,8 +1157,7 @@ fn live() -> Arc<Live> {
         return live.clone();
     }
     let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
-    #[allow(clippy::type_complexity)]
-    let (at, live): (u64, Vec<(u64, u64, ID3D12Resource, Option<Arc<Range>>, Option<Arc<Lease>>, Option<Arc<Span>>)>) = {
+    let (at, table, offsets, buffers, ranges, leases, spans) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
         if let Some((made_at, live)) = kept.as_ref()
@@ -1166,25 +1165,38 @@ fn live() -> Arc<Live> {
         {
             return live.clone();
         }
-        let live = m
-            .as_ref()
-            .map(|m| {
-                m.iter()
-                    .filter(|(_, s)| !s.top)
-                    .map(|(&a, s)| (a, s.gpu, s.resource.clone(), s.range.clone(), s.lease.clone(), s.span.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        (at, live)
+        let cap = m.as_ref().map_or(0, BTreeMap::len);
+        let mut table: Vec<u64> = Vec::with_capacity(cap * 2);
+        let mut offsets: Vec<u32> = Vec::with_capacity(cap);
+        let mut seen_bufs: crate::host::FastSet<usize> = crate::host::FastSet::default();
+        let mut buffers: Vec<ID3D12Resource> = Vec::with_capacity(32);
+        let mut ranges: Vec<Arc<Range>> = Vec::with_capacity(cap);
+        let mut leases: Vec<Arc<Lease>> = Vec::with_capacity(cap);
+        let mut spans: Vec<Arc<Span>> = Vec::with_capacity(cap);
+        if let Some(m) = m.as_ref() {
+            // Single pass directly into output vectors, deduplicating slab
+            // ID3D12Resources by raw COM pointer BEFORE cloning (avoids thousands
+            // of redundant COM AddRef/Release + Arc refcount bounces per BLAS update).
+            for (&a, s) in m.iter().filter(|(_, s)| !s.top) {
+                table.push(a);
+                table.push(s.gpu);
+                offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
+                if seen_bufs.insert(s.resource.as_raw() as usize) {
+                    buffers.push(s.resource.clone());
+                }
+                if let Some(r) = &s.range {
+                    ranges.push(r.clone());
+                }
+                if let Some(l) = &s.lease {
+                    leases.push(l.clone());
+                }
+                if let Some(sp) = &s.span {
+                    spans.push(sp.clone());
+                }
+            }
+        }
+        (at, table, offsets, buffers, ranges, leases, spans)
     };
-    // (in the order of the title addresses: the map's)
-    let mut buffers: Vec<ID3D12Resource> = live.iter().map(|e| e.2.clone()).collect();
-    buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
-    buffers.dedup_by_key(|r| r.as_raw() as usize);
-    let leases = live.iter().filter_map(|e| e.4.clone()).collect();
-    let spans = live.iter().filter_map(|e| e.5.clone()).collect();
-    let table: Vec<u64> = live.iter().flat_map(|e| [e.0, e.1]).collect();
-    let offsets: Vec<u32> = live.iter().map(|e| e.3.as_ref().map_or(NONE, |r| r.at as u32)).collect();
     let entries = (table.len() / 2) as u32;
     let gpu = upload_live_tables(&table, &offsets);
     #[cfg(not(feature = "diagnostics"))]
@@ -1194,7 +1206,7 @@ fn live() -> Arc<Live> {
         offsets,
         entries,
         gpu,
-        ranges: Arc::new(live.iter().filter_map(|e| e.3.clone()).collect()),
+        ranges: Arc::new(ranges),
         holds: Arc::new(Holds { buffers, leases, spans }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
@@ -2143,13 +2155,18 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 // ---- the hooks ----
 
-/// Reads a `T` of title memory.
+/// Reads a `T` of title memory (VEH-guarded in-place copy first to avoid
+/// `ReadProcessMemory` kernel transitions in hot RT build jobs).
+#[inline]
 fn read<T: Copy + Default>(at: u64) -> Option<T> {
     if at == 0 {
         return None;
     }
     let mut v = T::default();
-    // SAFETY: `v` is plain data of that many bytes.
+    // SAFETY: `v` is plain data of that many bytes; `copy_known` is VEH-guarded.
+    if crate::safecopy::copy_known(at as *const u8, (&raw mut v).cast::<u8>(), size_of::<T>()) {
+        return Some(v);
+    }
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
     crate::host::read_into(at as *const u8, bytes).then_some(v)
 }
@@ -2845,13 +2862,30 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
 }
 
 /// Keep the traversal preference consistent between sizing, builds and updates.
+/// Default promotes TLAS (`top`) only: forcing `PREFER_FAST_TRACE` on static BLASes
+/// inflates their size by ~1.47x on NVIDIA, causing BLAS copies into the title's fixed
+/// pool slots to be refused and leaving holes in RT shadows (issue #66). Set
+/// `LARP_RT_FAST_TRACE=all` to opt back into BLAS promotion or `0`/`off` to disable.
 fn fast_trace_flags(top: bool, flags: u32) -> u32 {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let enabled = *ENABLED.get_or_init(|| {
-        !std::env::var("LARP_RT_FAST_TRACE").is_ok_and(|v| matches!(v.trim(), "0" | "off"))
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Off,
+        TlasOnly,
+        All,
+    }
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
+        Some("0" | "off") => Mode::Off,
+        Some("all" | "blas") => Mode::All,
+        _ => Mode::TlasOnly,
     });
     let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
-    if enabled && (top || flags & allow_update == 0) {
+    let promote = match mode {
+        Mode::Off => false,
+        Mode::TlasOnly => top,
+        Mode::All => top || flags & allow_update == 0,
+    };
+    if promote {
         let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
         let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
         (flags & !fast_build) | fast_trace
@@ -3700,7 +3734,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // SAFETY: an open list; the post-build buffer starts in common.
         unsafe { l4.ResourceBarrier(&before) };
     }
-    l.used_pipeline("[layer: host ray-tracing builds]");
+    l.used_pipeline_static("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
         write_copies(&ready.copies, l, &jobs, &writes);
@@ -4038,7 +4072,7 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
 /// decoded indices and positions in place of the console's formats).
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
-    l.used_pipeline("[layer: position copies]");
+    l.used_pipeline_static("[layer: position copies]");
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
     let align = |a: u64| (a & !15, (a & 15) as u32);

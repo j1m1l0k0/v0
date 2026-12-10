@@ -310,17 +310,53 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
 }
 
 /// The stored containers of a file's bytes by their hash as logged, and
-/// the length up to the last whole one.
+/// the length up to the last whole one. Parallelizes blake3 hashing across
+/// up to 8 threads for large shader stores (`larpcity/larp#4038`).
 fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
-    let mut stored = HashMap::new();
     if !bytes.starts_with(SHADERS_TAG) {
-        return (stored, 0);
+        return (HashMap::new(), 0);
     }
     let mut at = Reader(&bytes[SHADERS_TAG.len()..]);
     let mut whole = SHADERS_TAG.len();
+    let mut slices: Vec<&[u8]> = Vec::new();
     while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
         whole += 4 + container.len();
-        stored.insert(blake3::hash(container).to_hex()[..16].to_owned(), container.to_vec());
+        slices.push(container);
+    }
+    if slices.is_empty() {
+        return (HashMap::new(), whole as u64);
+    }
+    let max_threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let threads = max_threads.min(slices.len() / 64).max(1);
+    let mut stored = HashMap::with_capacity(slices.len());
+    if threads <= 1 || bytes.len() < 256 * 1024 {
+        for container in slices {
+            stored.insert(blake3::hash(container).to_hex()[..16].to_owned(), container.to_vec());
+        }
+        return (stored, whole as u64);
+    }
+    let chunk_size = (slices.len() / (threads * 4)).clamp(16, 256);
+    let chunks: Vec<&[&[u8]]> = slices.chunks(chunk_size).collect();
+    let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<Mutex<Option<Vec<String>>>> = (0..chunks.len()).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let idx = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&chunk) = chunks.get(idx) else { break };
+                let mut hashes = Vec::with_capacity(chunk.len());
+                for &container in chunk {
+                    hashes.push(blake3::hash(container).to_hex()[..16].to_owned());
+                }
+                *results[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(hashes);
+            });
+        }
+    });
+    for (chunk, slot) in chunks.into_iter().zip(results) {
+        let hashes = slot.into_inner().unwrap_or_else(|e| e.into_inner()).expect("all chunks hashed");
+        for (&container, hash) in chunk.iter().zip(hashes) {
+            stored.insert(hash, container.to_vec());
+        }
     }
     (stored, whole as u64)
 }

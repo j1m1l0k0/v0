@@ -55,6 +55,7 @@ pub struct LaunchOptions {
     pub lazy_pipelines: bool,
     pub perf_overlay: bool,
     pub ultrawide: bool,
+    pub allow_tearing: bool,
     pub ds_triggers: bool,
     pub ds_trigger_strength: String,
     pub ds_lightbar: String,
@@ -82,6 +83,7 @@ impl Default for LaunchOptions {
             lazy_pipelines: false,
             perf_overlay: false,
             ultrawide: false,
+            allow_tearing: true,
             ds_triggers: true,
             ds_trigger_strength: "strong".into(),
             ds_lightbar: "dynamic".into(),
@@ -188,7 +190,13 @@ impl Config {
                 let beside = env::current_exe()
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
-                if migrate_core_exe(&mut config.paths, beside.as_deref()) {
+                let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
+                let clamped = config.launch.subrender_workers.clamp(5, 8);
+                if clamped != config.launch.subrender_workers {
+                    config.launch.subrender_workers = clamped;
+                    dirty = true;
+                }
+                if dirty {
                     let _ = config.save(base);
                 }
                 Ok(config)
@@ -251,8 +259,8 @@ impl Config {
             "Mip bias must be a finite number"
         );
         ensure!(
-            (1..=16).contains(&options.subrender_workers),
-            "Subrender workers must be between 1 and 16"
+            (5..=8).contains(&options.subrender_workers),
+            "Subrender workers must be between 5 and 8"
         );
         for (label, value) in [
             ("Stream budget", options.stream_budget),

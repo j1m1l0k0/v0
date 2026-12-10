@@ -3104,6 +3104,6 @@ fn loops_kept(native: &crate::NativeProgram, p: &Program, q: &Program) -> bool {
 
 /// One line about program `hash` in the log.
 pub(crate) fn note(hash: u64, what: &str) {
-    eprintln!("RT-HOST {hash:016x}: {what}");
+    println!("RT-HOST {hash:016x}: {what}");
 }
 

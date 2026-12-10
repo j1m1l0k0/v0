@@ -170,10 +170,22 @@ enum Backend {
     Streamline,
 }
 
+/// Effective Reflex mode: NVIDIA DLSS Frame Generation through Streamline
+/// requires Reflex to be active, so promote `Off` to `On` while DLSS FG is
+/// enabled.
+fn wanted_now() -> u8 {
+    let wanted = WANTED.load(Relaxed);
+    if wanted == Mode::Off as u8 && crate::streamline::active() && crate::dlssfg::dlss_wanted() {
+        Mode::On as u8
+    } else {
+        wanted
+    }
+}
+
 /// The calls while the mode is on. A change of what is asked for is given
 /// to the driver first.
 fn api() -> Option<Backend> {
-    let wanted = WANTED.load(Relaxed);
+    let wanted = wanted_now();
     if GIVEN.load(Relaxed) != wanted {
         give(wanted);
     }

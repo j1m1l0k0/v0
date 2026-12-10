@@ -726,6 +726,9 @@ pub(crate) struct HostPipeline {
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
+    /// Pre-cast `IUnknown` handles so `State::bind` skips COM `QueryInterface` per switch (`larpcity/larp#4234`).
+    pub(crate) pso_unk: Option<windows::core::IUnknown>,
+    pub(crate) root_unk: Option<windows::core::IUnknown>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -737,7 +740,7 @@ pub(crate) struct HostPipeline {
     /// (`ExpandTriangles`), or CPU fallback (`None`).
     pub(crate) rects: RectMode,
     /// Its shaders, for reports of slow submissions.
-    pub(crate) name: String,
+    pub(crate) name: Arc<str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -1110,13 +1113,17 @@ impl HostPipeline {
                 let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
                 Some((param, word.index))
             });
+            let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
+            let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
                 root,
+                pso_unk,
+                root_unk,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Arc::from([]),
                 input_ranges: [(0, 0); 32],
@@ -1178,13 +1185,17 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
+            let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
                 root,
+                pso_unk,
+                root_unk,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Arc::from([]),
                 input_ranges: [(0, 0); 32],
@@ -1323,13 +1334,17 @@ impl HostPipeline {
             "host pipeline: graphics state"
         );
         let (inputs, input_ranges) = input_layout(if zero_gs_rect { Vec::new() } else { g.elements() });
+        let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
+        let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
             compute: false,
             mesh: false,
             pso,
             root,
+            pso_unk,
+            root_unk,
             stages: bound,
-            name: format!("{shaders:?}"),
+            name: format!("{shaders:?}").into(),
             slots: if zero_gs_rect { 0 } else { g.slots() },
             inputs,
             input_ranges,

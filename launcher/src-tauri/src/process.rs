@@ -275,11 +275,15 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         "amd_fidelityfx_loader_dx12.dll",
     )
     .unwrap_or_else(|| root.join("fsr"));
+    let xess_dir = resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess.dll")
+        .or_else(|| resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess_fg.dll"))
+        .unwrap_or_else(|| root.join("xess"));
     let streamline_dir =
         resolve_runtime_dir(root, &paths.game_dir, "streamline", "sl.interposer.dll");
     child
         .env("LARP_DLSS_PATH", dlss_dir)
-        .env("LARP_FSR_PATH", fsr_dir);
+        .env("LARP_FSR_PATH", fsr_dir)
+        .env("LARP_XESS_PATH", &xess_dir);
     if let Some(ref dir) = streamline_dir {
         child.env("LARP_STREAMLINE_DIR", dir);
     }
@@ -308,7 +312,25 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
 
     let launch = &config.launch;
-    if let Some(mfg) = resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
+    let saved_settings = crate::settings::load(&paths.data_dir).unwrap_or_default();
+    let xess_fg_mult = if saved_settings
+        .get("frame_generator")
+        .map(String::as_str)
+        == Some("xess")
+    {
+        match saved_settings.get("frame_generation").map(String::as_str) {
+            Some("2x") => Some("2"),
+            Some("3x") => Some("3"),
+            Some("4x") => Some("4"),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(mult) = xess_fg_mult {
+        child.env("LARP_XESS_FG", mult);
+    } else if let Some(mfg) =
+        resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
     {
         child.env("LARP_MFG_UNLOCKER", mfg);
         // VODKA already configures the unlocker: keep its first-launch menu closed.
@@ -360,6 +382,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             if launch.perf_overlay { "1" } else { "0" },
         )
         .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
+    if !launch.allow_tearing {
+        child.env("LARP_NO_TEARING", "1");
+    }
     // DualSense: left unset when on, so they turn on only while a PlayStation
     // pad is connected (`1` would force the PS5 rumble curve on Xbox pads too).
     if !launch.ds_triggers {
@@ -811,12 +836,20 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
     };
     let hex = raw as u32;
     let lower = crash_tail.to_ascii_lowercase();
+    if lower.contains("os error 1455")
+        || lower.contains("paging file is too small")
+        || lower.contains("llvm error: out of memory")
+    {
+        return "Windows ran out of virtual memory / pagefile (os error 1455): Your Windows commit limit was exhausted. Set Windows pagefile to System Managed in PC Setup (with 20+ GB free on your Windows drive), close heavy background apps, and restart Windows.".into();
+    }
     match hex {
         0xC000_0005 if kind == Kind::Shaders => {
             "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.".into()
         }
         0xC000_0005 => {
-            if lower.contains("amdxc64.dll") {
+            if lower.contains("+0x2215c35") || lower.contains("+0x23cf683") {
+                "30-Second Hang Watchdog (0xC0000005): A game frame or shader/pipeline compile stalled for over 30s. Click Play again — compiled shaders are already saved. If it happens mid-game, close heavy background apps and check crashes.log.".into()
+            } else if lower.contains("amdxc64.dll") {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, delete the cache folder, and try Series S.".into()
             } else if lower.contains("nvwgf2umx.dll") || lower.contains("sl.interposer") || lower.contains("mfgunlocker") {
                 "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
@@ -883,6 +916,8 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     message.push_str(". ");
     let hint = if lower.contains("887a0005") || lower.contains("887a0006") || lower.contains("887a0007") {
         "The GPU driver reset: run Apply NVIDIA Profile in Settings -> Advanced, use Series S on 8 GB cards, and close browsers and overlays."
+    } else if lower.contains("d3d12 xdxr error") || lower.contains("887e0003") {
+        "D3D12 / Agility SDK initialization failed: open Runtimes -> verify Direct3D 12 Agility SDK, set vodka.exe to High Performance NVIDIA GPU in Windows Graphics Settings, and close overlays (RivaTuner/MSI Afterburner)."
     } else if lower.contains("8007000e") || lower.contains("bad_alloc") || lower.contains("out of memory") {
         "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps."
     } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {

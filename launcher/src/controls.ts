@@ -150,6 +150,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'allowTearing',
+    label: 'Allow Tearing (VRR / Low Latency)',
+    description: 'Uses DXGI tearing presents for lowest latency and G-SYNC/FreeSync. Turn Off if you see a horizontal tear line on non-VRR or hybrid laptop displays.',
+    control: 'toggle',
+  },
+  {
     key: 'skipIntro',
     label: 'Skip Intro Movies',
     description: 'Jumps straight past startup logos to the title screen.',
@@ -164,9 +170,9 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'subrenderWorkers',
     label: 'Subrender Workers',
-    description: 'Command recording threads. Recommended: 5–8 workers.',
+    description: 'Command recording threads (valid range: 5–8; runtime clamps outside this range).',
     control: 'select',
-    choices: pairChoices(...Array.from({ length: 16 }, (_, i) => String(i + 1))),
+    choices: pairChoices('5', '6', '7', '8'),
   },
   {
     key: 'dlssPreset',
@@ -361,6 +367,7 @@ export const graphicsTabFields: string[] = [
   'hdr',
   'resolution',
   'ultrawide',
+  'allowTearing',
   'frame_rate',
   'texture_detail',
   'gamma',
@@ -379,6 +386,9 @@ export const postfxFields: string[] = [
   'dark_edges',
   'heat_haze',
 ]
+
+/** World detail & population: lower to cut CPU load in the city (applied live). */
+export const worldFields: string[] = ['draw_scale', 'crowd_density', 'traffic_density']
 
 /** Dedicated Upscaling & Frame Gen tab fields. */
 export const upscalingTabFields: string[] = [
@@ -438,6 +448,9 @@ export const friendlyDescriptions: Record<string, string> = {
   aim_vignette: 'Experimental (build 1.0.2.1). Off removes extra dark vignette when aiming or driving fast.',
   dark_edges: 'Experimental (partial). Off removes dark top/bottom/side screen gradients; re-enable if blocky artifacts appear.',
   heat_haze: 'Experimental. Off skips heat shimmer distortion in early composite & scattering while keeping sky/atmosphere intact.',
+  draw_scale: 'How far objects and grass are drawn. Below 100% cuts CPU draw calls in the city; changes apply live.',
+  crowd_density: 'How many pedestrians spawn. Lower cuts CPU AI and draw load; changes apply live.',
+  traffic_density: 'How many road and parked vehicles spawn. Lower cuts CPU simulation and draw load; changes apply live.',
   gamma: 'Display brightness curve. Auto matches the console default (2.40).',
 }
 
@@ -458,6 +471,7 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   ],
   frame_rate: [
     { value: 'default', label: 'Auto' },
+    { value: '20', label: '20' },
     { value: '30', label: '30' },
     { value: '40', label: '40' },
     { value: '60', label: '60' },
@@ -467,6 +481,7 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'off', label: 'Off' },
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
+    { value: 'xess', label: 'XeSS' },
   ],
   ray_reconstruction: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
@@ -486,6 +501,7 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'default', label: 'Auto' },
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
+    { value: 'xess', label: 'XeSS' },
   ],
   reflex: [
     { value: 'default', label: 'Auto' },
@@ -544,6 +560,7 @@ export const runtimeHighlights: Record<string, string> = {
   'dlss-rr': 'RTX Ray Reconstruction',
   'dlss-int8': 'RTX 20/30 INT8 Acceleration',
   fsr: 'Universal FSR',
+  xess: 'Intel XeSS SR + FG',
   streamline: 'DLSS Frame Gen + Reflex',
   mfg: 'RTX 20/30/40 DLSS FG Unlocker',
 }

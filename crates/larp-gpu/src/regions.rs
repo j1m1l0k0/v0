@@ -494,18 +494,29 @@ static TAKEN_FRAME: std::sync::Mutex<BTreeMap<usize, u64>> = std::sync::Mutex::n
 
 /// The taken buffers sharing a byte with `[at, at + len)`, for a log line:
 /// of each its start, its length and the frame it was taken in.
+/// Capped at 8 entries to avoid formatting multi-kilobyte strings while holding
+/// `OWNED` + `TAKEN_FRAME` locks during gameplay.
 fn taken_met(at: usize, len: usize) -> String {
+    const MAX_SHOWN: usize = 8;
     let end = at.saturating_add(len.max(1));
     let owned = owned_map();
     let frames = TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner());
-    let mut met: Vec<String> = meeting(&owned.map, at, end)
-        .filter(|r| r.2 == Owner::Taken)
-        .map(|r| match frames.get(&r.0) {
-            Some(frame) => format!("{:#x}+{:#x} taken in frame {frame}", r.0, r.1 - r.0),
-            None => format!("{:#x}+{:#x}", r.0, r.1 - r.0),
-        })
-        .collect();
+    let mut total = 0usize;
+    let mut met: Vec<String> = Vec::with_capacity(MAX_SHOWN);
+    for r in meeting(&owned.map, at, end).filter(|r| r.2 == Owner::Taken) {
+        total += 1;
+        if met.len() < MAX_SHOWN {
+            let entry = match frames.get(&r.0) {
+                Some(frame) => format!("{:#x}+{:#x} taken in frame {frame}", r.0, r.1 - r.0),
+                None => format!("{:#x}+{:#x}", r.0, r.1 - r.0),
+            };
+            met.push(entry);
+        }
+    }
     met.reverse();
+    if total > MAX_SHOWN {
+        met.push(format!("... (+{} more)", total - MAX_SHOWN));
+    }
     met.join(", ")
 }
 
@@ -770,21 +781,39 @@ fn coherent(base: usize, len: usize, protect: u32) {
 /// write-combined heap committed as it is used (`crate::wcdemand`) stays
 /// one of them: a read outside a live allocation commits its page.
 static COMMITTED: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
-/// Whether [`COMMITTED`] holds any range.
-static ANY_COMMITTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Lock-free cache for the first 16 committed heaps (avoids RwLock contention
+/// across translator threads on every `safecopy::read`).
+const COMMITTED_FAST_CAP: usize = 16;
+static COMMITTED_FAST: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize); COMMITTED_FAST_CAP] =
+    [const { (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)) }; COMMITTED_FAST_CAP];
+static COMMITTED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Whether all of `[at, at + len)` lies in one of the title's heaps
 /// committed at their reservation; a `len` of 0 asks about the byte at
 /// `at`.
+#[inline]
 pub(crate) fn in_committed_heap(at: usize, len: usize) -> bool {
-    if !ANY_COMMITTED.load(Relaxed) {
+    let count = COMMITTED_COUNT.load(std::sync::atomic::Ordering::Acquire);
+    if count == 0 {
         return false;
     }
     let end = at.saturating_add(len.max(1));
+    let fast_n = count.min(COMMITTED_FAST_CAP);
+    for slot in &COMMITTED_FAST[..fast_n] {
+        let base = slot.0.load(Relaxed);
+        let n = slot.1.load(Relaxed);
+        if base <= at && end <= base + n {
+            return true;
+        }
+    }
+    if count <= COMMITTED_FAST_CAP {
+        return false;
+    }
     COMMITTED
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
+        .skip(COMMITTED_FAST_CAP)
         .any(|&(base, n)| base <= at && end <= base + n)
 }
 
@@ -802,8 +831,13 @@ fn committed_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) 
     if all.iter().any(|&(b, n)| b <= base && base + len <= b + n) {
         return;
     }
+    let idx = all.len();
     all.push((base, len));
-    ANY_COMMITTED.store(true, Relaxed);
+    if idx < COMMITTED_FAST_CAP {
+        COMMITTED_FAST[idx].0.store(base, Relaxed);
+        COMMITTED_FAST[idx].1.store(len, Relaxed);
+    }
+    COMMITTED_COUNT.store(all.len(), std::sync::atomic::Ordering::Release);
 }
 
 /// Whether all of `[at, at + len)` is memory the GPU owns;

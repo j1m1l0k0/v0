@@ -578,9 +578,30 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
     // before touching shader-replace/ or the launcher executable.
     entries.sort_by_key(|(rel, _)| if rel == Path::new("vodka.exe") { 0 } else { 1 });
 
+    // Track shipped shader-replace/ files so retired .dxil/.views files left over from
+    // older releases are pruned once the new release is written.
+    let mut new_shader_files = std::collections::HashSet::new();
     for (rel, bytes) in entries {
+        if let Ok(inner) = rel.strip_prefix("shader-replace") {
+            if let Some(name) = inner.file_name() {
+                new_shader_files.insert(name.to_ascii_lowercase());
+            }
+        }
         let dest = install_dir.join(&rel);
         write_atomic_file(&dest, &bytes)?;
+    }
+    if !new_shader_files.is_empty() {
+        let shader_dir = install_dir.join("shader-replace");
+        if let Ok(read_dir) = fs::read_dir(&shader_dir) {
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && !new_shader_files.contains(&entry.file_name().to_ascii_lowercase())
+                {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
     }
 
     Ok((launcher_bytes, installed_vodka_exe))
