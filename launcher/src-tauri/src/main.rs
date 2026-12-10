@@ -318,7 +318,13 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
     })())
 }
 
+/// The build's identity (`build.rs`), kept in the executable as
+/// `VODKA-BUILD-ID:<id>;` for scripts/build-release.ps1 to check.
+#[used]
+static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
+
 fn main() {
+    std::hint::black_box(BUILD_ID);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {

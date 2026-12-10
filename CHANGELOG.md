@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.15 — Fixed v0.4.14 Package (Correct Game Executable)
+
+- **v0.4.14 shipped an old `vodka.exe`:** the v0.4.14 download had the new launcher but a game executable from before v0.4.12. Ultrawide, DualSense triggers and haptics, DLAA / Ultra Quality, the City CPU Pack, the NVIDIA black-objects fix and the `mods` folder did not work, even though the launcher showed their options. This release ships the right `vodka.exe` with everything listed for 0.4.12–0.4.14. Update and everything works as described; no settings change is needed.
+- **Release check:** both programs now carry a build ID, and the release script refuses to package an executable from any other build, so this cannot happen again. `vodka.exe` writes its build ID at the top of its log.
+- **VI-Ultrawide credits** are back in `licenses\` (left out of the v0.4.14 zip).
+
 ## 0.4.14 — City CPU Pack (+7% FPS), DualSense Adaptive Triggers & Haptics, DLAA / Ultra Quality, Simple F9 Overlay
 
 Drop-in update over `v0.4.13` with **zero shader-cache or PSO-cache invalidation**:
