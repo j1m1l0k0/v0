@@ -578,12 +578,13 @@ fn depth_now() -> (usize, usize) {
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
-    // so Windows never starves world/map streaming behind game threads on 6C/12T CPUs (MiniXS#501).
+    // SAFETY: pseudo-handle is valid for the current thread; keep streaming
+    // decompression at BELOW_NORMAL so asset bursts never preempt audio,
+    // render, or GPU submission threads.
     unsafe {
         windows_sys::Win32::System::Threading::SetThreadPriority(
             windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
         );
     }
     let mut lanes = scheduler.lock();
