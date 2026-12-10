@@ -5843,6 +5843,12 @@ impl Drop for MmcssGuard {
 /// Elevates the current worker thread via dynamic `avrt.dll` MMCSS `"Games"`
 /// when natively available, falling back to `THREAD_PRIORITY_ABOVE_NORMAL`.
 fn boost_mmcss_games() -> MmcssGuard {
+    // MiniXS #501: MMCSS "Games" boost on larp-relay/larp-land causes priority-inversion
+    // livelocks on 6-core CPUs. Disabled by default; opt-in via LARP_MMCSS_RELAY=1.
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var("LARP_MMCSS_RELAY").is_ok_and(|v| v.trim() == "1")) {
+        return MmcssGuard { task_handle: None };
+    }
     use windows::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
     };
@@ -13303,6 +13309,15 @@ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
         return true;
     }
     if !in_place {
+        // When both source and destination lie inside committed RW title heaps
+        // (zero guard pages), copy in-place via AVX2/VEH instead of ReadProcessMemory.
+        if crate::regions::in_committed_heap(src as usize, len)
+            && crate::regions::in_committed_heap(dst as usize, len)
+            && crate::safecopy::copy_known(src, dst, len)
+        {
+            crate::safecopy::step_read(crate::safecopy::how::HEAPS);
+            return true;
+        }
         crate::safecopy::not_in_place(0, len);
         crate::safecopy::step_read(crate::safecopy::how::TITLE_DST);
     }

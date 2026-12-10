@@ -1070,6 +1070,21 @@ fn block_stripe(block: usize) -> usize {
     (block / STRIPE_BLOCKS) & (BLOCK_STRIPES - 1)
 }
 
+/// Bounded backoff replacing unbounded `spin_loop()` so 6-core CPUs never
+/// livelock waiting on a preempted thread (MiniXS #501).
+#[inline]
+fn bounded_spin(spins: &mut u32) {
+    let n = *spins;
+    *spins = n.wrapping_add(1);
+    if n < 64 {
+        std::hint::spin_loop();
+    } else if n < 256 {
+        std::thread::yield_now();
+    } else {
+        std::thread::sleep(std::time::Duration::from_micros(50));
+    }
+}
+
 /// Waits until all off-lock `VirtualProtect(PAGE_READWRITE)` calls in flight
 /// on stripes overlapping `[from, to)` blocks have finished.
 fn wait_off_lock_open_range(from: usize, to: usize) {
@@ -1080,16 +1095,18 @@ fn wait_off_lock_open_range(from: usize, to: usize) {
     let s1 = (to - 1) / STRIPE_BLOCKS;
     if s1 - s0 + 1 >= BLOCK_STRIPES {
         for slot in &OFF_LOCK_OPEN {
+            let mut spins = 0u32;
             while slot.load(Ordering::Acquire) != 0 {
-                std::hint::spin_loop();
+                bounded_spin(&mut spins);
             }
         }
         return;
     }
     for s in s0..=s1 {
         let slot = &OFF_LOCK_OPEN[s & (BLOCK_STRIPES - 1)];
+        let mut spins = 0u32;
         while slot.load(Ordering::Acquire) != 0 {
-            std::hint::spin_loop();
+            bounded_spin(&mut spins);
         }
     }
 }
@@ -1452,8 +1469,9 @@ fn pending_journal_notes_zero(first_page: usize, last_page: usize) -> bool {
 }
 
 fn wait_pending_journal_notes(first_page: usize, last_page: usize) {
+    let mut spins = 0u32;
     while !pending_journal_notes_zero(first_page, last_page) {
-        std::hint::spin_loop();
+        bounded_spin(&mut spins);
     }
 }
 
@@ -2084,15 +2102,31 @@ pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
     if g.protected.range(first..last).copied().eq(first..last) {
         return 0;
     }
-    let known = |b: &usize| {
-        g.protected.contains(b)
-            || g.absent.contains(b)
-            || g.views.contains(b)
-            || g.is_covered(*b, *b + 1)
-            || g.alias.contains_key(b)
-            || g.alias_of.contains_key(b)
-    };
-    if (first..last).all(|b| known(&b)) { 2 } else { 3 }
+    // Check if every block is known non-absent title memory (e.g. open for writing
+    // PAGE_READWRITE or covered view): safe for in-place VEH-guarded read (never
+    // a thread stack PAGE_GUARD). Returns 4 so safecopy can avoid ReadProcessMemory.
+    let mut all_known = true;
+    let mut any_absent = false;
+    for b in first..last {
+        if g.absent.contains(&b) {
+            any_absent = true;
+            continue;
+        }
+        let known_present = g.protected.contains(&b)
+            || g.views.contains(&b)
+            || g.is_covered(b, b + 1)
+            || g.alias.contains_key(&b)
+            || g.alias_of.contains_key(&b);
+        if !known_present {
+            all_known = false;
+            break;
+        }
+    }
+    if all_known {
+        if any_absent { 2 } else { 4 }
+    } else {
+        3
+    }
 }
 
 /// Sets one block's protection; true if it was set.

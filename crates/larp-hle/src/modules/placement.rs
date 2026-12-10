@@ -594,6 +594,46 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// Caps title thread priority requests on 6-core/12-thread and smaller CPUs
+/// (`LARP_TITLE_PRIORITY_MAX`, default `1` = `THREAD_PRIORITY_ABOVE_NORMAL` on
+/// <=12 logical processors, unclamped on larger CPUs; MiniXS #501).
+fn title_priority_max() -> Option<i32> {
+    static MAX: OnceLock<Option<i32>> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        if let Ok(raw) = std::env::var("LARP_TITLE_PRIORITY_MAX") {
+            let s = raw.trim();
+            if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none") {
+                return None;
+            }
+            if let Ok(v) = s.parse::<i32>() {
+                tracing::info!(max_priority = v, "title thread priority cap set via LARP_TITLE_PRIORITY_MAX");
+                return Some(v.clamp(-2, 15));
+            }
+        }
+        let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+        if logical <= 12 {
+            tracing::info!(
+                max_priority = 1,
+                logical,
+                "title thread priority capped at ABOVE_NORMAL (+1) on <=12T CPU (MiniXS #501; LARP_TITLE_PRIORITY_MAX=off disables)"
+            );
+            Some(1)
+        } else {
+            None
+        }
+    })
+}
+
+/// Clamps title `SetThreadPriority` requests to [`title_priority_max`] so a
+/// high-priority Xbox thread cannot starve D3D12/submit/audio threads on 6C/12T.
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    let clamped = match title_priority_max() {
+        Some(max_p) if priority > max_p => max_p,
+        _ => priority,
+    };
+    host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, clamped)
+}
+
 /// Keeps Windows wake boosts active when the title tries to disable them.
 pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
     static KEEP: OnceLock<bool> = OnceLock::new();
@@ -621,6 +661,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(SetThreadGroupAffinity),
             hle_export!(SetThreadAffinityMask),
             hle_export!(CreateThread),
+            hle_export!(SetThreadPriority),
             hle_export!(SetProcessPriorityBoost),
         ],
     }
