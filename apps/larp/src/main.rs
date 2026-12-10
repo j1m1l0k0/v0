@@ -176,7 +176,8 @@ enum Console {
 
 fn main() -> Result<()> {
     larp_core::logging::init();
-    tracing::info!(build = env!("VODKA_BUILD_ID"), marker = BUILD_ID.len(), "vodka build");
+    // Logs the whole marker so link-time optimisation cannot drop its text.
+    tracing::info!(build = std::hint::black_box(BUILD_ID), "vodka build");
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
