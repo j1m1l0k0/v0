@@ -35,6 +35,11 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
 
+/// The build's identity (`build.rs` `build_id`), kept in the executable as
+/// `VODKA-BUILD-ID:<id>;` for the release script to check and logged at start.
+#[used]
+static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
+
 #[derive(Parser)]
 #[command(
     name = "vodka",
@@ -171,6 +176,7 @@ enum Console {
 
 fn main() -> Result<()> {
     larp_core::logging::init();
+    tracing::info!(build = env!("VODKA_BUILD_ID"), marker = BUILD_ID.len(), "vodka build");
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
