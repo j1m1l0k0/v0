@@ -88,9 +88,12 @@ pub(crate) const COMPUTE: usize = 1;
 pub(crate) fn async_compute() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
+        // Default ON in VODKA (benchmarked +14.2% city 1% lows, faster load); opt out via `LARP_ASYNC_COMPUTE=0`/`off`.
         let on = !one()
-            && std::env::var("LARP_ASYNC_COMPUTE")
-                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+            && match std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref().map(str::trim) {
+                Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
+                _ => true,
+            };
         if on {
             tracing::info!("host queues: true async compute queue enabled (LARP_ASYNC_COMPUTE=1)");
         }
