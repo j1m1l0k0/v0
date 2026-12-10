@@ -1424,9 +1424,89 @@ fn next(worker: usize) -> Arc<Pending> {
 /// 83,579 listed pipelines anew in 253 s.
 fn worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let workers = (logical * 3 / 4).clamp(2, 24);
+    let default = (logical * 3 / 4).clamp(2, 24);
+    let workers = std::env::var("LARP_PIPELINE_WORKERS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 24))
+        .unwrap_or(default);
     tracing::info!(workers, "host pipeline workers: started");
     workers
+}
+
+/// Remaining Windows system commit headroom (`MEMORYSTATUSEX::ullAvailPageFile`).
+fn avail_commit_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut mem = MemoryStatusEx {
+        dw_length: size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: valid initialized MEMORYSTATUSEX with dw_length == 64.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut mem) };
+    (ok != 0).then_some(mem.ull_avail_page_file)
+}
+
+/// Issue #129: during bulk first-time pipeline compilation, cap extra workers
+/// (`worker >= 2`) if Windows commit headroom drops below 4 GiB until it recovers
+/// above 6 GiB, preventing unbounded commit-charge exhaustion on high-core PCs.
+fn wait_for_commit_headroom(worker: usize) {
+    const LOW_BYTES: u64 = 4 << 30;
+    const RESUME_BYTES: u64 = 6 << 30;
+    const SAMPLE_STRIDE: u64 = 16;
+
+    static CHECKS: AtomicU64 = AtomicU64::new(0);
+    static THROTTLED: AtomicBool = AtomicBool::new(false);
+    static WARNED: AtomicBool = AtomicBool::new(false);
+
+    if worker < 2 {
+        return;
+    }
+    let already = THROTTLED.load(Ordering::Relaxed);
+    if !already && !CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
+        return;
+    }
+    let Some(mut avail) = avail_commit_bytes() else {
+        return;
+    };
+    if !already && avail >= LOW_BYTES {
+        return;
+    }
+    THROTTLED.store(true, Ordering::Relaxed);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            avail_mb = avail >> 20,
+            "host pipeline workers: low Windows commit headroom; throttling bulk compile to 2 workers until memory drains"
+        );
+    }
+    while avail < RESUME_BYTES {
+        std::thread::sleep(Duration::from_millis(100));
+        match avail_commit_bytes() {
+            Some(next) => avail = next,
+            None => break,
+        }
+    }
+    THROTTLED.store(false, Ordering::Relaxed);
 }
 
 /// Whether bulk startup/loading pipeline compilation is active (menu hold or
@@ -1713,6 +1793,8 @@ fn workers() -> bool {
                         sync_worker_priority(bulk, &mut current_bulk);
                         if !bulk {
                             sync_driver_compiler_priority(false);
+                        } else {
+                            wait_for_commit_headroom(i);
                         }
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
