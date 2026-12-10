@@ -163,7 +163,8 @@ function Save-UpstreamFile {
 }
 
 $Destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
-$curl = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue
+# PATH can hold more than one curl.exe (Windows' own and Git's): take the first.
+$curl = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 $previousTls = [Net.ServicePointManager]::SecurityProtocol
 try {
     [Net.ServicePointManager]::SecurityProtocol = $previousTls -bor [Net.SecurityProtocolType]::Tls12
