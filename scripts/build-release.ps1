@@ -35,7 +35,8 @@ if ($Help) {
 
 function Find-Dxc {
     if ($env:DXC) {
-        $command = Get-Command -Name $env:DXC -CommandType Application -ErrorAction SilentlyContinue
+        $command = Get-Command -Name $env:DXC -CommandType Application -ErrorAction SilentlyContinue |
+            Select-Object -First 1
         if (-not $command) { throw "DXC points to '$env:DXC', which could not be found." }
         return $command.Source
     }
@@ -52,7 +53,8 @@ function Find-Dxc {
         }
     }
 
-    $command = Get-Command -Name dxc.exe -CommandType Application -ErrorAction SilentlyContinue
+    $command = Get-Command -Name dxc.exe -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
     if ($command) { return $command.Source }
     throw 'DXC could not be found. Install the Windows or Vulkan SDK, or set DXC to dxc.exe.'
 }
