@@ -1720,7 +1720,18 @@ fn streamline_frame(
     // next frame), at most SL_STUCK_TRIES times until it shows more again.
     if let Some((status, presented, most)) = crate::streamline::dlssg_state() {
         // The panel's shown rate (F9) counts the frames Streamline added to the last present.
-        crate::overlay::perf::presented_more(u64::from(presented.saturating_sub(1)));
+        // After Alt-Tab re-arm (or under MFG-Unlocker), `slDLSSGGetState` can report
+        // `status == 0` with `num_frames_actually_presented == 1` even while FG is actively
+        // generating `count` frames per title present. Fall back to `count` whenever DLSS-G
+        // reports healthy (`status == 0`) and the window is focused.
+        let extra = if presented >= 2 {
+            presented - 1
+        } else if status == 0 && focused {
+            count
+        } else {
+            0
+        };
+        crate::overlay::perf::presented_more(u64::from(extra));
         // What the menu offers and a count asked for is held to.
         DLSS_MOST.store(most, Relaxed);
         static STATUS: AtomicU32 = AtomicU32::new(0);
