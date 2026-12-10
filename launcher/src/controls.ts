@@ -380,6 +380,9 @@ export const postfxFields: string[] = [
   'heat_haze',
 ]
 
+/** World detail & population: lower to cut CPU load in the city (applied live). */
+export const worldFields: string[] = ['draw_scale', 'crowd_density', 'traffic_density']
+
 /** Dedicated Upscaling & Frame Gen tab fields. */
 export const upscalingTabFields: string[] = [
   'upscaler',
@@ -438,6 +441,9 @@ export const friendlyDescriptions: Record<string, string> = {
   aim_vignette: 'Experimental (build 1.0.2.1). Off removes extra dark vignette when aiming or driving fast.',
   dark_edges: 'Experimental (partial). Off removes dark top/bottom/side screen gradients; re-enable if blocky artifacts appear.',
   heat_haze: 'Experimental. Off skips heat shimmer distortion in early composite & scattering while keeping sky/atmosphere intact.',
+  draw_scale: 'How far objects and grass are drawn. Below 100% cuts CPU draw calls in the city; changes apply live.',
+  crowd_density: 'How many pedestrians spawn. Lower cuts CPU AI and draw load; changes apply live.',
+  traffic_density: 'How many road and parked vehicles spawn. Lower cuts CPU simulation and draw load; changes apply live.',
   gamma: 'Display brightness curve. Auto matches the console default (2.40).',
 }
 

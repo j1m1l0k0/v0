@@ -20,6 +20,7 @@ import {
   launchFields,
   pathFields,
   postfxFields,
+  worldFields,
   promptStyleOptions,
   runtimeHighlights,
   segmentedTitleControls,
@@ -2086,6 +2087,10 @@ function drawSettingsTabContent(): void {
       <div class="adv-section">
         <h3 class="adv-section-title">Post-Processing &amp; Screen Effects</h3>
         <div class="flat-rows">${postfxFields.map(renderFieldByKey).join('')}</div>
+      </div>
+      <div class="adv-section">
+        <h3 class="adv-section-title">World &amp; Performance</h3>
+        <div class="flat-rows">${worldFields.map(renderFieldByKey).join('')}</div>
       </div>`
     return
   }
@@ -3180,7 +3185,7 @@ async function resetActiveSettingsTab(): Promise<void> {
   let tabLabel = ''
   if (settingsTab === 'graphics') {
     tabLabel = 'Graphics'
-    launchChanged = resetKeys([...graphicsTabFields, ...postfxFields])
+    launchChanged = resetKeys([...graphicsTabFields, ...postfxFields, ...worldFields])
   } else if (settingsTab === 'upscaling') {
     tabLabel = 'Upscaling & Frame Gen'
     launchChanged = resetKeys(upscalingTabFields)
