@@ -93,6 +93,7 @@ const TITLE_CASE: Values = {
   windowed: 'Windowed',
   dlss: 'DLSS',
   fsr: 'FSR',
+  xess: 'XeSS',
   rcas: 'RCAS',
   cas: 'CAS',
   off: 'Off',
@@ -307,13 +308,13 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (up === 'off') return { disabled: true, offHint: 'Only when Upscaler is enabled.' }
   }
   if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
-    if (up === 'off' || up === 'fsr') {
+    if (up === 'off' || up === 'fsr' || up === 'xess') {
       return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto.' }
     }
   }
   if (key === 'upscaler_sharpener') {
-    if (up === 'off' || up === 'fsr') {
-      return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto (FSR uses built-in RCAS).' }
+    if (up === 'off' || up === 'fsr' || up === 'xess') {
+      return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto (FSR/XeSS handle sharpening).' }
     }
     const sharp = settingValue('upscaler_sharpening')
     if (sharp === 'off') {
@@ -321,11 +322,11 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
   }
   if (key === 'frame_generator') {
-    if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to choose DLSS or FSR.' }
+    if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to choose DLSS, FSR, or XeSS.' }
   }
   if (key === 'useMfgUnlocker') {
     if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to use MFG-Unlocker.' }
-    if (gen === 'fsr') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
+    if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
   }
   return { disabled: false }
 }
@@ -1024,7 +1025,7 @@ function renderMfgBannerOnPlay(): string {
   const fgVal = settingValue('frame_generation')
   const fgActive = fgVal !== 'default' && fgVal !== 'off'
   const genVal = settingValue('frame_generator')
-  const usingDlssFg = fgActive && genVal !== 'fsr'
+  const usingDlssFg = fgActive && genVal !== 'fsr' && genVal !== 'xess'
 
   if (!stack.checked) return ''
 

@@ -308,7 +308,29 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
 
     let launch = &config.launch;
-    if let Some(mfg) = resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
+    let saved_settings = crate::settings::load(&paths.data_dir).unwrap_or_default();
+    let xess_fg_mult = if saved_settings
+        .get("frame_generator")
+        .map(String::as_str)
+        == Some("xess")
+    {
+        match saved_settings.get("frame_generation").map(String::as_str) {
+            Some("2x") => Some("2"),
+            Some("3x") => Some("3"),
+            Some("4x") => Some("4"),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(mult) = xess_fg_mult {
+        child.env("LARP_XESS_FG", mult);
+        if let Some(xess_dir) = resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess_fg.dll")
+        {
+            child.env("LARP_XESS_PATH", xess_dir);
+        }
+    } else if let Some(mfg) =
+        resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
     {
         child.env("LARP_MFG_UNLOCKER", mfg);
         // VODKA already configures the unlocker: keep its first-launch menu closed.
