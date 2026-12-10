@@ -5984,29 +5984,49 @@ impl State {
                 &selected[..]
             };
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
-            // Zero-copy standing-table fast path: ~80% of binds reuse a standing
-            // table whose counts match `now` and have zero owed entries. Borrow
-            // `Built` immutably without `lent` / 2× `built_mut` / 2× 256B `mem::replace`.
+            // Expanded zero-copy standing-table fast path: ~95%+ of binds reuse a
+            // standing table without `lent` / 2× `built_mut` / 2× 256B `mem::replace`
+            // or calling `stand()`. Handles both clean count changes (no matching
+            // `lasts_mask`) and non-zero `built.owed` when none of this stage's
+            // named/picked entries are owed.
             let writes = match described {
                 Described::Persistent(i) => crate::tablefill::writes(i),
                 _ => 0,
             };
-            if let Some(built) = self.built_ref_opt(compute, at)
+            let part = self.part;
+            if let Some(built) = self.built_mut_opt(compute, at)
                 && built.made
-                && built.part == self.part
+                && built.part == part
                 && built.list == list_id
                 && built.live == live_serial
                 && built.heap == heap_key
                 && built.writes == writes
-                && built.counts == now
-                && built.owed == 0
+                && built.counts.moved == now.moved
                 && table_plan.half_dwords.is_empty()
                 && reach as usize <= built.words.len()
                 && (built.bytes.is_empty()
                     || !(table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0)))
+                && (built.counts == now || built.lasts_mask & built.counts.dirty_mask(now) == 0)
+                && (built.owed == 0
+                    || (built.found.is_empty()
+                        && (0..built.owing.len().min(table_plan.named_bits.len()))
+                            .all(|i| built.owing[i] & table_plan.named_bits[i] == 0)
+                        && picks.iter().all(|&k| !built.owes(k))))
             {
+                if built.counts != now {
+                    if built.counts.buffers != now.buffers || built.counts.textures != now.textures {
+                        crate::tablefill::add(crate::tablefill::N::Emptied, 1);
+                    }
+                    if built.counts.objects != now.objects {
+                        crate::tablefill::add(crate::tablefill::N::Opened, 1);
+                    }
+                    built.counts = now;
+                }
                 crate::tablefill::add(crate::tablefill::N::Found, 1);
-                crate::tablefill::add(crate::tablefill::N::Skipped, 1);
+                if built.owed == 0 {
+                    built.found.clear();
+                    crate::tablefill::add(crate::tablefill::N::Skipped, 1);
+                }
                 starts.push(Placed {
                     slot,
                     source: Source::Table(at),
@@ -6015,14 +6035,17 @@ impl State {
                     offset: built.offset,
                 });
                 #[cfg(feature = "diagnostics")]
-                for &(dword, end, computed) in &table_plan.constant_reads {
-                    let k = (dword / 8) as usize;
-                    let word = built.words.get(k).copied();
-                    if word.is_some_and(|w| w & larp_shader::emit::CONSTANTS_IN_HEAP != 0)
-                        && let Some(View::Constant(address, size)) = crate::descriptor::view(table + k as u64 * 32)
-                    {
-                        let place = (std::ptr::from_ref(t) as usize, slot, dword);
-                        crate::constcheck::read_past(place, address, size, end, computed, || program_of(self.pipeline, t));
+                {
+                    let len = built.words.len();
+                    for &(dword, end, computed) in &table_plan.constant_reads {
+                        let k = (dword / 8) as usize;
+                        let word = if k < len { Some(built.words[k]) } else { None };
+                        if word.is_some_and(|w| w & larp_shader::emit::CONSTANTS_IN_HEAP != 0)
+                            && let Some(View::Constant(address, size)) = crate::descriptor::view(table + k as u64 * 32)
+                        {
+                            let place = (std::ptr::from_ref(t) as usize, slot, dword);
+                            crate::constcheck::read_past(place, address, size, end, computed, || program_of(self.pipeline, t));
+                        }
                     }
                 }
                 continue;
@@ -6650,18 +6673,18 @@ impl State {
         }
     }
 
-    /// The list at `at`, if it already exists, borrowed immutably without
+    /// The list at `at`, if it already exists, borrowed mutably without
     /// growing `persistent_fast` or allocating from `built_pool`.
     #[inline]
-    fn built_ref_opt(&self, compute: bool, at: At) -> Option<&Built> {
+    fn built_mut_opt(&mut self, compute: bool, at: At) -> Option<&mut Built> {
         match at {
-            At::Slot(slot) => self.table_slots[usize::from(compute)].get(usize::from(slot)).map(|s| &*s.built),
+            At::Slot(slot) => self.table_slots[usize::from(compute)].get_mut(usize::from(slot)).map(|s| &mut *s.built),
             At::Persistent(i) => {
                 let idx = i as usize;
                 if idx < PERSISTENT_FAST {
-                    self.persistent_fast.get(idx).and_then(|s| s.as_deref())
+                    self.persistent_fast.get_mut(idx).and_then(|s| s.as_deref_mut())
                 } else {
-                    self.persistent.get(&i).map(|b| &**b)
+                    self.persistent.get_mut(&i).map(|b| &mut **b)
                 }
             }
         }
@@ -6697,18 +6720,21 @@ impl State {
         n: usize,
     ) -> Option<(usize, u64, *mut u32)> {
         // (The chunk's buffer is lent for this call, not counted: the list
-        // holds the chunk until its reset, `HostList::scratch_view`.)
-        let Some((buffer, offset, _, to)) = list.scratch_view(n as u64 * 4) else {
+        // holds the chunk until its reset, `HostList::scratch_words`.)
+        let Some((buffer, offset, _, to)) = list.scratch_words(n) else {
             once!("draw: dropped, no scratch memory for a stage's table lists");
             return None;
         };
         let chunk = buffer.as_raw() as usize;
-        if !self.list_views.contains_key(&(heap_key, chunk)) {
+        if !(self.last_list_view.0 == heap_key && self.last_list_view.1 == chunk)
+            && !self.list_views.contains_key(&(heap_key, chunk))
+        {
             let view = self.single(heap_key, host)?;
             // SAFETY: a live buffer.
             let width = unsafe { buffer.GetDesc() }.Width;
             host.raw_at(view, &buffer, 0, width);
             self.list_views.insert((heap_key, chunk), view);
+            self.last_list_view = (heap_key, chunk, view);
         }
         Some((chunk, offset, to.cast()))
     }

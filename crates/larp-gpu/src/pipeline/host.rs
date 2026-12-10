@@ -740,7 +740,7 @@ pub(crate) struct HostPipeline {
     /// (`ExpandTriangles`), or CPU fallback (`None`).
     pub(crate) rects: RectMode,
     /// Its shaders, for reports of slow submissions.
-    pub(crate) name: String,
+    pub(crate) name: Arc<str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -1123,7 +1123,7 @@ impl HostPipeline {
                 pso_unk,
                 root_unk,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Arc::from([]),
                 input_ranges: [(0, 0); 32],
@@ -1195,7 +1195,7 @@ impl HostPipeline {
                 pso_unk,
                 root_unk,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Arc::from([]),
                 input_ranges: [(0, 0); 32],
@@ -1344,7 +1344,7 @@ impl HostPipeline {
             pso_unk,
             root_unk,
             stages: bound,
-            name: format!("{shaders:?}"),
+            name: format!("{shaders:?}").into(),
             slots: if zero_gs_rect { 0 } else { g.slots() },
             inputs,
             input_ranges,

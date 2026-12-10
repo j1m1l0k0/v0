@@ -1266,19 +1266,22 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
             })
         }
         PLACED | MIP => {
+            if r.carried[3] == ENTRY {
+                let (i, generation) = carried_entry(r)?;
+                let key = PLACED_TABLE.made(i)?.key.load(Acquire);
+                let flags = (key >> 32) as u32;
+                return answers(key, generation).then_some(Quick {
+                    index: key as u32,
+                    texture: flags & TEXTURE != 0,
+                    carried: false,
+                });
+            }
             if r.generation >> KIND_SHIFT == PLACED
                 && let Some(c) = carried(r)
             {
                 return Some(Quick { index: c.index, texture: false, carried: true });
             }
-            let (i, generation) = carried_entry(r)?;
-            let key = PLACED_TABLE.made(i)?.key.load(Acquire);
-            let flags = (key >> 32) as u32;
-            answers(key, generation).then_some(Quick {
-                index: key as u32,
-                texture: flags & TEXTURE != 0,
-                carried: false,
-            })
+            None
         }
         _ => None,
     }
@@ -1296,14 +1299,17 @@ struct Carried {
 /// The words a record carries for a view of per-frame memory: its staging
 /// slot, its set's serial (two words), its place in the set, and a check of
 /// them all with the record's own.
-#[inline]
+#[inline(always)]
 fn carried_words(r: &Record, c: &Carried) -> [u32; 5] {
     let words = [c.slot, c.serial as u32, (c.serial >> 32) as u32, c.position];
-    let mut h = KeyHasher::default();
-    h.write_u64(u64::from(r.generation) << 32 | u64::from(r.i));
-    h.write_u64(u64::from(words[0]) | u64::from(words[1]) << 32);
-    h.write_u64(u64::from(words[2]) | u64::from(words[3]) << 32);
-    [words[0], words[1], words[2], words[3], (h.finish() >> 32) as u32 | 1]
+    let w0 = u64::from(r.generation) << 32 | u64::from(r.i);
+    let w1 = u64::from(words[0]) | u64::from(words[1]) << 32;
+    let w2 = u64::from(words[2]) | u64::from(words[3]) << 32;
+    // Fast inline 64-bit splitmix/wyhash mixer (self-contained check word).
+    let mut h = w0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ w1.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB) ^ w2;
+    h = (h ^ (h >> 27)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    [words[0], words[1], words[2], words[3], ((h ^ (h >> 31)) >> 32) as u32 | 1]
 }
 
 /// The place a record carries for an entry of [`PLACED_TABLE`] in place of
