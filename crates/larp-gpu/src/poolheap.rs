@@ -407,7 +407,11 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
-        if let Ok(dev1) = host.device.cast::<ID3D12Device1>()
+        // larpcity #4650: On tight VRAM budgets (<10 GiB, e.g. 8 GB GPUs), do not pin
+        // alias-pool heaps at HIGH residency priority, which forces WDDM to evict active
+        // render targets and streamed textures instead.
+        if !crate::cardmem::tight_budget()
+            && let Ok(dev1) = host.device.cast::<ID3D12Device1>()
             && let Ok(pageable) = heap.cast::<ID3D12Pageable>()
         {
             let objects = [Some(pageable)];

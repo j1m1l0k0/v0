@@ -557,6 +557,12 @@ thread_local! {
 }
 
 fn threads() -> usize {
+    if let Ok(raw) = std::env::var("LARP_THIN_THREADS")
+        && let Ok(n) = raw.trim().parse::<usize>()
+        && n >= 1
+    {
+        return n.min(MOST_THREADS);
+    }
     let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
     // All but two, at most 8 (the best of 4, 8, 16 and 32 at a heavy spot
     // on 36 logical CPUs, round 7; more contend inside translation). Up to 12

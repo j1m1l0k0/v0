@@ -39,6 +39,10 @@ pub(crate) struct HostHeap {
     /// ([`HostHeap::make_from`]). Its lock is held by every making from the
     /// read of the record to the end of its judgement.
     made: crate::renderopt::Made,
+    /// Lock-free mirror of fully-published slot keys (`generation << 32 | index`).
+    /// Cleared to 0 under `made` lock before mutating a slot and stored with
+    /// `Release` only after the D3D12 descriptor and `kept` state are committed.
+    made_ready: Box<[std::sync::atomic::AtomicU64]>,
     /// RAM copy of the write-combined strides and membership of the buffer set.
     mirror: Option<Box<crate::renderopt::Mirror>>,
     /// Sampler keys published only after the corresponding host slot is made.
@@ -482,6 +486,7 @@ impl HostHeap {
             sampler,
             heap_view: Default::default(),
             made: crate::renderopt::Made::new(count as usize),
+            made_ready: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             mirror: (!sampler).then(|| {
                 let words = if strides.is_some() {
                     count.min(larp_shader::emit::SLOT_STRIDES_COUNT) as usize
@@ -1365,6 +1370,9 @@ impl HostHeap {
             return;
         }
         made.set(0);
+        if let Some(slot) = self.made_ready.get(index as usize) {
+            slot.store(0, std::sync::atomic::Ordering::Release);
+        }
         if let Some(slot) = self.sampler_made.get(index as usize) {
             slot.store(0, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1809,6 +1817,22 @@ impl HostHeap {
             }
             return None;
         }
+        // Original VODKA lock-free fast path for already-published draw slots:
+        // avoids serializing all translator threads on `self.made` mutex when
+        // the slot is unchanged (`for_draw && !again`).
+        #[cfg(not(feature = "diagnostics"))]
+        if for_draw && !again {
+            let [tag, i, generation] = super::read_record::<3>(handle);
+            if tag == VIEW_TAG {
+                let key = u64::from(generation) << 32 | u64::from(i);
+                if key != 0
+                    && self.made_ready[index as usize].load(std::sync::atomic::Ordering::Acquire) == key
+                    && let Some(view) = view_at(i, generation)
+                {
+                    return Some(view);
+                }
+            }
+        }
         #[cfg(not(feature = "diagnostics"))]
         let mut made = self.made.lock(index);
         // For a draw, the wait is timed only when another thread holds
@@ -1918,6 +1942,7 @@ impl HostHeap {
                     }
                 }
                 made.set(0);
+                self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
                 self.make_null(index);
                 self.note_buffer(index, None);
                 crate::texevents::not_shown(handle);
@@ -1956,6 +1981,7 @@ impl HostHeap {
                         // it ([`REMADE_AWAY`]).
                         if again && made.get() == key {
                             made.set(REMADE_AWAY);
+                            self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
                             if let Some(slot) = self.sampler_made.get(index as usize) {
                                 slot.store(0, std::sync::atomic::Ordering::Relaxed);
                             }
@@ -2022,6 +2048,7 @@ impl HostHeap {
             if let Some(slot) = sampler_slot {
                 slot.store(0, std::sync::atomic::Ordering::Relaxed);
             }
+            self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
             made.set(if later { 0 } else { key });
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
@@ -2089,10 +2116,14 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
             self.keep(index, kept.flatten().or(stand_in));
+            let published_key = made.get();
+            if published_key != 0 && published_key != REMADE_AWAY {
+                self.made_ready[index as usize].store(published_key, std::sync::atomic::Ordering::Release);
+            }
             if let Some(slot) = sampler_slot
                 && matches!(view, View::Sampler(_) | View::ConsoleSampler(_))
             {
-                slot.store(made.get(), std::sync::atomic::Ordering::Release);
+                slot.store(published_key, std::sync::atomic::Ordering::Release);
             }
         }
         Some(view)

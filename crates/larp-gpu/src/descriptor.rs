@@ -676,13 +676,15 @@ fn shape_number(shape: Shape) -> Option<u32> {
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let h = shape_hash(&shape);
     let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
-    let known = SHAPE_NUMBERS.with_borrow(|kept| {
-        let ways = kept.get(set)?;
+    let known = SHAPE_NUMBERS.with_borrow_mut(|kept| {
+        let ways = kept.get_mut(set)?;
         if let Some(c) = &ways[0] && c.hash == h && c.shape == shape {
             return Some(c.number);
         }
         if let Some(c) = &ways[1] && c.hash == h && c.shape == shape {
-            return Some(c.number);
+            let number = c.number;
+            ways.swap(0, 1);
+            return Some(number);
         }
         None
     });
