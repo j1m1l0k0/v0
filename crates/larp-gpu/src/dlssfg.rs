@@ -635,7 +635,9 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
 }
 
 fn pending_input(title_list: This, inputs: Option<Inputs>) {
-    let key = title_list as usize;
+    // (The list the submission will name: with calls written down, not the
+    // title's, `crate::list::thin`.)
+    let key = crate::list::submitted_as(title_list) as usize;
     let mut pending = held(&PENDING);
     // A list recorded again without having been submitted, and lists the
     // title threw away.
