@@ -1671,13 +1671,27 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
 /// None where a program was declared to write it (the card's bytes are not
 /// the system copy's) or with no scratch memory: the copy on the card is
 /// kept.
+#[inline]
+fn inc_constants_in_place() {
+    if cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG) {
+        crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn inc_card_constants(idx: usize) {
+    if cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG) {
+        crate::host::CARD_CONSTANTS[idx].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants> {
     let Some(from) = crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants) else {
-        crate::host::CARD_CONSTANTS[10].fetch_add(1, Ordering::Relaxed);
+        inc_card_constants(10);
         return None;
     };
     let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size)) else {
-        crate::host::CARD_CONSTANTS[11].fetch_add(1, Ordering::Relaxed);
+        inc_card_constants(11);
         return None;
     };
     // SAFETY: `size` bytes of the list's scratch memory, which it holds
@@ -1751,7 +1765,7 @@ fn table_constants(
     {
         if let Some(units) = host.heap_view(address, size) {
             hold_fed_once(fed_held, list, shadow, address, u64::from(size), Who::TableCbv);
-            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+            inc_constants_in_place();
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
             return Some(Constants::InHeap(units));
@@ -1781,25 +1795,25 @@ fn table_constants(
         let gpu = shadow.gpu(address);
         let reason = if !gpu.is_multiple_of(256) {
             if address.is_multiple_of(256) {
-                crate::host::CARD_CONSTANTS[7].fetch_add(1, Ordering::Relaxed);
+                inc_card_constants(7);
             }
             // Inside a piece: its system copy's bytes, read on the CPU with
             // no copy on the card where no program writes the piece
             // ([`piece_constants`]).
             if shadow.pieces_buffer() {
-                crate::host::CARD_CONSTANTS[8].fetch_add(1, Ordering::Relaxed);
+                inc_card_constants(8);
                 if let Some(at) = piece_constants(list, address, size) {
-                    crate::host::CARD_CONSTANTS[9].fetch_add(1, Ordering::Relaxed);
+                    inc_card_constants(9);
                     return Some(at);
                 }
             }
-            crate::host::CARD_CONSTANTS[which + 1].fetch_add(1, Ordering::Relaxed);
+            inc_card_constants(which + 1);
             "not on 256 bytes of the host buffer"
         } else if shadow.room(address) < u64::from(size).next_multiple_of(256) {
-            crate::host::CARD_CONSTANTS[which + 2].fetch_add(1, Ordering::Relaxed);
+            inc_card_constants(which + 2);
             "no room for the view in the host buffer"
         } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256)) {
-            crate::host::CARD_CONSTANTS[which].fetch_add(1, Ordering::Relaxed);
+            inc_card_constants(which);
             return Some(Constants::At(shadow.buffer.clone(), offset));
         } else {
             "not on 256 bytes of the host buffer's own bytes"
@@ -1874,12 +1888,50 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
         .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
 }
 
-/// Draws recorded on the host GPU since the last frame line.
-static DRAWN: AtomicU64 = AtomicU64::new(0);
+/// Cache-line-padded per-thread counter shards so concurrent `larp-list-*`
+/// worker threads never ping-pong a shared cache line on every draw/dispatch.
+const DRAW_COUNTER_SHARDS: usize = 16;
+
+#[repr(align(128))]
+struct DrawCounterShard {
+    drawn: AtomicU64,
+    dispatched: AtomicU64,
+}
+
+static DRAW_COUNTERS: [DrawCounterShard; DRAW_COUNTER_SHARDS] = [const {
+    DrawCounterShard { drawn: AtomicU64::new(0), dispatched: AtomicU64::new(0) }
+}; DRAW_COUNTER_SHARDS];
+
+#[inline]
+fn my_counter_shard() -> &'static DrawCounterShard {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static IDX: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+    let idx = IDX.with(|c| {
+        let mut v = c.get();
+        if v == usize::MAX {
+            v = NEXT.fetch_add(1, Ordering::Relaxed) & (DRAW_COUNTER_SHARDS - 1);
+            c.set(v);
+        }
+        v
+    });
+    &DRAW_COUNTERS[idx]
+}
+
+#[inline]
+fn inc_drawn() {
+    my_counter_shard().drawn.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+fn inc_dispatched() {
+    my_counter_shard().dispatched.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
-    DRAWN.load(Ordering::Relaxed)
+    DRAW_COUNTERS.iter().map(|s| s.drawn.load(Ordering::Relaxed)).sum()
 }
 
 /// The draws traced since the last present (diagnostics builds, with
@@ -2324,10 +2376,8 @@ fn dropped(pipeline: usize) {
 }
 
 /// Dispatches run on the host so far.
-static DISPATCHED: AtomicU64 = AtomicU64::new(0);
-
 pub(crate) fn dispatched() -> u64 {
-    DISPATCHED.load(Ordering::Relaxed)
+    DRAW_COUNTERS.iter().map(|s| s.dispatched.load(Ordering::Relaxed)).sum()
 }
 
 /// The host address of a root constant buffer view: its buffer's host
@@ -2357,7 +2407,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     if shadow.owned() {
         shadow.refresh(list, address, len, ask);
         if let Some(gpu) = list.card_constants(shadow, address, len) {
-            crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
+            inc_card_constants(6);
             return Some(gpu);
         }
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
@@ -2434,15 +2484,47 @@ enum Arg {
     Constants,
 }
 
+const HAD_INLINE_WORDS: usize = 32;
+
 /// One root parameter's argument as the host list has it.
-#[derive(Default)]
 struct Had {
     /// 0 while not known, else the [`Arg`].
     kind: u8,
+    /// Number of valid words in `inline` (`u8::MAX` means `overflow` is active).
+    inline_len: u8,
     /// A view's address or a table's handle.
     value: u64,
-    /// A block of constants.
-    words: Vec<u32>,
+    /// Inline block of constants (covers all normal `<= 32` dword root constant
+    /// parameters without a heap pointer chase).
+    inline: [u32; HAD_INLINE_WORDS],
+    /// Overflow storage for unusually large root constant blocks (`> 32` dwords).
+    overflow: Vec<u32>,
+}
+
+impl Default for Had {
+    fn default() -> Self {
+        Self { kind: 0, inline_len: 0, value: 0, inline: [0; HAD_INLINE_WORDS], overflow: Vec::new() }
+    }
+}
+
+impl Had {
+    #[inline]
+    fn words(&self) -> &[u32] {
+        let n = usize::from(self.inline_len);
+        if n <= HAD_INLINE_WORDS { &self.inline[..n] } else { &self.overflow }
+    }
+
+    #[inline]
+    fn set_words(&mut self, values: &[u32]) {
+        if values.len() <= HAD_INLINE_WORDS {
+            self.inline[..values.len()].copy_from_slice(values);
+            self.inline_len = values.len() as u8;
+        } else {
+            self.inline_len = u8::MAX;
+            self.overflow.clear();
+            self.overflow.extend_from_slice(values);
+        }
+    }
 }
 
 /// The root arguments the host list has, by bind point (graphics, compute)
@@ -2529,13 +2611,12 @@ impl Sent {
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         use crate::tablefill::{N, add};
         let had = self.at(compute, param);
-        if had.kind == Arg::Constants as u8 && had.words == values {
+        if had.kind == Arg::Constants as u8 && had.words() == values {
             add(N::RootConstantsSame, 1);
             return;
         }
         had.kind = Arg::Constants as u8;
-        had.words.clear();
-        had.words.extend_from_slice(values);
+        had.set_words(values);
         add(N::RootConstants, 1);
         let (l, count) = (&list.list, values.len() as u32);
         // SAFETY: the caller's.
@@ -4682,7 +4763,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        inc_dispatched();
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -5503,7 +5584,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            inc_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -7074,7 +7155,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            inc_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -7254,7 +7335,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            inc_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -7544,9 +7625,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            inc_dispatched();
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            inc_drawn();
         }
         true
     }
