@@ -9996,8 +9996,9 @@ impl Host {
             self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
         }
         // Coalesce pre-submission `GRAPHICS` helper lists into the submission's
-        // `ExecuteCommandLists` batch when submitting asynchronously on `GRAPHICS`.
-        let mut prelude_sends = (late && queue == crate::queues::GRAPHICS && coalesce_sends()).then(PreludeSends::default);
+        // `ExecuteCommandLists` batch when submitting title work asynchronously
+        // on `GRAPHICS` (never mix helper sends into `execute_own` present copies).
+        let mut prelude_sends = (late && !own && queue == crate::queues::GRAPHICS && coalesce_sends()).then(PreludeSends::default);
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.

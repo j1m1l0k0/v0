@@ -1860,9 +1860,12 @@ pub(crate) fn kept_bytes() -> u64 {
 
 /// The store's look at the card's memory once per frame (`Host::mips_send`,
 /// larpcity #3035): avoids acquiring the global `MIPS` mutex on every split
-/// submission within the same frame. On tight-budget GPUs (<10 GiB VRAM) when
-/// usage reaches >=85% of budget, hints `D3D12_RESIDENCY_PRIORITY_LOW` on the
-/// oldest cold kept textures so WDDM evicts them ahead of active render targets.
+/// submission within the same frame.
+///
+/// NOTE: Do NOT call `ID3D12Device1::SetResidencyPriority` on `Hosted::made()`
+/// resources — they are placed resources (`CreatePlacedResource` inside D3D12MA
+/// heaps), and the D3D12 spec forbids `SetResidencyPriority` on placed resources
+/// (triggers `DXGI_ERROR_INVALID_CALL` 0x887A0001 when VRAM crosses threshold).
 pub(crate) fn submission() {
     static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let frame = crate::frame::current();
@@ -1872,37 +1875,7 @@ pub(crate) fn submission() {
     if LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
         return;
     }
-    let cold = with_mips(|m| {
-        m.store.trim();
-        if crate::cardmem::tight_budget()
-            && !m.store.kept.is_empty()
-            && crate::cardmem::figures().is_some_and(|f| f.budget > 0 && f.used.saturating_mul(100) >= f.budget.saturating_mul(85))
-        {
-            m.store
-                .kept
-                .values()
-                .take(32)
-                .filter_map(|name| m.store.by_name.get(name)?.hosted.made().cloned())
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        }
-    });
-    if !cold.is_empty()
-        && let Some(host) = crate::host::host()
-        && let Ok(dev1) = windows::core::Interface::cast::<windows::Win32::Graphics::Direct3D12::ID3D12Device1>(&host.device)
-    {
-        use windows::Win32::Graphics::Direct3D12::{D3D12_RESIDENCY_PRIORITY_LOW, ID3D12Pageable};
-        let objects: Vec<Option<ID3D12Pageable>> = cold
-            .iter()
-            .filter_map(|r| windows::core::Interface::cast::<ID3D12Pageable>(r).ok().map(Some))
-            .collect();
-        if !objects.is_empty() {
-            let priorities = vec![D3D12_RESIDENCY_PRIORITY_LOW; objects.len()];
-            // SAFETY: valid pageable handles and matching priorities slice.
-            let _ = unsafe { dev1.SetResidencyPriority(objects.len() as u32, objects.as_ptr(), priorities.as_ptr()) };
-        }
-    }
+    with_mips(|m| m.store.trim());
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
