@@ -564,12 +564,12 @@ fn threads() -> usize {
         return n.min(MOST_THREADS);
     }
     let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-    // All but two, at most 8 (the best of 4, 8, 16 and 32 at a heavy spot
-    // on 36 logical CPUs, round 7; more contend inside translation). Up to 12
-    // logical CPUs all but two: on 6 cores / 12 threads 10 beat 8 in every
-    // pair and 12 tied 10, and 4 lost the whole gain (larpcity/larp#2837).
-    let most = if cpus <= 12 { 10 } else { 8 };
-    cpus.saturating_sub(2).clamp(1, most)
+    // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
+    // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
+    // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
+    // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
+    // keeps both title and translator threads off each other's cores.
+    (cpus / 2).clamp(2, 8)
 }
 
 fn start() {
