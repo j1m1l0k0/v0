@@ -81,6 +81,9 @@ function Invoke-Build([string]$Dir, [hashtable]$Env, [scriptblock]$Command) {
         [Environment]::SetEnvironmentVariable($name, $Env[$name], 'Process')
     }
     Push-Location -LiteralPath $Dir
+    # cargo and pnpm report progress on stderr; with output redirected, Windows PowerShell
+    # turns each line into an error record, so failure is judged by the exit code alone.
+    $ErrorActionPreference = 'Continue'
     try {
         & $Command
         if ($LASTEXITCODE -ne 0) { throw "Build step in '$Dir' failed with exit code $LASTEXITCODE." }
