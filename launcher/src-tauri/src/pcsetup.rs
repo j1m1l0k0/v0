@@ -249,20 +249,43 @@ fn parse_pagefile(data: &str) -> Pagefile {
 fn check_pagefile(facts: &Facts) -> Check {
     let title = "Windows pagefile";
     let state = reg_value(MEMORY_KEY, "PagingFiles").map(|d| parse_pagefile(&d));
-    let wanted_mb = ((facts.ram_gb.max(16.0)) * 1024.0) as u64;
+    let ram_mb = (facts.ram_gb.max(0.0) * 1024.0) as u64;
+    let min_commit_mb: u64 = 36 * 1024;
+    let wanted_mb = min_commit_mb.saturating_sub(ram_mb).max(16 * 1024);
+    let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    let sys_free_gb = free_gb(Path::new(&format!("{sys_drive}\\")));
     match state {
-        Some(Pagefile::Managed) => Check::new("pagefile", title, Status::Ok, "System managed: Windows grows it when the game needs more memory."),
-        Some(Pagefile::Custom(mb)) if mb >= wanted_mb.max(16384) => {
+        Some(Pagefile::Managed) => {
+            if let Some(free) = sys_free_gb
+                && free < 20.0
+            {
+                Check::new(
+                    "pagefile",
+                    title,
+                    Status::Warn,
+                    format!(
+                        "System managed, but only {free:.1} GB free on {sys_drive} — Windows needs ~20 GB free to grow the pagefile or the game can crash with os error 1455."
+                    ),
+                )
+            } else {
+                Check::new("pagefile", title, Status::Ok, "System managed: Windows grows it when the game needs more memory.")
+            }
+        }
+        Some(Pagefile::Custom(mb)) if mb >= wanted_mb => {
             Check::new("pagefile", title, Status::Ok, format!("Custom, up to {} GB.", mb / 1024))
         }
         Some(Pagefile::Custom(mb)) => Check::new(
             "pagefile",
             title,
             Status::Bad,
-            format!("Custom and small (up to {} GB). Shader preparation and the game can crash with 0xC0000005 / 0xC0000409 when it runs out.", mb / 1024),
+            format!(
+                "Custom and small (up to {} GB; commit limit ~{} GB). The game and shader compiler can crash with os error 1455 / 0xC0000409 when commit runs out.",
+                mb / 1024,
+                (ram_mb + mb) / 1024
+            ),
         )
         .fix("Set to System Managed", true, true),
-        Some(Pagefile::None) => Check::new("pagefile", title, Status::Bad, "Turned off. The game needs one: crashes are likely.")
+        Some(Pagefile::None) => Check::new("pagefile", title, Status::Bad, "Turned off. The game needs one: crashes with os error 1455 are likely.")
             .fix("Set to System Managed", true, true),
         None => Check::new("pagefile", title, Status::Info, "Could not be read."),
     }

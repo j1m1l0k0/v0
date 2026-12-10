@@ -341,8 +341,9 @@ function setNotice(text?: unknown, error = false, actions?: NoticeAction[]): voi
 }
 
 function refineFailureNotice(raw: string): { text: string; actions: NoticeAction[] } {
+  const isPagefileOom = /os error 1455|virtual memory \/ pagefile|paging file is too small/i.test(raw)
   const isGpuReset = /0x887a000[567]|gpu driver reset|device removed/i.test(raw)
-  const isVramOrOom = /0xc0000409|out of vram/i.test(raw)
+  const isVramOrOom = !isPagefileOom && /0xc0000409|out of vram/i.test(raw)
   const missingFixes = setupChecks.filter(c => c.fix && c.id !== 'gpu' && c.id !== 'driver')
   const warnings = setupChecks.filter(c => (c.status === 'bad' || c.status === 'warn') && !c.fix)
 
@@ -350,6 +351,28 @@ function refineFailureNotice(raw: string): { text: string; actions: NoticeAction
   if (missingFixes.length > 0) {
     actions.push({ label: `Apply missing fixes (${missingFixes.length})`, action: 'setup-apply-all', primary: true })
     actions.push({ label: 'Open PC Setup', action: 'notice-open-setup' })
+  }
+
+  if (isPagefileOom) {
+    const pf = setupChecks.find(c => c.id === 'pagefile')
+    if (pf?.fix) {
+      return {
+        text: `Windows ran out of virtual memory / pagefile (os error 1455): ${pf.detail} Click below to set your pagefile to System Managed, then restart Windows.`,
+        actions: [
+          { label: 'Set Pagefile to System Managed', action: 'setup-apply-all', primary: true },
+          { label: 'Open PC Setup', action: 'notice-open-setup' },
+          { label: 'Open Logs Folder', action: 'open-logs' },
+        ],
+      }
+    }
+    const detail = pf?.status === 'warn' ? ` ${pf.detail}` : ' Free up 20+ GB on your Windows drive (or add a pagefile on another SSD) and close browsers/heavy apps.'
+    return {
+      text: `Windows ran out of virtual memory / pagefile (os error 1455): Commit limit was exhausted.${detail}`,
+      actions: [
+        { label: 'Open PC Setup', action: 'notice-open-setup' },
+        { label: 'Open Logs Folder', action: 'open-logs' },
+      ],
+    }
   }
 
   if (isGpuReset || isVramOrOom) {

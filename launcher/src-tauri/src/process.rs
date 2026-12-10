@@ -833,6 +833,12 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
     };
     let hex = raw as u32;
     let lower = crash_tail.to_ascii_lowercase();
+    if lower.contains("os error 1455")
+        || lower.contains("paging file is too small")
+        || lower.contains("llvm error: out of memory")
+    {
+        return "Windows ran out of virtual memory / pagefile (os error 1455): Your Windows commit limit was exhausted. Set Windows pagefile to System Managed in PC Setup (with 20+ GB free on your Windows drive), close heavy background apps, and restart Windows.".into();
+    }
     match hex {
         0xC000_0005 if kind == Kind::Shaders => {
             "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.".into()
