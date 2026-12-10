@@ -34,6 +34,7 @@ export interface LaunchOptions {
   lazyPipelines: boolean
   perfOverlay: boolean
   ultrawide: boolean
+  allowTearing: boolean
   dsTriggers: boolean
   dsTriggerStrength: string
   dsLightbar: string

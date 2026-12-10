@@ -382,6 +382,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             if launch.perf_overlay { "1" } else { "0" },
         )
         .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
+    if !launch.allow_tearing {
+        child.env("LARP_NO_TEARING", "1");
+    }
     // DualSense: left unset when on, so they turn on only while a PlayStation
     // pad is connected (`1` would force the PS5 rumble curve on Xbox pads too).
     if !launch.ds_triggers {

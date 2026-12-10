@@ -150,6 +150,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'allowTearing',
+    label: 'Allow Tearing (VRR / Low Latency)',
+    description: 'Uses DXGI tearing presents for lowest latency and G-SYNC/FreeSync. Turn Off if you see a horizontal tear line on non-VRR or hybrid laptop displays.',
+    control: 'toggle',
+  },
+  {
     key: 'skipIntro',
     label: 'Skip Intro Movies',
     description: 'Jumps straight past startup logos to the title screen.',
@@ -361,6 +367,7 @@ export const graphicsTabFields: string[] = [
   'hdr',
   'resolution',
   'ultrawide',
+  'allowTearing',
   'frame_rate',
   'texture_detail',
   'gamma',
@@ -464,6 +471,7 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   ],
   frame_rate: [
     { value: 'default', label: 'Auto' },
+    { value: '20', label: '20' },
     { value: '30', label: '30' },
     { value: '40', label: '40' },
     { value: '60', label: '60' },

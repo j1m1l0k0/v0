@@ -5875,9 +5875,17 @@ impl Module {
         }
     }
 
-    /// Trims unused trailing and safely-shiftable leading components from wide
+    /// Trims unused trailing components from wide
     /// `dx.op.rawBufferLoad.{f32,i32}` calls (`mask` in `{3, 7, 15}`), reducing
     /// VGPR return-tuple pressure and L1 memory bandwidth.
+    ///
+    /// Unused leading components stay: a load is never moved forward to its
+    /// first used component. `LuminanceMinMaxDownsampleInitCS`
+    /// (`5e436c09d90ed218`) reads its luminance floor as the third float of a
+    /// three-float load at +64 of its constants; read as one float at +72 the
+    /// floor came back wrong on RTX 50 cards (drivers 610.x), and the
+    /// auto-exposure ran away to white in 21:9 cutscenes, where the black
+    /// bars leave the floor as the only lower bound (PR #142 by @nuntax).
     fn narrow_raw_loads(&mut self) {
         let reached = self.reached();
         // Bitmask of extracted lanes 0..=3; `0xFF` means a non-extract or status (lane 4) use.
@@ -5914,126 +5922,24 @@ impl Module {
                 used_lanes[src as usize] = 0xFF;
             }
         }
-        let i32_ty = self.int(32);
-        let mut lane_shift = vec![0u32; self.insts.len()];
-        let mut any_shifted = false;
-        let num_blocks = self.blocks.len();
-        for b in 0..num_blocks {
-            if !reached[b] || self.blocks[b].body.is_empty() {
+        for b in 0..self.blocks.len() {
+            if !reached[b] {
                 continue;
             }
-            let mut insertions: Vec<(usize, u32)> = Vec::new();
             for pos in 0..self.blocks[b].body.len() {
                 let id = self.blocks[b].body[pos];
                 let lanes = used_lanes[id as usize];
                 if lanes == 0 || lanes == 0xFF {
                     continue;
                 }
-                let Some((_, args, orig_w)) = self.raw_read_args(V::Inst(id)) else {
+                let Some((_, _, orig_w)) = self.raw_read_args(V::Inst(id)) else {
                     continue;
                 };
-                if orig_w <= 1 {
-                    continue;
-                }
-                let addr = args[2];
-                let align_v = args[5];
-                let min_lane = lanes.trailing_zeros();
                 let max_lane = 31 - u32::from(lanes).leading_zeros();
-                if max_lane >= orig_w {
-                    continue;
-                }
-                if min_lane > 0 {
-                    let byte_shift = min_lane * 4;
-                    if self
-                        .unsigned_max(addr, 32, 8)
-                        .checked_add(u64::from(byte_shift))
-                        .is_some_and(|m| m <= 0x7fff_ffc0)
-                    {
-                        let new_addr = if let Some((32, k)) = self.int_k(addr) {
-                            self.i32((k as u32).wrapping_add(byte_shift))
-                        } else if let Some(&Op::Bin(Bin::Add, a, c)) = self.op_of(addr)
-                            && let Some((base, k)) = match (self.int_k(a), self.int_k(c)) {
-                                (None, Some((32, k))) => Some((a, k)),
-                                (Some((32, k)), None) => Some((c, k)),
-                                _ => None,
-                            }
-                            && k <= 0x7fff_ffc0
-                            && self
-                                .unsigned_max(base, 32, 6)
-                                .checked_add(k + u64::from(byte_shift))
-                                .is_some_and(|m| m <= 0x7fff_ffc0)
-                        {
-                            let new_k = self.i32((k as u32) + byte_shift);
-                            let add_id = self.insts.len() as u32;
-                            self.insts.push(Inst {
-                                ty: i32_ty,
-                                op: Op::Bin(Bin::Add, base, new_k),
-                            });
-                            insertions.push((pos, add_id));
-                            V::Inst(add_id)
-                        } else {
-                            let shift_k = self.i32(byte_shift);
-                            let add_id = self.insts.len() as u32;
-                            self.insts.push(Inst {
-                                ty: i32_ty,
-                                op: Op::Bin(Bin::Add, addr, shift_k),
-                            });
-                            insertions.push((pos, add_id));
-                            V::Inst(add_id)
-                        };
-                        let new_w = max_lane - min_lane + 1;
-                        let new_mask = self.i8(((1u32 << new_w) - 1) as u8);
-                        let new_align = if self
-                            .int_k(align_v)
-                            .is_some_and(|(_, a)| a > 4 && u64::from(byte_shift) % a != 0)
-                        {
-                            Some(self.i32(4))
-                        } else {
-                            None
-                        };
-                        if let Op::Call(_, ref mut mut_args) = self.insts[id as usize].op {
-                            mut_args[2] = new_addr;
-                            mut_args[4] = new_mask;
-                            if let Some(a4) = new_align {
-                                mut_args[5] = a4;
-                            }
-                        }
-                        lane_shift[id as usize] = min_lane;
-                        any_shifted = true;
-                        continue;
-                    }
-                }
                 if max_lane + 1 < orig_w {
                     let new_mask = self.i8(((1u32 << (max_lane + 1)) - 1) as u8);
                     if let Op::Call(_, ref mut mut_args) = self.insts[id as usize].op {
                         mut_args[4] = new_mask;
-                    }
-                }
-            }
-            if !insertions.is_empty() {
-                let old_body = std::mem::take(&mut self.blocks[b].body);
-                let mut new_body = Vec::with_capacity(old_body.len() + insertions.len());
-                let mut it = insertions.into_iter().peekable();
-                for (pos, id) in old_body.into_iter().enumerate() {
-                    while let Some(&(ins_pos, ins_id)) = it.peek()
-                        && ins_pos == pos
-                    {
-                        new_body.push(ins_id);
-                        it.next();
-                    }
-                    new_body.push(id);
-                }
-                self.blocks[b].body = new_body;
-            }
-        }
-        if any_shifted {
-            for b in 0..self.blocks.len() {
-                for &id in &self.blocks[b].body {
-                    if let Op::Extract(V::Inst(src), ref mut lane) = self.insts[id as usize].op
-                        && (src as usize) < lane_shift.len()
-                        && lane_shift[src as usize] > 0
-                    {
-                        *lane -= lane_shift[src as usize];
                     }
                 }
             }
@@ -13138,7 +13044,7 @@ mod pr3145_tests {
     }
 
     #[test]
-    fn raw_load_mask_narrows_trailing_and_safe_leading_lanes() {
+    fn raw_load_mask_narrows_trailing_lanes_and_keeps_leading_ones() {
         let mut s = crate::emit::shader::Shader::new(false);
         let b = s.entry;
         let h = s.root_srv_handle(3);
@@ -13152,9 +13058,10 @@ mod pr3145_tests {
         let l0 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k32, undef, m15, k4]);
         let e0 = s.m.extract(b, l0, 0);
 
-        // Load 2: mask=15 at 64, only lane 3 extracted -> narrows to mask=1 at 76 (64 + 12), lane 0.
+        // Load 2: mask=15 at 64, only lane 2 extracted -> mask=7, still at 64 and still lane 2:
+        // the load is not moved forward to 72.
         let l1 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k64, undef, m15, k4]);
-        let e1 = s.m.extract(b, l1, 3);
+        let e1 = s.m.extract(b, l1, 2);
 
         let ptr = s.m.global("out", s.t.f32, 3);
         s.m.store(b, ptr, e0);
@@ -13166,9 +13073,9 @@ mod pr3145_tests {
         let args0 = s.m.call_args(l0, "dx.op.rawBufferLoad.f32").unwrap();
         assert_eq!(s.m.int_k(args0[4]), Some((8, 1)));
         let args1 = s.m.call_args(l1, "dx.op.rawBufferLoad.f32").unwrap();
-        assert_eq!(s.m.int_k(args1[2]), Some((32, 76)));
-        assert_eq!(s.m.int_k(args1[4]), Some((8, 1)));
-        assert!(matches!(s.m.op_of(e1), Some(Op::Extract(src, 0)) if *src == l1));
+        assert_eq!(s.m.int_k(args1[2]), Some((32, 64)));
+        assert_eq!(s.m.int_k(args1[4]), Some((8, 7)));
+        assert!(matches!(s.m.op_of(e1), Some(Op::Extract(src, 2)) if *src == l1));
     }
 
     #[test]
