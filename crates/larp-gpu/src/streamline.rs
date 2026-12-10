@@ -923,6 +923,15 @@ pub(crate) fn dlssg(on: bool, count: u32) -> bool {
     result == 0
 }
 
+/// Forces a clean off -> on `slDLSSGSetOptions` cycle regardless of `GIVEN`,
+/// recovering DLSS-G after window focus loss (Alt-Tab) or DWM occlusion.
+pub(crate) fn dlssg_rearm(count: u32) -> bool {
+    GIVEN.store(0, Relaxed);
+    let _ = dlssg(false, count);
+    GIVEN.store(0, Relaxed);
+    dlssg(true, count)
+}
+
 /// DLSS-G's state: its status bits (`DLSSGStatus`, 0 fine), the frames it
 /// presented to each of the title's since the last ask, and the most it
 /// can generate to one.

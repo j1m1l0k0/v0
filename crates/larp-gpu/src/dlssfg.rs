@@ -1589,6 +1589,22 @@ fn streamline_frame(
         }
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
+    // Track window focus so Alt-Tabbing never permanently exhausts SL_STUCK_TRIES
+    // and regaining focus immediately re-arms Streamline DLSS-G.
+    let focused = unsafe {
+        swap_chain.GetHwnd().ok().is_none_or(|hwnd| {
+            let fg = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+            fg.is_null() || fg == hwnd.0
+        })
+    };
+    static WAS_FOCUSED: AtomicBool = AtomicBool::new(true);
+    let focus_regained = focused && !WAS_FOCUSED.swap(true, Relaxed);
+    if !focused {
+        WAS_FOCUSED.store(false, Relaxed);
+    }
+    if focus_regained {
+        *earlier = None;
+    }
     let reset = inputs.reset || earlier.is_none();
     let before = earlier.unwrap_or(view);
     let [right, up, forward, position] = view.axes();
@@ -1685,7 +1701,15 @@ fn streamline_frame(
     if !ran || !tagged {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
-    crate::streamline::dlssg(true, count);
+    if focus_regained {
+        crate::streamline::dlssg_rearm(count);
+        tracing::info!(
+            generated_each = count,
+            "DLSS frame generation: window focus regained; re-armed DLSS-G"
+        );
+    } else {
+        crate::streamline::dlssg(true, count);
+    }
     *earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[Generator::Dlss.index()].fetch_add(u64::from(count), Relaxed);
@@ -1711,9 +1735,13 @@ fn streamline_frame(
         static TRIES: AtomicU32 = AtomicU32::new(0);
         const SL_STUCK_AFTER: u32 = 90;
         const SL_STUCK_TRIES: u32 = 3;
-        if presented >= 2 {
+        if focus_regained || presented >= 2 {
             STUCK.store(0, Relaxed);
             TRIES.store(0, Relaxed);
+        } else if !focused {
+            // While Alt-Tabbed / unfocused, DWM pauses DLSS-G frame pacing;
+            // never burn retry attempts while unfocused.
+            STUCK.store(0, Relaxed);
         } else if TRIES.load(Relaxed) < SL_STUCK_TRIES {
             let stuck = STUCK.fetch_add(1, Relaxed) + 1;
             if stuck >= SL_STUCK_AFTER {
