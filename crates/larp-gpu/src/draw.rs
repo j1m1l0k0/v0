@@ -5995,11 +5995,13 @@ impl State {
             let len = built.words.len();
             let (b_chunk, b_offset, b_count) = (built.chunk, built.offset, built.count);
             twins.clear();
-            if stood.is_some() {
+            if stood.is_some() && !table_plan.half_dwords.is_empty() {
                 half_twins(heap, &self.live, table, &table_plan.half_dwords, twins);
             }
             viewed.clear();
-            let takes_slots = stood.is_some() && (table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0));
+            let takes_slots = stood.is_some()
+                && !built.bytes.is_empty()
+                && (table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0));
             if takes_slots {
                 viewed.extend(built.bytes.iter().filter_map(|&k| {
                     let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
@@ -6428,19 +6430,35 @@ impl State {
                 built.owing[k as usize / 64] &= !(1 << (k % 64));
             }
         };
-        for at in 0..built.owing.len().min(reads.bits.len()) {
-            let mut both = built.owing[at] & reads.bits[at] & !built.found.get(at).copied().unwrap_or(0);
-            while both != 0 {
-                work(self, built, at as u32 * 64 + both.trailing_zeros());
-                both &= both - 1;
+        let has_found = !built.found.is_empty();
+        if !has_found {
+            for at in 0..built.owing.len().min(reads.bits.len()) {
+                let mut both = built.owing[at] & reads.bits[at];
+                while both != 0 {
+                    work(self, built, at as u32 * 64 + both.trailing_zeros());
+                    both &= both - 1;
+                }
             }
-        }
-        for &k in reads.picks {
-            if !reads.names(k) && built.owes(k) && !built.found.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0) {
-                work(self, built, k);
+            for &k in reads.picks {
+                if !reads.names(k) && built.owes(k) {
+                    work(self, built, k);
+                }
             }
+        } else {
+            for at in 0..built.owing.len().min(reads.bits.len()) {
+                let mut both = built.owing[at] & reads.bits[at] & !built.found.get(at).copied().unwrap_or(0);
+                while both != 0 {
+                    work(self, built, at as u32 * 64 + both.trailing_zeros());
+                    both &= both - 1;
+                }
+            }
+            for &k in reads.picks {
+                if !reads.names(k) && built.owes(k) && !built.found.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0) {
+                    work(self, built, k);
+                }
+            }
+            built.found.clear();
         }
-        built.found.clear();
         if !stands {
             // (A list just built: not a bind of a standing list.)
         } else if worked == 0 {

@@ -89,10 +89,28 @@ std::arch::global_asm!(
     "mov rdi, rcx",
     "mov rsi, rdx",
     "mov rcx, r8",
-    "shr rcx, 5",
-    "jz 2f",
+    "shr rcx, 7",
+    "jz 3f",
     ".globl larp_read_in_place_avx2_at",
     "larp_read_in_place_avx2_at:",
+    "4:",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymm1, ymmword ptr [rsi + 32]",
+    "vmovdqu ymm2, ymmword ptr [rsi + 64]",
+    "vmovdqu ymm3, ymmword ptr [rsi + 96]",
+    "vmovdqu ymmword ptr [rdi], ymm0",
+    "vmovdqu ymmword ptr [rdi + 32], ymm1",
+    "vmovdqu ymmword ptr [rdi + 64], ymm2",
+    "vmovdqu ymmword ptr [rdi + 96], ymm3",
+    "add rsi, 128",
+    "add rdi, 128",
+    "dec rcx",
+    "jnz 4b",
+    "3:",
+    "mov rcx, r8",
+    "and rcx, 127",
+    "shr rcx, 5",
+    "jz 5f",
     "1:",
     "vmovdqu ymm0, ymmword ptr [rsi]",
     "vmovdqu ymmword ptr [rdi], ymm0",
@@ -100,6 +118,7 @@ std::arch::global_asm!(
     "add rdi, 32",
     "dec rcx",
     "jnz 1b",
+    "5:",
     "vzeroupper",
     "2:",
     "mov rcx, r8",
@@ -143,8 +162,16 @@ unsafe extern "C" {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
-    static HAS_AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let avx2 = *HAS_AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"));
+    static HAS_AVX2: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let avx2 = match HAS_AVX2.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let has = std::arch::is_x86_feature_detected!("avx2");
+            HAS_AVX2.store(if has { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            has
+        }
+    };
     // SAFETY: caller guarantees `dst` is writable for `len` bytes and VEH handler is installed.
     if avx2 && len >= 64 {
         unsafe { larp_read_in_place_avx2(dst, src, len) }
