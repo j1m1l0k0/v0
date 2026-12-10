@@ -119,6 +119,34 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // Issue #121 / #96: prevent Windows display sleep and screensavers while playing
+    // (especially on gamepad / cutscenes where no mouse/keyboard events arrive).
+    struct SleepInhibitGuard;
+    impl Drop for SleepInhibitGuard {
+        fn drop(&mut self) {
+            unsafe extern "system" {
+                fn SetThreadExecutionState(es_flags: u32) -> u32;
+            }
+            const ES_CONTINUOUS: u32 = 0x8000_0000;
+            // SAFETY: resets this thread's execution-state request on exit.
+            unsafe {
+                SetThreadExecutionState(ES_CONTINUOUS);
+            }
+        }
+    }
+    let _sleep_guard = {
+        unsafe extern "system" {
+            fn SetThreadExecutionState(es_flags: u32) -> u32;
+        }
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+        const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+        // SAFETY: Win32 kernel32 call with valid documented flags.
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        }
+        SleepInhibitGuard
+    };
     // On-screen button prompts (PC keyboard key caps, PlayStation, or stock Xbox):
     //   LARP_PROMPTS env var overrides; otherwise `Prompts` in `bindings.ini`
     //   (`auto` selects PC keyboard key caps whenever `bindings.ini` is active).

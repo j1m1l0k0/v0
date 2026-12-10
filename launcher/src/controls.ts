@@ -164,9 +164,9 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'subrenderWorkers',
     label: 'Subrender Workers',
-    description: 'Command recording threads. Recommended: 5–8 workers.',
+    description: 'Command recording threads (valid range: 5–8; runtime clamps outside this range).',
     control: 'select',
-    choices: pairChoices(...Array.from({ length: 16 }, (_, i) => String(i + 1))),
+    choices: pairChoices('5', '6', '7', '8'),
   },
   {
     key: 'dlssPreset',
@@ -473,6 +473,7 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'off', label: 'Off' },
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
+    { value: 'xess', label: 'XeSS' },
   ],
   ray_reconstruction: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
@@ -492,6 +493,7 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'default', label: 'Auto' },
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
+    { value: 'xess', label: 'XeSS' },
   ],
   reflex: [
     { value: 'default', label: 'Auto' },
@@ -550,6 +552,7 @@ export const runtimeHighlights: Record<string, string> = {
   'dlss-rr': 'RTX Ray Reconstruction',
   'dlss-int8': 'RTX 20/30 INT8 Acceleration',
   fsr: 'Universal FSR',
+  xess: 'Intel XeSS SR + FG',
   streamline: 'DLSS Frame Gen + Reflex',
   mfg: 'RTX 20/30/40 DLSS FG Unlocker',
 }

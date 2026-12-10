@@ -101,11 +101,11 @@ const TITLE_CASE: Values = {
   on: 'On',
   boost: 'Boost',
   hardware: 'Hardware',
-  native: 'Native / DLAA',
+  native: 'Native / DLAA (Experimental)',
   quality: 'Quality',
   balanced: 'Balanced',
   performance: 'Perf',
-  'ultra quality': 'Ultra Quality',
+  'ultra quality': 'Ultra Quality (Experimental)',
   'ultra performance': 'Ultra Perf',
   '2x': '2×',
   '3x': '3×',
@@ -398,16 +398,17 @@ function refineFailureNotice(raw: string): { text: string; actions: NoticeAction
 
     // All PC Setup fixes are already applied — only suggest settings not yet lowered.
     const tips: string[] = []
-    const tex = Number(settingValue('texture_detail') ?? '0')
-    if (!Number.isNaN(tex) && tex >= 0) tips.push('lower Texture Detail (-1 or -2)')
+    const tex = String(settingValue('texture_detail') ?? 'default').toLowerCase()
+    if (tex === 'default' || tex === 'full' || tex === '0') tips.push('lower Texture Detail (-1 or -2)')
     const fg = String(settingValue('frame_generation') ?? 'off').toLowerCase()
-    if (fg !== 'off' && fg !== '0') tips.push('try Frame Generation Off')
+    if (fg !== 'off' && fg !== 'default' && fg !== '0') tips.push('try Frame Generation Off')
     const mode = String(settingValue('upscaler_mode') ?? '').toLowerCase()
     if (mode === 'native' || mode === 'ultra quality' || mode === 'quality') {
       tips.push('lower Upscaler Mode to Balanced or Performance')
     }
-    const rt = String(settingValue('ray_tracing') ?? '').toLowerCase()
-    if (rt !== 'off' && rt !== '0') tips.push('try Ray Tracing Off to test stability')
+    if (config.launch.console === 'series-x') {
+      tips.push('try Series S profile to cut VRAM usage')
+    }
     if (warnings.length > 0) {
       tips.push(`check ${warnings.map(w => w.title).join(', ')} in PC Setup`)
     }
@@ -1101,6 +1102,35 @@ function renderMfgBannerOnPlay(): string {
     </div>`
 }
 
+function renderXessBannerOnPlay(): string {
+  if (!runtimesChecked) return ''
+  const up = settingValue('upscaler')
+  const fg = settingValue('frame_generation')
+  const fgActive = fg !== 'default' && fg !== 'off'
+  const gen = settingValue('frame_generator')
+  const wantsXess = up === 'xess' || (fgActive && gen === 'xess')
+  if (!wantsXess) return ''
+  const missing = packages.some(pkg => pkg.id === 'xess' && pkg.status === 'Missing')
+  if (!missing) return ''
+  const unavailable = !config.paths.larpExe
+  const disabled = unavailable || runtimeBusy || isBusyProcess() || updateInstalling
+  return `
+    <div class="mfg-inline-bar is-missing">
+      <div class="mfg-inline-info">
+        <span class="dot warn"></span>
+        <span>
+          <strong>Intel XeSS 3.0.2 Runtime Required</strong>
+          <span class="mfg-inline-sub">Download verified Intel XeSS SR + Frame Gen + XeLL DLLs in one click.</span>
+        </span>
+      </div>
+      <div class="mfg-inline-actions">
+        <button type="button" class="btn sm primary" data-runtime="xess" data-unavailable="${unavailable}"${disabled ? ' disabled' : ''}>
+          ${icons.download}<span>Install XeSS</span>
+        </button>
+      </div>
+    </div>`
+}
+
 function renderQuickGraphicsInner(): string {
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
@@ -1145,6 +1175,7 @@ function renderQuickGraphicsInner(): string {
         renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),
       )}
     </div>
+    ${renderXessBannerOnPlay()}
     ${renderMfgBannerOnPlay()}`
 }
 
@@ -1160,7 +1191,7 @@ function renderFactsBarInner(): string {
   const gpuLine = vram ? `${gpuShort} · ${vram}` : gpuShort
   const gameName = config.paths.gameDir ? baseName(config.paths.gameDir) : 'Not set'
   const verifiedCount = packages.filter(p => p.status === 'Verified').length
-  const totalCount = packages.length || 8
+  const totalCount = packages.length || 9
   const rtOk = runtimesChecked && verifiedCount === totalCount
   const rtLabel = !runtimesChecked
     ? 'Checking runtimes…'
@@ -1512,10 +1543,15 @@ function renderUpscalingCallout(): string {
 }
 
 function renderDlssRuntimeCallouts(): string {
-  if (!runtimesChecked || getFieldDimState('dlssInt8').disabled) return ''
+  if (!runtimesChecked) return ''
+  const dlssAvailable = !getFieldDimState('dlssInt8').disabled
+  const fg = settingValue('frame_generation')
+  const fgActive = fg !== 'default' && fg !== 'off'
+  const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && settingValue('frame_generator') === 'xess')
   const features = [
-    { enabled: settingValue('ray_reconstruction') === 'on', id: 'dlss-rr', label: 'DLSS Ray Reconstruction' },
-    { enabled: config.launch.dlssInt8 !== 'off', id: 'dlss-int8', label: 'DLSS INT8 Accelerator' },
+    { enabled: wantsXess, id: 'xess', label: 'Intel XeSS 3.0.2' },
+    { enabled: dlssAvailable && settingValue('ray_reconstruction') === 'on', id: 'dlss-rr', label: 'DLSS Ray Reconstruction' },
+    { enabled: dlssAvailable && config.launch.dlssInt8 !== 'off', id: 'dlss-int8', label: 'DLSS INT8 Accelerator' },
   ]
   const unavailable = !config.paths.larpExe
   const disabled = unavailable || runtimeBusy || isBusyProcess() || updateInstalling
@@ -2858,6 +2894,9 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
       settingsRequest++
       values = {}
       await refreshSettings()
+      if (previous) {
+        setNotice(`Data folder changed. Existing saves in "${previous}" were not moved — use PC Setup → Import Saves if you want to copy them here.`)
+      }
     }
     if (key === 'bindings' || key === 'gameDir') {
       bindingsState = undefined

@@ -329,6 +329,7 @@ fn quick_weight(lists: &[This], threshold: u64) -> u64 {
 }
 
 /// Plans the cuts of `lists` (the call's lists that run at once).
+#[cfg(test)]
 fn plan(lists: &[This]) -> Plan {
     plan_with(lists, min_weight())
 }

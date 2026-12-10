@@ -209,6 +209,38 @@ const PACKAGES: &[Package] = &[
         ],
     },
     Package {
+        id: "xess",
+        title: "Intel XeSS 3.0.2",
+        detail: "XeSS Super Resolution and 2×–4× Frame Generation + XeLL for any Direct3D 12 GPU.",
+        folder: "xess",
+        source: Source::Archive {
+            url: "https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip",
+            pin: Some("88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990"),
+        },
+        members: &[
+            Member::new(
+                "libxess.dll",
+                "bin/libxess.dll",
+                "251659dd84a3e84de67c886a4186e01f3eca49b00641906fe38bb6b807e5d5b7",
+            ),
+            Member::new(
+                "libxess_fg.dll",
+                "bin/libxess_fg.dll",
+                "ec5e0c65e075570c6ede72618bb666d0be0c2e10b2ea9762c0fe8cb8e375ab27",
+            ),
+            Member::new(
+                "libxell.dll",
+                "bin/libxell.dll",
+                "d2030dcd694fda8f2ec7e044b13e6db8f0b56d4ba9113a5efad334e3f3ded8c7",
+            ),
+            Member::new(
+                "LICENSE.txt",
+                "LICENSE.txt",
+                "784be42c39a4a4d03cf85d88e15e59d75828fca773ce45b8dbfffbd7eaf208df",
+            ),
+        ],
+    },
+    Package {
         id: "streamline",
         title: "NVIDIA Streamline 2.14.16",
         detail: "Native DLSS frame generation and Reflex (RTX 40/50 native; RTX 20/30 with MFG-Unlocker).",

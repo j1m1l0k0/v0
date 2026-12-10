@@ -1797,11 +1797,14 @@ fn streamline_frame(
         }
         static STUCK: AtomicU32 = AtomicU32::new(0);
         static TRIES: AtomicU32 = AtomicU32::new(0);
+        static LAST_RETRY: Mutex<Option<Instant>> = Mutex::new(None);
         const SL_STUCK_AFTER: u32 = 90;
         const SL_STUCK_TRIES: u32 = 3;
+        const SL_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
         if focus_regained || presented >= 2 {
             STUCK.store(0, Relaxed);
             TRIES.store(0, Relaxed);
+            *held(&LAST_RETRY) = None;
         } else if !focused {
             // While Alt-Tabbed / unfocused, DWM pauses DLSS-G frame pacing;
             // never burn retry attempts while unfocused.
@@ -1811,6 +1814,7 @@ fn streamline_frame(
             if stuck >= SL_STUCK_AFTER {
                 STUCK.store(0, Relaxed);
                 let tries = TRIES.fetch_add(1, Relaxed) + 1;
+                *held(&LAST_RETRY) = Some(Instant::now());
                 crate::streamline::dlssg(false, count);
                 tracing::warn!(
                     presents = SL_STUCK_AFTER,
@@ -1818,6 +1822,23 @@ fn streamline_frame(
                     status = format_args!("{status:#x}"),
                     "DLSS frame generation: showed one frame a present that long; switched off to be \
                      switched on again"
+                );
+            }
+        } else {
+            // Issue #67: 30-fps pause/map screens can exhaust SL_STUCK_TRIES while the window stays
+            // focused. After a cooldown, re-arm automatically so leaving the map recovers FG without
+            // needing an Alt-Tab cycle.
+            let ready_to_rearm = held(&LAST_RETRY).is_some_and(|t| t.elapsed() >= SL_RETRY_COOLDOWN);
+            if ready_to_rearm {
+                STUCK.store(0, Relaxed);
+                TRIES.store(0, Relaxed);
+                *held(&LAST_RETRY) = Some(Instant::now());
+                *earlier = None;
+                crate::streamline::dlssg_rearm(count);
+                tracing::info!(
+                    generated_each = count,
+                    status = format_args!("{status:#x}"),
+                    "DLSS frame generation: cooldown elapsed after stuck retries; re-armed DLSS-G"
                 );
             }
         }

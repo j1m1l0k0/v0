@@ -14294,6 +14294,16 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
+        // Issue #96: if the HWND was destroyed externally (screensaver / session change / forced
+        // WM_CLOSE), stop cleanly instead of running indefinitely as a headless zombie process.
+        if !p.hwnd.0.is_null() {
+            // SAFETY: Win32 IsWindow accepts any HWND value safely.
+            let alive = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(p.hwnd)).as_bool() };
+            if !alive {
+                tracing::error!(hwnd = ?p.hwnd, "present: game window handle is no longer valid; exiting");
+                std::process::exit(1);
+            }
+        }
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
