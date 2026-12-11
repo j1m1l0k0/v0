@@ -17,6 +17,7 @@ pub use cache::{
     Cache, CacheKey, VfsCacheStats, VfsShaderCache, cache_key, entry_is_valid,
     entry_is_valid_with_override,
 };
+pub use larp_shader::{ShaderFeatures, compute_compiler_stamp, compute_compiler_stamp_with_override};
 
 /// A deterministic transformation of one input into one output.
 pub trait Converter: Send + Sync {
