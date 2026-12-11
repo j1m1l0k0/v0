@@ -2218,7 +2218,7 @@ function drawSettingsTabContent(): void {
         <h3 class="adv-section-title">${esc(t('Paths & Driver Profile'))}</h3>
         <div class="flat-rows">
           ${gameTabPathKeys.map(renderPathSettingRow).join('')}
-          <div class="setting-row">
+          ${isNvidiaGpu() ? `<div class="setting-row">
             <div class="setting-info">
               <div class="setting-label-row">
                 <span class="setting-label">NVIDIA Driver Shader Profile</span>
@@ -2228,7 +2228,7 @@ function drawSettingsTabContent(): void {
             <div class="setting-control-cell">
               <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>Apply NV Profile</span></button>
             </div>
-          </div>
+          </div>` : ''}
         </div>
       </div>`
     updateChrome()
