@@ -362,6 +362,12 @@ fn check_gpu(facts: &Facts) -> Check {
             format!("{vram}. VODKA is tuned and tested on NVIDIA only; AMD cards often crash in the shader compiler. LarpCity has a separate AMD build."),
         )
         .fix("Open LarpCity releases", false, false),
+        0x8086 => Check::new(
+            "gpu",
+            title,
+            Status::Ok,
+            format!("{vram}. Intel Arc: XeSS upscaling and XeSS Frame Generation (2x-4x) run on it. Keep Resizable BAR on in the BIOS and the driver current: Arc loses much of its speed without them."),
+        ),
         _ => Check::new("gpu", title, Status::Warn, format!("{vram}. VODKA is tuned and tested on NVIDIA only.")),
     }
 }
@@ -915,6 +921,20 @@ mod tests {
         assert_eq!(nvidia_version(umd), (572, 16));
         // 32.0.16.2147 → 621.47
         assert_eq!(nvidia_version((32u64 << 48) | (16 << 16) | 2147), (621, 47));
+    }
+
+    #[test]
+    fn intel_arc_is_named_as_supported() {
+        let arc = Facts { gpu: "Intel(R) Arc(TM) A770 Graphics".to_owned(), vendor: 0x8086, vram_gb: 16.0, ..Facts::default() };
+        let check = check_gpu(&arc);
+        assert_eq!(check.status, Status::Ok);
+        assert!(check.detail.contains("16 GB VRAM"), "{}", check.detail);
+        assert!(check.detail.contains("XeSS"), "{}", check.detail);
+        assert!(check.detail.contains("Resizable BAR"), "{}", check.detail);
+        let nvidia = Facts { gpu: "NVIDIA GeForce RTX 4070".to_owned(), vendor: 0x10de, vram_gb: 12.0, ..Facts::default() };
+        assert_eq!(check_gpu(&nvidia).status, Status::Ok);
+        let amd = Facts { gpu: "AMD Radeon RX 6700 XT".to_owned(), vendor: 0x1002, vram_gb: 12.0, ..Facts::default() };
+        assert_eq!(check_gpu(&amd).status, Status::Warn);
     }
 
     #[test]
