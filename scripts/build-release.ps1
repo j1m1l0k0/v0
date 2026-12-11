@@ -241,10 +241,10 @@ $copies = [ordered]@{
     'LICENSE' = 'LICENSE'
     'README.md' = 'README.md'
     'CHANGELOG.md' = 'CHANGELOG.md'
-    'scripts\get-runtimes.ps1' = 'scripts\get-runtimes.ps1'
-    'licenses\D3D12MA-LICENSE.txt' = 'crates\larp-gpu\d3d12ma\LICENSE.txt'
-    'licenses\D3D12MA-NOTICES.txt' = 'crates\larp-gpu\d3d12ma\NOTICES.txt'
-    'licenses\VI-Ultrawide-CREDITS.txt' = 'crates\larp-ultrawide\CREDITS.txt'
+    'scripts/get-runtimes.ps1' = 'scripts\get-runtimes.ps1'
+    'licenses/D3D12MA-LICENSE.txt' = 'crates\larp-gpu\d3d12ma\LICENSE.txt'
+    'licenses/D3D12MA-NOTICES.txt' = 'crates\larp-gpu\d3d12ma\NOTICES.txt'
+    'licenses/VI-Ultrawide-CREDITS.txt' = 'crates\larp-ultrawide\CREDITS.txt'
 }
 
 # A release folder where someone installed runtimes or copied personal data is in use.
@@ -285,18 +285,27 @@ try {
         Copy-Item -LiteralPath $shader.FullName -Destination (Join-Path $payload 'shader-replace')
     }
 
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
-    [IO.Compression.ZipFile]::CreateFromDirectory($payload, $zip, [IO.Compression.CompressionLevel]::Optimal, $false)
+    $entryNames = @('vodka.exe', 'vodka-launcher.exe') + @($copies.Keys) +
+        @($shaderFiles | ForEach-Object { "shader-replace/$($_.Name)" })
+    $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($entryName in $entryNames) {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $archive, (Join-Path $payload $entryName), $entryName, [IO.Compression.CompressionLevel]::Optimal)
+        }
+    } finally {
+        $archive.Dispose()
+    }
 
     # Check what was zipped, not only what was built: every file present, both programs this build.
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
         $entries = @{}
-        foreach ($entry in $archive.Entries) { $entries[$entry.FullName.Replace('\', '/')] = $entry }
-        $expected = @('vodka.exe', 'vodka-launcher.exe') + @($copies.Keys | ForEach-Object { $_.Replace('\', '/') }) +
-            @($shaderFiles | ForEach-Object { "shader-replace/$($_.Name)" })
-        $missing = @($expected | Where-Object { -not $entries.ContainsKey($_) })
+        foreach ($entry in $archive.Entries) { $entries[$entry.FullName] = $entry }
+        $missing = @($entryNames | Where-Object { -not $entries.ContainsKey($_) })
         if ($missing) { throw "The zip is missing: $($missing -join ', ')." }
         foreach ($name in @('vodka.exe', 'vodka-launcher.exe')) {
             $memory = New-Object IO.MemoryStream

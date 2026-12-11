@@ -1205,6 +1205,14 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
     pub first_person: Option<FirstPerson>,
+    /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03; via larpcity/larp #3362):
+    /// the jump to where the title turns the last frame's camera towards
+    /// this one when the turn between them is above a rate (~330 deg/s)
+    /// times the frame's time. Motion vectors are derived from that clamped
+    /// camera, so fast turns produce far too short motion vectors and cause
+    /// upscaler/FG ghosting and character breakup. NOPed so fast turns keep
+    /// accurate motion vectors.
+    pub turn_limit: Option<Load>,
     pub weather: Option<Weather>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
@@ -1908,6 +1916,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    // ja +326h becomes nops (fast mouse turns keep full motion vectors).
+    turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
     weather: Some(Weather {
         // `mov r8b, 1` -> `mov r8b, bl` inside SET_WEATHER_TYPE (honors bPersist=0 on overtime transitions).
         overtime_persist_patch: Load {
@@ -2287,5 +2297,22 @@ mod tests {
             assert!(bytes[bytes.len() - 1] < 0x80, "a jump forward, over the block");
             assert_eq!(rva + bytes.len() - 2, jump);
         }
+    }
+
+    /// The turn limit is one `ja rel32` made nops of the same length: the way
+    /// of a slow turn, with nothing else in the function moved.
+    #[test]
+    fn the_turn_limit_is_a_ja_made_nops_of_its_length() {
+        for h in HOOKS {
+            let Some(l) = h.turn_limit else { continue };
+            assert_eq!(l.old.len(), l.new.len());
+            assert_eq!(l.old[..2], [0x0F, 0x87], "a ja rel32");
+            assert!(l.new.iter().all(|&b| b == 0x90));
+        }
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.turn_limit)
+            .expect("1.0.2.1 turn_limit entry");
+        assert_eq!(l.rva, 0x87_52D4);
+        assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
     }
 }

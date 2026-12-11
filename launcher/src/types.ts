@@ -36,6 +36,7 @@ export interface LaunchOptions {
   ultrawide: boolean
   allowTearing: boolean
   vsync: boolean
+  asyncCompute: boolean
   weatherFix: boolean
   dsTriggers: boolean
   dsTriggerStrength: string

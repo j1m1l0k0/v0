@@ -436,6 +436,10 @@ fn available_dlss() -> Result<u32, String> {
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
+    // The MFG Unlocker generates up to 4x whatever Streamline reports (#198).
+    if crate::streamline::mfg_unlocker_loaded() {
+        return Ok(MOST_GENERATED);
+    }
     // One until Streamline says more ([`DLSS_MOST`]).
     Ok(crate::streamline::dlssg_state().map_or(1, |(_, _, most)| most.clamp(1, MOST_GENERATED)))
 }
@@ -1816,7 +1820,8 @@ fn streamline_frame(
     // does: on, asked for 2 or more, yet showing one frame a present for
     // SL_STUCK_AFTER presents in a row, it is switched off (on again at the
     // next frame), at most SL_STUCK_TRIES times until it shows more again.
-    if let Some((status, presented, most)) = crate::streamline::dlssg_state() {
+    let state = crate::streamline::dlssg_state();
+    let (status, presented) = if let Some((status, presented, most)) = state {
         // The panel's shown rate (F9) counts only the frames Streamline actually
         // generated. Allow a brief post-rearm grace window (5 presents) so
         // Alt-Tab recovery does not flicker to 1x, but never fabricate generated
@@ -1842,54 +1847,6 @@ fn streamline_frame(
                  2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 GetCurrentBackBufferIndex not called)"
             );
         }
-        static STUCK: AtomicU32 = AtomicU32::new(0);
-        static TRIES: AtomicU32 = AtomicU32::new(0);
-        static LAST_RETRY: Mutex<Option<Instant>> = Mutex::new(None);
-        const SL_STUCK_AFTER: u32 = 90;
-        const SL_STUCK_TRIES: u32 = 3;
-        const SL_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
-        if focus_regained || presented >= 2 {
-            STUCK.store(0, Relaxed);
-            TRIES.store(0, Relaxed);
-            *held(&LAST_RETRY) = None;
-        } else if !focused {
-            // While Alt-Tabbed / unfocused, DWM pauses DLSS-G frame pacing;
-            // never burn retry attempts while unfocused.
-            STUCK.store(0, Relaxed);
-        } else if TRIES.load(Relaxed) < SL_STUCK_TRIES {
-            let stuck = STUCK.fetch_add(1, Relaxed) + 1;
-            if stuck >= SL_STUCK_AFTER {
-                STUCK.store(0, Relaxed);
-                let tries = TRIES.fetch_add(1, Relaxed) + 1;
-                *held(&LAST_RETRY) = Some(Instant::now());
-                crate::streamline::dlssg(false, count);
-                tracing::warn!(
-                    presents = SL_STUCK_AFTER,
-                    tries,
-                    status = format_args!("{status:#x}"),
-                    "DLSS frame generation: showed one frame a present that long; switched off to be \
-                     switched on again"
-                );
-            }
-        } else {
-            // Issue #67: 30-fps pause/map screens can exhaust SL_STUCK_TRIES while the window stays
-            // focused. After a cooldown, re-arm automatically so leaving the map recovers FG without
-            // needing an Alt-Tab cycle.
-            let ready_to_rearm = held(&LAST_RETRY).is_some_and(|t| t.elapsed() >= SL_RETRY_COOLDOWN);
-            if ready_to_rearm {
-                STUCK.store(0, Relaxed);
-                TRIES.store(0, Relaxed);
-                *held(&LAST_RETRY) = Some(Instant::now());
-                REARM_GRACE.store(POST_REARM_GRACE, Relaxed);
-                *earlier = None;
-                let _ = crate::streamline::dlssg_rearm(active_count);
-                tracing::info!(
-                    generated_each = active_count,
-                    status = format_args!("{status:#x}"),
-                    "DLSS frame generation: cooldown elapsed after stuck retries; re-armed DLSS-G"
-                );
-            }
-        }
         static LAST: Mutex<Option<Instant>> = Mutex::new(None);
         let mut last = held(&LAST);
         if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
@@ -1901,6 +1858,68 @@ fn streamline_frame(
                 hudless = hudless.is_some(),
                 "DLSS frame generation: running"
             );
+        }
+        (status, presented)
+    } else {
+        // Issue #205: persistent slDLSSGGetState failures must still feed stuck-FG recovery
+        // rather than silently bypassing it.
+        (u32::MAX, 1)
+    };
+    static STUCK: AtomicU32 = AtomicU32::new(0);
+    static TRIES: AtomicU32 = AtomicU32::new(0);
+    static LAST_RETRY: Mutex<Option<Instant>> = Mutex::new(None);
+    const SL_STUCK_AFTER: u32 = 90;
+    const SL_STUCK_TRIES: u32 = 3;
+    const SL_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
+    if focus_regained || presented >= 2 {
+        STUCK.store(0, Relaxed);
+        TRIES.store(0, Relaxed);
+        *held(&LAST_RETRY) = None;
+    } else if !focused {
+        // While Alt-Tabbed / unfocused, DWM pauses DLSS-G frame pacing;
+        // never burn retry attempts while unfocused.
+        STUCK.store(0, Relaxed);
+    } else if TRIES.load(Relaxed) < SL_STUCK_TRIES {
+        let stuck = STUCK.fetch_add(1, Relaxed) + 1;
+        if stuck >= SL_STUCK_AFTER {
+            STUCK.store(0, Relaxed);
+            let tries = TRIES.fetch_add(1, Relaxed) + 1;
+            *held(&LAST_RETRY) = Some(Instant::now());
+            let _ = crate::streamline::dlssg(false, count);
+            tracing::warn!(
+                presents = SL_STUCK_AFTER,
+                tries,
+                state_ok = state.is_some(),
+                status = format_args!("{status:#x}"),
+                "DLSS frame generation: showed one frame a present that long; switched off to be \
+                 switched on again"
+            );
+        }
+    } else {
+        // Issue #67 / #205: 30-fps pause/map screens or transient SDK errors can exhaust
+        // SL_STUCK_TRIES while the window stays focused. After a cooldown, re-arm automatically
+        // so gameplay recovers FG without needing an Alt-Tab cycle.
+        let ready_to_rearm = held(&LAST_RETRY).is_some_and(|t| t.elapsed() >= SL_RETRY_COOLDOWN);
+        if ready_to_rearm {
+            STUCK.store(0, Relaxed);
+            TRIES.store(0, Relaxed);
+            *held(&LAST_RETRY) = Some(Instant::now());
+            REARM_GRACE.store(POST_REARM_GRACE, Relaxed);
+            *earlier = None;
+            match crate::streamline::dlssg_rearm(active_count) {
+                Some(rearmed) => tracing::info!(
+                    generated_each = rearmed,
+                    state_ok = state.is_some(),
+                    status = format_args!("{status:#x}"),
+                    "DLSS frame generation: cooldown elapsed after stuck retries; re-armed DLSS-G"
+                ),
+                None => tracing::warn!(
+                    requested = active_count,
+                    state_ok = state.is_some(),
+                    status = format_args!("{status:#x}"),
+                    "DLSS frame generation: cooldown re-arm failed; Streamline refused slDLSSGSetOptions"
+                ),
+            }
         }
     }
     false

@@ -256,6 +256,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_ULTRAWIDE",
     "LARP_NO_TEARING",
     "LARP_VSYNC",
+    "LARP_ASYNC_COMPUTE",
     "LARP_WEATHER_FIX",
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
@@ -459,6 +460,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if launch.vsync {
         child.env("LARP_VSYNC", "1");
+    }
+    if !launch.async_compute {
+        child.env("LARP_ASYNC_COMPUTE", "0");
     }
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");
