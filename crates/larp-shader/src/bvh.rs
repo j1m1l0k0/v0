@@ -66,6 +66,14 @@
 //! (the lowering: a hit in both triangles of the edge) or for kinds 6 and 7
 //! (the lowering: a triangle miss; the title's programs do not read it).
 
+use crate::{ShaderFeatures, note_feature};
+
+/// Translation version of this module ([`ShaderFeatures::BVH_RAYTRACING`]):
+/// bump it whenever a change here changes the node bits or results the
+/// lowering emits, so [`crate::compute_compiler_stamp`] stops matching
+/// translations kept under the old version.
+pub const MOD_VERSION_HASH: u64 = 0xa54f_f53a_5f1d_36f1;
+
 /// The result dword for a box the ray misses, or a child that is not there.
 pub const NONE: u32 = 0xffff_ffff;
 
@@ -86,6 +94,7 @@ pub const DESCRIPTOR_TYPE: u32 = 8;
 /// (as the public descriptions of the format give it: 0x210, 0x231, 0x432,
 /// 0x042).
 pub fn vertex_map(k: u32) -> u32 {
+    note_feature(ShaderFeatures::BVH_RAYTRACING);
     let v = TRIANGLE_VERTICES[(k & 3) as usize];
     v[0] | v[1] << 4 | v[2] << 8
 }
