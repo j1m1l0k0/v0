@@ -307,6 +307,134 @@ impl VfsShaderCache {
         self.read_entry(key, &entry)
     }
 
+    /// [`Self::get`] into a caller-owned buffer.
+    ///
+    /// On a hit `out` holds exactly the bytes [`Self::get`] would return and
+    /// keeps its allocation for the next lookup; on a miss it is cleared (but
+    /// its capacity is kept). Counters are the same as [`Self::get`]'s.
+    ///
+    /// There is no separate hit flag: a hit is the only case that can leave
+    /// `out` non-empty.
+    pub fn get_into(
+        &self,
+        key: u64,
+        features: ShaderFeatures,
+        out: &mut Vec<u8>,
+    ) -> std::result::Result<(), VfsError> {
+        self.lookup_into(key, features, None, out)?;
+        Ok(())
+    }
+
+    /// Shared body of [`Self::get_into`] and the exact-stamp variant used by
+    /// [`Self::get_with_stamp`]'s tests: validates the pending or mapped entry,
+    /// then decompresses it into `out`.
+    ///
+    /// `stamp` selects the validation policy: `None` validates against this
+    /// build ([`entry_is_valid`]), `Some(stamp)` additionally requires the
+    /// stored stamp to equal it. Returns whether `out` holds a payload; on a
+    /// miss it clears `out` and counts one.
+    fn lookup_into(
+        &self,
+        key: u64,
+        features: ShaderFeatures,
+        stamp: Option<u64>,
+        out: &mut Vec<u8>,
+    ) -> std::result::Result<bool, VfsError> {
+        self.refresh_if_vacuumed()?;
+        let mask = features.bits();
+        if let Some(pending) = self.pending.get(&key) {
+            let eligible = match stamp {
+                None => {
+                    let used = ShaderFeatures::from_bits_retain(pending.feature_mask);
+                    features.contains(used)
+                        && pending.compiler_stamp == compute_compiler_stamp(used)
+                }
+                Some(stamp) => pending.feature_mask == mask && pending.compiler_stamp == stamp,
+            };
+            if eligible {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                out.clear();
+                out.extend_from_slice(&pending.payload);
+                return Ok(true);
+            }
+        }
+        let entry = match self.entries.get(&key) {
+            Some(entry) => *entry,
+            None => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                out.clear();
+                return Ok(false);
+            }
+        };
+        let valid = match stamp {
+            None => entry_is_valid(&entry, features),
+            Some(stamp) => entry.compiler_stamp == stamp && entry_is_valid(&entry, features),
+        };
+        if !valid {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            out.clear();
+            return Ok(false);
+        }
+        self.read_entry_into(key, &entry, out)
+    }
+
+    /// [`Self::read_entry`] decompressing into `out` instead of a fresh `Vec`.
+    ///
+    /// Returns whether a payload was written. When the mapping disappeared
+    /// between validation and this read it counts a miss instead.
+    fn read_entry_into(
+        &self,
+        key: u64,
+        entry: &PakEntry,
+        out: &mut Vec<u8>,
+    ) -> std::result::Result<bool, VfsError> {
+        out.clear();
+        let guard = self.map.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(map) = guard.as_ref() else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        };
+        let stored = pak_format::entry_payload(map, entry)?;
+        match entry.compression {
+            COMPRESSION_NONE => out.extend_from_slice(stored),
+            COMPRESSION_LZ4 => {
+                // Same prefix `decompress_size_prepended` reads: u32 LE with
+                // the uncompressed size, then the LZ4 block.
+                let (size, compressed) = match lz4_flex::block::uncompressed_size(stored) {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
+                        return Err(VfsError::CorruptEntry {
+                            key,
+                            reason: e.to_string(),
+                        });
+                    }
+                };
+                out.resize(size, 0);
+                match lz4_flex::decompress_into(compressed, out) {
+                    // `decompress_size_prepended` truncates to the bytes it
+                    // actually wrote; a valid block may write fewer than the
+                    // declared size.
+                    Ok(written) => out.truncate(written),
+                    Err(e) => {
+                        out.clear();
+                        return Err(VfsError::CorruptEntry {
+                            key,
+                            reason: e.to_string(),
+                        });
+                    }
+                }
+            }
+            other => {
+                return Err(VfsError::CorruptEntry {
+                    key,
+                    reason: format!("unknown compression {other}"),
+                });
+            }
+        }
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
     /// Copies and decompresses the payload of a validated `entry`.
     fn read_entry(&self, key: u64, entry: &PakEntry) -> std::result::Result<Option<Vec<u8>>, VfsError> {
         let guard = self.map.read().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -590,5 +718,60 @@ mod vfs_cache_tests {
         assert_ne!(base, cache_key(1, 4, 3));
         assert_ne!(base, cache_key(1, 2, 4));
         assert_eq!(base, cache_key(1, 2, 3));
+    }
+
+    #[test]
+    fn get_into_matches_get_reuses_the_buffer_and_clears_on_miss() {
+        let dir = TempDir::new();
+        let cache = VfsShaderCache::open(dir.pak()).unwrap();
+        let payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        cache.insert(1, features(), payload).unwrap();
+        cache.insert(2, features(), b"two".to_vec()).unwrap();
+
+        // Pending entry: the same bytes as `get`.
+        let expected = cache.get(1, features()).unwrap().unwrap();
+        let mut out = Vec::new();
+        cache.get_into(1, features(), &mut out).unwrap();
+        assert_eq!(out, expected);
+
+        cache.flush().unwrap();
+
+        // Mapped entry: still the same bytes, into the same allocation.
+        let expected = cache.get(1, features()).unwrap().unwrap();
+        let capacity = out.capacity();
+        let pointer = out.as_ptr();
+        cache.get_into(1, features(), &mut out).unwrap();
+        assert_eq!(out, expected);
+        assert_eq!(out.capacity(), capacity, "a hit must reuse the buffer");
+        assert_eq!(out.as_ptr(), pointer, "a hit must not reallocate the buffer");
+
+        // A miss clears the buffer but keeps its allocation for the next hit.
+        cache.get_into(99, features(), &mut out).unwrap();
+        assert!(out.is_empty(), "a miss must clear the output");
+        assert_eq!(out.capacity(), capacity, "a miss must not drop the buffer");
+    }
+
+    #[test]
+    fn lookup_into_with_a_stamp_matches_get_with_stamp() {
+        let dir = TempDir::new();
+        let cache = VfsShaderCache::open(dir.pak()).unwrap();
+        let gfx = features();
+        let stamp = compute_compiler_stamp(gfx);
+        cache
+            .insert_with_stamp(10, gfx, stamp, b"gfx".to_vec())
+            .unwrap();
+        cache.flush().unwrap();
+
+        let mut out = Vec::new();
+        assert!(cache.lookup_into(10, gfx, Some(stamp), &mut out).unwrap());
+        assert_eq!(
+            out,
+            cache.get_with_stamp(10, gfx, stamp).unwrap().unwrap()
+        );
+
+        out.extend_from_slice(b"stale");
+        assert!(!cache.lookup_into(10, gfx, Some(stamp ^ 1), &mut out).unwrap());
+        assert!(out.is_empty());
+        assert_eq!(cache.get_with_stamp(10, gfx, stamp ^ 1).unwrap(), None);
     }
 }
