@@ -138,6 +138,8 @@ struct Facts {
     vram_gb: f64,
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
     nvidia_driver: Option<(u32, u32)>,
+    /// Intel's Arc driver version (e.g. 101.6078), from the user-mode driver version.
+    intel_driver: Option<(u32, u32)>,
     /// Hardware (non-software) adapters.
     adapters: usize,
     ram_gb: f64,
@@ -181,9 +183,13 @@ fn facts() -> Facts {
                 facts.gpu = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
                 facts.vendor = desc.VendorId;
                 facts.vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
-                if desc.VendorId == 0x10de {
+                if matches!(desc.VendorId, 0x10de | 0x8086) {
                     if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
-                        facts.nvidia_driver = Some(nvidia_version(umd as u64));
+                        if desc.VendorId == 0x10de {
+                            facts.nvidia_driver = Some(nvidia_version(umd as u64));
+                        } else {
+                            facts.intel_driver = intel_version(umd as u64);
+                        }
                     }
                 }
             }
@@ -208,6 +214,14 @@ fn nvidia_version(umd: u64) -> (u32, u32) {
     let d = (umd & 0xffff) as u32;
     let joined = (c % 10) * 10000 + d;
     (joined / 100, joined % 100)
+}
+
+/// Intel's version from the user-mode driver version `a.b.c.d` (e.g.
+/// 32.0.101.6078 → 101.6078): the two fields the Arc driver is named by.
+/// `None` when the driver reports nothing.
+fn intel_version(umd: u64) -> Option<(u32, u32)> {
+    let version = (((umd >> 16) & 0xffff) as u32, (umd & 0xffff) as u32);
+    (version != (0, 0)).then_some(version)
 }
 
 /// The oldest NVIDIA driver the Setup tab is happy with.
@@ -387,6 +401,16 @@ fn check_driver(facts: &Facts) -> Option<Check> {
         )
         .fix("Get the latest driver", false, false)
     })
+}
+
+fn check_intel_driver(facts: &Facts) -> Option<Check> {
+    let (major, minor) = facts.intel_driver?;
+    Some(Check::new(
+        "driver-intel",
+        "Intel Arc driver",
+        Status::Ok,
+        format!("Version {major}.{minor}. Keep it current: Arc's driver moves fast, and D3D12 fixes land in it."),
+    ))
 }
 
 fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
@@ -679,6 +703,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     let exe = &config.paths.larp_exe;
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));
+    checks.extend(check_intel_driver(&facts));
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile(&facts));
     checks.extend(check_nvprofile(&facts, exe, root));
@@ -912,6 +937,13 @@ mod tests {
         assert_eq!(dword("0x2"), Some(2));
         let text = "    F:\\Games\\vodka.exe    REG_SZ    GpuPreference=2;\r\n";
         assert_eq!(parse_reg_value(text, "F:\\Games\\vodka.exe").as_deref(), Some("GpuPreference=2;"));
+    }
+
+    #[test]
+    fn intel_versions_come_from_the_umd_version() {
+        // 32.0.101.6078
+        assert_eq!(intel_version((32u64 << 48) | (101 << 16) | 6078), Some((101, 6078)));
+        assert_eq!(intel_version(0), None);
     }
 
     #[test]

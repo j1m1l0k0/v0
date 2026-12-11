@@ -5,6 +5,8 @@ use serde::Serialize;
 pub struct Hardware {
     pub gpu: Option<String>,
     vram_bytes: Option<usize>,
+    /// The adapter's PCI vendor id (0x10de NVIDIA, 0x1002 AMD, 0x8086 Intel).
+    pub vendor: Option<u32>,
     logical_cores: usize,
     os: String,
 }
@@ -72,6 +74,7 @@ pub fn detect() -> Hardware {
                 .to_owned()
         }),
         vram_bytes: adapter.map(|desc| desc.DedicatedVideoMemory),
+        vendor: adapter.map(|desc| desc.VendorId),
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os,
     }
@@ -82,6 +85,7 @@ pub fn detect() -> Hardware {
     Hardware {
         gpu: None,
         vram_bytes: None,
+        vendor: None,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os: std::env::consts::OS.to_owned(),
     }

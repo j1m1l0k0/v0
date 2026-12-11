@@ -250,6 +250,8 @@ function isNvidiaGpu(): boolean {
 }
 
 function isIntelGpu(): boolean {
+  // The adapter's vendor id when the backend knows it; else the name.
+  if (hardware?.vendor != null) return hardware.vendor === 0x8086
   return Boolean(hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu))
 }
 

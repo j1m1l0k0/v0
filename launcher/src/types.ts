@@ -118,6 +118,7 @@ export interface UpdateProgress {
 export interface Hardware {
   gpu: string | null
   vramBytes: number | null
+  vendor: number | null
   logicalCores: number
   os: string
 }
