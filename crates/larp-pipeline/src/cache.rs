@@ -112,25 +112,20 @@ pub struct VfsCacheStats {
 /// One payload queued for the writer, readable before it reaches the file.
 #[derive(Clone, Debug)]
 struct PendingEntry {
-    feature_mask: u64,
-    compiler_stamp: u64,
+    /// The entry's opaque metadata: `[feature_mask, compiler_stamp]` of the
+    /// shader cache, `[0, 0]` for other stores.
+    meta: [u64; 2],
     payload: Vec<u8>,
 }
 
-/// Thread-safe shader cache on top of the `.pak` virtual file system.
+/// The shared `.pak` machinery: an append-only file of payloads with a
+/// memory-mapped table of contents, a background writer and a map of the
+/// payloads that are queued but not yet published.
 ///
-/// The table of contents is mapped with [`memmap2::Mmap`] (zero-copy entry
-/// reads) and mirrored into a [`DashMap`] for concurrent lookups, while one
-/// background [`VfsWriter`] thread appends translations and compacts the
-/// file when dead space grows.
-///
-/// Keys are content keys combined with the translator's identity
-/// ([`VfsShaderCache::cache_key`]), and every entry carries the
-/// [`ShaderFeatures`] mask its translation used plus the compiler stamp of
-/// that mask. A lookup validates the stored entry against the features this
-/// build supports: a change to one module's version only invalidates the
-/// shaders whose mask contains that module.
-pub struct VfsShaderCache {
+/// Payloads are stored under `u64` keys with two opaque `u64` metadata slots
+/// per entry: [`VfsShaderCache`] keeps its feature mask and compiler stamp
+/// there; the pipeline blob cache ignores them.
+pub struct VfsStore {
     path: PathBuf,
     writer: VfsWriter,
     /// The current mapping of the `.pak`, replaced after every vacuum.
@@ -146,6 +141,12 @@ pub struct VfsShaderCache {
     hits: AtomicU64,
     misses: AtomicU64,
     inserts: AtomicU64,
+}
+
+/// Shader translations in a [`VfsStore`], served only when the stored feature
+/// mask is supported and its compiler stamp is still current.
+pub struct VfsShaderCache {
+    store: VfsStore,
 }
 
 /// The key of one cached translation: the shader's content hash, the
@@ -193,13 +194,13 @@ pub fn entry_is_valid_with_override(
         && entry.compiler_stamp == compute_compiler_stamp_with_override(used, override_hash)
 }
 
-impl VfsShaderCache {
-    /// Opens (creating) the shader cache at `path` and maps what is there.
+impl VfsStore {
+    /// Opens (creating) the `.pak` at `path` and maps what is there.
     pub fn open(path: impl Into<PathBuf>) -> std::result::Result<Self, VfsError> {
         let path = path.into();
         let writer = VfsWriter::open(&path)?;
         let generation = AtomicU64::new(writer.generation());
-        let cache = VfsShaderCache {
+        let cache = VfsStore {
             path,
             writer,
             map: RwLock::new(None),
@@ -215,12 +216,7 @@ impl VfsShaderCache {
         Ok(cache)
     }
 
-    /// [`cache_key`] of a translation.
-    pub fn cache_key(container_hash: u64, translator_identity: u64, postfx_strips: u64) -> u64 {
-        cache_key(container_hash, translator_identity, postfx_strips)
-    }
-
-    /// The `.pak` this cache reads and writes.
+    /// The `.pak` this store reads and writes.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -230,7 +226,7 @@ impl VfsShaderCache {
         self.generation.load(Ordering::Acquire)
     }
 
-    /// A snapshot of the cache counters.
+    /// A snapshot of the store counters.
     pub fn stats(&self) -> VfsCacheStats {
         VfsCacheStats {
             hits: self.hits.load(Ordering::Relaxed),
@@ -242,150 +238,39 @@ impl VfsShaderCache {
         }
     }
 
-    /// Looks `key` up for a shader that this build may translate with
-    /// `features`: the stored entry is validated against the build
-    /// ([`entry_is_valid`]), so a shader that used fewer modules stays a hit.
-    /// Without a known future mask this is the production lookup.
-    pub fn get(
-        &self,
-        key: u64,
-        features: ShaderFeatures,
-    ) -> std::result::Result<Option<Vec<u8>>, VfsError> {
-        self.refresh_if_vacuumed()?;
-        if let Some(pending) = self.pending.get(&key) {
-            let used = ShaderFeatures::from_bits_retain(pending.feature_mask);
-            if features.contains(used) && pending.compiler_stamp == compute_compiler_stamp(used) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(Some(pending.payload.clone()));
-            }
-        }
-        let entry = match self.entries.get(&key) {
-            Some(entry) => *entry,
-            None => {
-                self.misses.fetch_add(1, Ordering::Relaxed);
-                return Ok(None);
-            }
-        };
-        if !entry_is_valid(&entry, features) {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return Ok(None);
-        }
-        self.read_entry(key, &entry)
+    /// Whether `key` is queued or in the mapped table of contents (without
+    /// checking that its payload reads back).
+    pub fn contains(&self, key: u64) -> bool {
+        self.pending.contains_key(&key) || self.entries.contains_key(&key)
     }
 
-    /// [`Self::get`] with the stamp `larp_shader::translate_instrumented`
-    /// returned beside the feature mask: granular invalidation without
-    /// recomputing anything.
-    ///
-    /// A hit requires the stored entry to be valid for this build ([`Self::get`])
-    /// *and* the caller's `compiler_stamp` to match the stored one: a caller
-    /// that knows a module changed (QA, or a build with an override) misses
-    /// even if the entry would validate on its own.
-    pub fn get_with_stamp(
-        &self,
-        key: u64,
-        features: ShaderFeatures,
-        compiler_stamp: u64,
-    ) -> std::result::Result<Option<Vec<u8>>, VfsError> {
-        self.refresh_if_vacuumed()?;
-        let mask = features.bits();
-        if let Some(pending) = self.pending.get(&key)
-            && pending.feature_mask == mask
-            && pending.compiler_stamp == compiler_stamp
-        {
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(Some(pending.payload.clone()));
-        }
-        let entry = match self.entries.get(&key) {
-            Some(entry) => *entry,
-            None => {
-                self.misses.fetch_add(1, Ordering::Relaxed);
-                return Ok(None);
-            }
-        };
-        if entry.compiler_stamp != compiler_stamp || !entry_is_valid(&entry, features) {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return Ok(None);
-        }
-        self.read_entry(key, &entry)
+    /// The queued payload of `key` and its metadata, if it was not published yet.
+    pub fn pending(&self, key: u64) -> Option<([u64; 2], Vec<u8>)> {
+        self.pending.get(&key).map(|p| (p.meta, p.payload.clone()))
     }
 
-    /// [`Self::get`] into a caller-owned buffer.
-    ///
-    /// On a hit `out` holds exactly the bytes [`Self::get`] would return and
-    /// keeps its allocation for the next lookup; on a miss it is cleared (but
-    /// its capacity is kept). Counters are the same as [`Self::get`]'s.
-    ///
-    /// There is no separate hit flag: a hit is the only case that can leave
-    /// `out` non-empty.
-    pub fn get_into(
-        &self,
-        key: u64,
-        features: ShaderFeatures,
-        out: &mut Vec<u8>,
-    ) -> std::result::Result<(), VfsError> {
-        self.lookup_into(key, features, None, out)?;
-        Ok(())
+    /// The mapped table-of-contents record of `key`.
+    pub fn entry(&self, key: u64) -> Option<PakEntry> {
+        self.entries.get(&key).map(|entry| *entry)
     }
 
-    /// Shared body of [`Self::get_into`] and the exact-stamp variant used by
-    /// [`Self::get_with_stamp`]'s tests: validates the pending or mapped entry,
-    /// then decompresses it into `out`.
+    /// Copies and decompresses the payload of `entry` (a record of `key`).
     ///
-    /// `stamp` selects the validation policy: `None` validates against this
-    /// build ([`entry_is_valid`]), `Some(stamp)` additionally requires the
-    /// stored stamp to equal it. Returns whether `out` holds a payload; on a
-    /// miss it clears `out` and counts one.
-    fn lookup_into(
-        &self,
-        key: u64,
-        features: ShaderFeatures,
-        stamp: Option<u64>,
-        out: &mut Vec<u8>,
-    ) -> std::result::Result<bool, VfsError> {
-        self.refresh_if_vacuumed()?;
-        let mask = features.bits();
-        if let Some(pending) = self.pending.get(&key) {
-            let eligible = match stamp {
-                None => {
-                    let used = ShaderFeatures::from_bits_retain(pending.feature_mask);
-                    features.contains(used)
-                        && pending.compiler_stamp == compute_compiler_stamp(used)
-                }
-                Some(stamp) => pending.feature_mask == mask && pending.compiler_stamp == stamp,
-            };
-            if eligible {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                out.clear();
-                out.extend_from_slice(&pending.payload);
-                return Ok(true);
-            }
+    /// `None` when the mapping changed between the lookup and this read: the
+    /// entry belongs to an older table of contents.
+    pub fn read(&self, key: u64, entry: &PakEntry) -> std::result::Result<Option<Vec<u8>>, VfsError> {
+        let mut out = Vec::new();
+        if self.read_into(key, entry, &mut out)? {
+            Ok(Some(out))
+        } else {
+            Ok(None)
         }
-        let entry = match self.entries.get(&key) {
-            Some(entry) => *entry,
-            None => {
-                self.misses.fetch_add(1, Ordering::Relaxed);
-                out.clear();
-                return Ok(false);
-            }
-        };
-        let valid = match stamp {
-            None => entry_is_valid(&entry, features),
-            Some(stamp) => entry.compiler_stamp == stamp && entry_is_valid(&entry, features),
-        };
-        if !valid {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            out.clear();
-            return Ok(false);
-        }
-        self.read_entry_into(key, &entry, out)
     }
 
-    /// [`Self::read_entry`] decompressing into `out` instead of a fresh `Vec`.
+    /// [`Self::read`] decompressing into `out`, which keeps its allocation.
     ///
-    /// Returns whether a payload was written. When the mapping disappeared
-    /// between validation and this read it counts a miss instead.
-    fn read_entry_into(
+    /// Returns whether a payload was written.
+    pub fn read_into(
         &self,
         key: u64,
         entry: &PakEntry,
@@ -394,11 +279,9 @@ impl VfsShaderCache {
         out.clear();
         let guard = self.map.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(map) = guard.as_ref() else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         };
         if !self.still_current(key, entry) {
-            self.misses.fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         }
         let stored = pak_format::entry_payload(map, entry)?;
@@ -438,74 +321,52 @@ impl VfsShaderCache {
                 });
             }
         }
-        self.hits.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
 
-    /// Copies and decompresses the payload of a validated `entry`.
-    fn read_entry(&self, key: u64, entry: &PakEntry) -> std::result::Result<Option<Vec<u8>>, VfsError> {
-        let guard = self.map.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(map) = guard.as_ref() else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return Ok(None);
-        };
-        if !self.still_current(key, entry) {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return Ok(None);
-        }
-        let stored = pak_format::entry_payload(map, entry)?;
-        let payload = match entry.compression {
-            COMPRESSION_NONE => stored.to_vec(),
-            COMPRESSION_LZ4 => lz4_flex::decompress_size_prepended(stored).map_err(|e| {
-                VfsError::CorruptEntry {
-                    key,
-                    reason: e.to_string(),
-                }
-            })?,
-            other => {
-                return Err(VfsError::CorruptEntry {
-                    key,
-                    reason: format!("unknown compression {other}"),
-                });
-            }
-        };
+    /// One hit or miss, for the store's counters (the caller decides which).
+    pub fn count_hit(&self) {
         self.hits.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(payload))
     }
 
-    /// Queues a translation; the stamp is computed from `features`.
+    /// One miss, for the store's counters.
+    pub fn count_miss(&self) {
+        self.misses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Forgets `key` in memory (a damaged or refused entry): the record stays
+    /// in the file until a later insert replaces it and a vacuum drops it.
+    pub fn forget(&self, key: u64) {
+        self.pending.remove(&key);
+        self.entries.remove(&key);
+    }
+
+    /// Remaps if a vacuum changed the file since the last mapping.
+    pub fn prepare(&self) -> std::result::Result<(), VfsError> {
+        self.refresh_if_vacuumed()
+    }
+
+    /// [`Self::get`] into a caller-owned buffer.
+    /// Queues `payload` under `key` with its metadata; the writer appends it.
     pub fn insert(
         &self,
         key: u64,
-        features: ShaderFeatures,
+        kind: u8,
+        meta: [u64; 2],
         payload: Vec<u8>,
     ) -> std::result::Result<(), VfsError> {
-        self.insert_with_stamp(key, features, compute_compiler_stamp(features), payload)
-    }
-
-    /// [`Self::insert`] with the stamp and mask `larp_shader` instrumented,
-    /// stored as they are so the lookup can compare them exactly.
-    pub fn insert_with_stamp(
-        &self,
-        key: u64,
-        features: ShaderFeatures,
-        compiler_stamp: u64,
-        payload: Vec<u8>,
-    ) -> std::result::Result<(), VfsError> {
-        let feature_mask = features.bits();
         self.pending.insert(
             key,
             PendingEntry {
-                feature_mask,
-                compiler_stamp,
+                meta,
                 payload: payload.clone(),
             },
         );
         let command = PakWrite {
             key,
-            compiler_stamp,
-            feature_mask,
-            kind: KIND_SHADER,
+            compiler_stamp: meta[1],
+            feature_mask: meta[0],
+            kind,
             payload,
         };
         if let Err(e) = self.writer.write(command) {
@@ -559,7 +420,7 @@ impl VfsShaderCache {
                     Err(PakError::BadMagic | PakError::TooShort { .. }) => {
                         tracing::warn!(
                             path = %self.path.display(),
-                            "shader cache: no intact .pak footer, starting empty"
+                            "vfs cache: no intact .pak footer, starting empty"
                         );
                         None
                     }
@@ -587,7 +448,7 @@ impl VfsShaderCache {
         }
         tracing::debug!(
             path = %self.path.display(),
-            "shader cache: the .pak kept changing, keeping the previous mapping"
+            "vfs cache: the .pak kept changing, keeping the previous mapping"
         );
         Ok(())
     }
@@ -614,8 +475,8 @@ impl VfsShaderCache {
             .iter()
             .filter(|pending| {
                 self.entries.get(pending.key()).is_some_and(|entry| {
-                    entry.feature_mask == pending.feature_mask
-                        && entry.compiler_stamp == pending.compiler_stamp
+                    entry.feature_mask == pending.meta[0]
+                        && entry.compiler_stamp == pending.meta[1]
                 })
             })
             .map(|pending| *pending.key())
@@ -651,6 +512,236 @@ impl VfsShaderCache {
         // writer's generation changes. No other process writes the cache.
         let map = unsafe { Mmap::map(&file)? };
         Ok(Some(map))
+    }
+}
+
+/// The shader cache's validation over a [`VfsStore`].
+///
+/// Keys are content keys combined with the translator's identity
+/// ([`VfsShaderCache::cache_key`]), and every entry carries the
+/// [`ShaderFeatures`] mask its translation used plus the compiler stamp of
+/// that mask. A lookup validates the stored entry against the features this
+/// build supports: a change to one module's version only invalidates the
+/// shaders whose mask contains that module.
+impl VfsShaderCache {
+    /// Opens (creating) the shader cache at `path` and maps what is there.
+    pub fn open(path: impl Into<PathBuf>) -> std::result::Result<Self, VfsError> {
+        Ok(VfsShaderCache {
+            store: VfsStore::open(path)?,
+        })
+    }
+
+    /// [`cache_key`] of a translation.
+    pub fn cache_key(container_hash: u64, translator_identity: u64, postfx_strips: u64) -> u64 {
+        cache_key(container_hash, translator_identity, postfx_strips)
+    }
+
+    /// The `.pak` this cache reads and writes.
+    pub fn path(&self) -> &Path {
+        self.store.path()
+    }
+
+    /// Generation of the mapped file: changes after every vacuum.
+    pub fn generation(&self) -> u64 {
+        self.store.generation()
+    }
+
+    /// A snapshot of the cache counters.
+    pub fn stats(&self) -> VfsCacheStats {
+        self.store.stats()
+    }
+
+    /// Looks `key` up for a shader that this build may translate with
+    /// `features`: the stored entry is validated against the build
+    /// ([`entry_is_valid`]), so a shader that used fewer modules stays a hit.
+    /// Without a known future mask this is the production lookup.
+    pub fn get(
+        &self,
+        key: u64,
+        features: ShaderFeatures,
+    ) -> std::result::Result<Option<Vec<u8>>, VfsError> {
+        self.store.prepare()?;
+        if let Some((meta, payload)) = self.store.pending(key) {
+            let used = ShaderFeatures::from_bits_retain(meta[0]);
+            if features.contains(used) && meta[1] == compute_compiler_stamp(used) {
+                self.store.count_hit();
+                return Ok(Some(payload));
+            }
+        }
+        let Some(entry) = self.store.entry(key) else {
+            self.store.count_miss();
+            return Ok(None);
+        };
+        if !entry_is_valid(&entry, features) {
+            self.store.count_miss();
+            return Ok(None);
+        }
+        let read = self.store.read(key, &entry)?;
+        match read {
+            Some(_) => self.store.count_hit(),
+            None => self.store.count_miss(),
+        }
+        Ok(read)
+    }
+
+    /// [`Self::get`] with the stamp `larp_shader::translate_instrumented`
+    /// returned beside the feature mask: granular invalidation without
+    /// recomputing anything.
+    ///
+    /// A hit requires the stored entry to be valid for this build ([`Self::get`])
+    /// *and* the caller's `compiler_stamp` to match the stored one: a caller
+    /// that knows a module changed (QA, or a build with an override) misses
+    /// even if the entry would validate on its own.
+    pub fn get_with_stamp(
+        &self,
+        key: u64,
+        features: ShaderFeatures,
+        compiler_stamp: u64,
+    ) -> std::result::Result<Option<Vec<u8>>, VfsError> {
+        self.store.prepare()?;
+        let mask = features.bits();
+        if let Some((meta, payload)) = self.store.pending(key)
+            && meta[0] == mask
+            && meta[1] == compiler_stamp
+        {
+            self.store.count_hit();
+            return Ok(Some(payload));
+        }
+        let Some(entry) = self.store.entry(key) else {
+            self.store.count_miss();
+            return Ok(None);
+        };
+        if entry.compiler_stamp != compiler_stamp || !entry_is_valid(&entry, features) {
+            self.store.count_miss();
+            return Ok(None);
+        }
+        let read = self.store.read(key, &entry)?;
+        match read {
+            Some(_) => self.store.count_hit(),
+            None => self.store.count_miss(),
+        }
+        Ok(read)
+    }
+
+    /// [`Self::get`] into a caller-owned buffer.
+    ///
+    /// On a hit `out` holds exactly the bytes [`Self::get`] would return and
+    /// keeps its allocation for the next lookup; on a miss it is cleared (but
+    /// its capacity is kept). Counters are the same as [`Self::get`]'s.
+    ///
+    /// There is no separate hit flag: a hit is the only case that can leave
+    /// `out` non-empty.
+    pub fn get_into(
+        &self,
+        key: u64,
+        features: ShaderFeatures,
+        out: &mut Vec<u8>,
+    ) -> std::result::Result<(), VfsError> {
+        self.lookup_into(key, features, None, out)?;
+        Ok(())
+    }
+
+    /// Shared body of [`Self::get_into`] and the exact-stamp variant used by
+    /// [`Self::get_with_stamp`]'s tests: validates the pending or mapped entry,
+    /// then decompresses it into `out`.
+    ///
+    /// `stamp` selects the validation policy: `None` validates against this
+    /// build ([`entry_is_valid`]), `Some(stamp)` additionally requires the
+    /// stored stamp to equal it. Returns whether `out` holds a payload; on a
+    /// miss it clears `out` and counts one.
+    fn lookup_into(
+        &self,
+        key: u64,
+        features: ShaderFeatures,
+        stamp: Option<u64>,
+        out: &mut Vec<u8>,
+    ) -> std::result::Result<bool, VfsError> {
+        self.store.prepare()?;
+        let mask = features.bits();
+        if let Some((meta, payload)) = self.store.pending(key) {
+            let eligible = match stamp {
+                None => {
+                    let used = ShaderFeatures::from_bits_retain(meta[0]);
+                    features.contains(used) && meta[1] == compute_compiler_stamp(used)
+                }
+                Some(stamp) => meta[0] == mask && meta[1] == stamp,
+            };
+            if eligible {
+                self.store.count_hit();
+                out.clear();
+                out.extend_from_slice(&payload);
+                return Ok(true);
+            }
+        }
+        let Some(entry) = self.store.entry(key) else {
+            self.store.count_miss();
+            out.clear();
+            return Ok(false);
+        };
+        let valid = match stamp {
+            None => entry_is_valid(&entry, features),
+            Some(stamp) => entry.compiler_stamp == stamp && entry_is_valid(&entry, features),
+        };
+        if !valid {
+            self.store.count_miss();
+            out.clear();
+            return Ok(false);
+        }
+        let read = self.store.read_into(key, &entry, out)?;
+        match read {
+            true => self.store.count_hit(),
+            false => self.store.count_miss(),
+        }
+        Ok(read)
+    }
+
+    /// Queues a translation; the stamp is computed from `features`.
+    pub fn insert(
+        &self,
+        key: u64,
+        features: ShaderFeatures,
+        payload: Vec<u8>,
+    ) -> std::result::Result<(), VfsError> {
+        self.insert_with_stamp(key, features, compute_compiler_stamp(features), payload)
+    }
+
+    /// [`Self::insert`] with the stamp and mask `larp_shader` instrumented,
+    /// stored as they are so the lookup can compare them exactly.
+    pub fn insert_with_stamp(
+        &self,
+        key: u64,
+        features: ShaderFeatures,
+        compiler_stamp: u64,
+        payload: Vec<u8>,
+    ) -> std::result::Result<(), VfsError> {
+        self.store
+            .insert(key, KIND_SHADER, [features.bits(), compiler_stamp], payload)
+    }
+
+    /// Waits for the writer to put every queued entry on disk, then remaps.
+    pub fn flush(&self) -> std::result::Result<(), VfsError> {
+        self.store.flush()
+    }
+
+    /// Compacts the `.pak` now and remaps it.
+    pub fn vacuum(&self) -> std::result::Result<VacuumOutcome, VfsError> {
+        self.store.vacuum()
+    }
+
+    /// Stops the writer thread (flushing what is queued).
+    pub fn shutdown(self) -> std::result::Result<(), VfsError> {
+        self.store.shutdown()
+    }
+
+    /// Remaps the `.pak` and reloads its table of contents.
+    pub fn refresh(&self) -> std::result::Result<(), VfsError> {
+        self.store.refresh()
+    }
+
+    /// Publishes what the writer already put on disk and drops settled
+    /// pending entries.
+    pub fn settle(&self) -> std::result::Result<(), VfsError> {
+        self.store.settle()
     }
 }
 

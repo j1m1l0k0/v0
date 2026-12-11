@@ -14,7 +14,7 @@ pub mod pak_format;
 pub mod vfs_writer;
 
 pub use cache::{
-    Cache, CacheKey, VfsCacheStats, VfsShaderCache, cache_key, entry_is_valid,
+    Cache, CacheKey, VfsCacheStats, VfsShaderCache, VfsStore, cache_key, entry_is_valid,
     entry_is_valid_with_override,
 };
 pub use larp_shader::{ShaderFeatures, compute_compiler_stamp, compute_compiler_stamp_with_override};

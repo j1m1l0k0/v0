@@ -39,6 +39,9 @@ pub const COMPRESSION_LZ4: u8 = 1;
 /// Entry holding a translated shader.
 pub const KIND_SHADER: u8 = 0;
 
+/// Entry holding a compiled pipeline blob (the pipeline cache).
+pub const KIND_PIPELINE: u8 = 1;
+
 /// Size of a [`PakFooter`] on disk.
 pub const FOOTER_SIZE: usize = std::mem::size_of::<PakFooter>();
 
