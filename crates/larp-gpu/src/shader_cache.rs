@@ -191,6 +191,14 @@ fn build() -> &'static [u8; 32] {
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        // And whether it is Intel's, whose profile changes the translated
+        // code (exact half narrowing, finite output guards): a suffix only
+        // when it is on, so every other card's key is byte for byte what it
+        // was before the profile existed.
+        if larp_shader::emit::host_intel() {
+            hash.update(b"intel");
+            hash.update(&[u8::from(larp_shader::emit::intel_compat())]);
+        }
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

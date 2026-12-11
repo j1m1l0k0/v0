@@ -1753,6 +1753,7 @@ fn create() -> windows::core::Result<Host> {
             });
         let nvidia = vendor.is_nvidia();
         larp_shader::emit::set_host_nvidia(nvidia);
+        larp_shader::emit::set_host_intel(vendor.is_intel());
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = larp_shader::emit::host_float_bits(),
