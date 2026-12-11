@@ -411,6 +411,16 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
+/// [`translate_quad_masked`] with the features it used recorded, for the
+/// shader cache: the quad-mask variant of
+/// [`crate::translate_instrumented`], returning the blob, the feature set and
+/// its compiler stamp.
+pub fn translate_quad_masked_instrumented(
+    container: &[u8],
+) -> Result<(crate::CompiledShaderBlob, crate::ShaderFeatures, u64), ShaderError> {
+    lower::with_quad_mask(|| crate::translate_instrumented(container))
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels
