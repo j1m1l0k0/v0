@@ -331,6 +331,22 @@ pub(crate) fn tight_budget() -> bool {
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
 
+/// The adapter's own memory from which a card is large ([`large_card`]):
+/// 15 GiB, which a 16 GB card (an Arc A770, or an RTX 4080) reports.
+const LARGE_CARD: u64 = 15 << 30;
+
+/// Whether the host card has 15 GiB or more of its own memory: on one, more
+/// is kept resident than on a small card (the kept mips' ceiling,
+/// `crate::mips`).
+pub(crate) fn large_card() -> bool {
+    crate::host::host().is_some_and(|h| large(h.adapter_memory()))
+}
+
+/// [`large_card`] for a size in bytes.
+fn large(adapter_bytes: u64) -> bool {
+    adapter_bytes >= LARGE_CARD
+}
+
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
 const LOOKS_OVER: usize = 1;
@@ -441,5 +457,14 @@ mod tests {
     fn the_target_is_unchanged_by_the_upscaler_room() {
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
         assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 16);
+    }
+
+    #[test]
+    fn only_fifteen_gib_and_up_is_a_large_card() {
+        assert!(!large(0));
+        assert!(!large(EIGHT_GB_BUDGET));
+        assert!(!large(15 * GIB - 1));
+        assert!(large(15 * GIB));
+        assert!(large(16 * GIB));
     }
 }
