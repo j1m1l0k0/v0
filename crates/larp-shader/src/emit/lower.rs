@@ -69,6 +69,29 @@ fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
 
 #[cfg(test)]
 #[test]
+fn intel_never_takes_the_hosts_half_conversion() {
+    assert!(narrow_by_host(true, false));
+    assert!(!narrow_by_host(true, true));
+    assert!(!narrow_by_host(false, false));
+    assert!(!narrow_by_host(false, true));
+}
+
+#[cfg(test)]
+#[test]
+fn a_non_finite_colour_is_made_zero() {
+    // [`Lower::finite`]'s emitted form: exponent all ones (a NaN or an
+    // infinity) -> 0, anything else, the sign included, kept.
+    let finite = |bits: u32| if bits & 0x7fff_ffff >= 0x7f80_0000 { 0 } else { bits };
+    assert_eq!(finite(0x3f80_0000), 0x3f80_0000); // 1.0
+    assert_eq!(finite(0x8000_0000), 0x8000_0000); // -0.0 is finite
+    assert_eq!(finite(0x7f80_0000), 0); // +inf
+    assert_eq!(finite(0xff80_0000), 0); // -inf
+    assert_eq!(finite(0x7fc0_0000), 0); // NaN
+    assert_eq!(finite(0xffc0_0000), 0); // -NaN
+}
+
+#[cfg(test)]
+#[test]
 fn host_float_bits_gating_and_legacy_mul_shortcut() {
     assert_eq!(resolve_host_float_bits(0b111, false), 0);
     assert_eq!(resolve_host_float_bits(0b111, true), 0b111);
@@ -2793,6 +2816,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator that the host GPU is NVIDIA (enables opt-in bit-exact NVIDIA
 /// float forms ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4 / foxhound).
@@ -2803,6 +2827,49 @@ pub fn set_host_nvidia(on: bool) {
 /// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
 pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tells the translator that the host GPU is Intel's: half results are then
+/// narrowed by the console-exact form instead of the driver's
+/// `legacyF32ToF16`, whose rounding D3D leaves to the driver.
+pub fn set_host_intel(on: bool) {
+    HOST_INTEL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is Intel's ([`set_host_intel`]).
+pub fn host_intel() -> bool {
+    HOST_INTEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a half result is narrowed by the host's 1-op `legacyF32ToF16`:
+/// under `FAST_FP`, except on Intel, where the console-exact form is used
+/// whatever `FAST_FP` says (D3D leaves that conversion's rounding to the
+/// driver, and Intel's is not taken as it is).
+fn narrow_by_host(fast_fp: bool, intel: bool) -> bool {
+    fast_fp && !intel
+}
+
+/// `LARP_INTEL_COMPAT` (unset, `1`, `on`: on; `0`, `off`: off): the Intel
+/// profile's extra guards - the console-exact half narrowing and finite pixel
+/// colour outputs. Read once.
+pub fn intel_compat() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_INTEL_COMPAT") {
+        Ok(v) => {
+            let s = v.trim();
+            !(s == "0"
+                || s.eq_ignore_ascii_case("off")
+                || s.eq_ignore_ascii_case("false")
+                || s.eq_ignore_ascii_case("no"))
+        }
+        Err(_) => true,
+    })
+}
+
+/// Whether the Intel profile's extra guards run: the host is Intel's
+/// ([`host_intel`]) and they were not turned off ([`intel_compat`]).
+fn intel_profile() -> bool {
+    host_intel() && intel_compat()
 }
 
 #[cfg(test)]
@@ -5688,12 +5755,13 @@ impl<'a> Lower<'a> {
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even.
-    /// Keeps VODKA's 1-op `FAST_FP` `legacyF32ToF16` fast path when `fast_fp()` is on;
-    /// otherwise uses [`Self::f16_short`] (19-24 ops, bit-exact) when `LARP_F16_NATIVE`
-    /// is live (default), or [`Self::f16_emulated`] (43 ops) when `LARP_F16_NATIVE=0`.
+    /// Keeps VODKA's 1-op `FAST_FP` `legacyF32ToF16` fast path when `fast_fp()` is on
+    /// and the host is not Intel's ([`narrow_by_host`]); otherwise uses
+    /// [`Self::f16_short`] (19-24 ops, bit-exact) when `LARP_F16_NATIVE` is live
+    /// (default), or [`Self::f16_emulated`] (43 ops) when `LARP_F16_NATIVE=0`.
     fn f16_bits(&mut self, f: V, rtz: bool, kind: &str, exact: bool) -> V {
         let c = self.cur;
-        if self.fast_fp() {
+        if narrow_by_host(self.fast_fp(), intel_profile()) {
             return self
                 .s
                 .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
@@ -15131,6 +15199,21 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// `x`, a float, with a NaN or an infinity replaced by zero: the pixel
+    /// colour outputs on Intel ([`intel_profile`]). The exponent field all
+    /// ones is what both have, so it is tested on the bits and cleared.
+    fn finite(&mut self, x: V) -> V {
+        let c = self.cur;
+        let bits = self.as_int(x);
+        let m = self.s.m.i32(0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, bits, m);
+        let inf = self.s.m.i32(0x7F80_0000);
+        let bad = self.s.m.cmp(c, pred::IUGE, a, inf);
+        let zero = self.s.m.i32(0);
+        let clean = self.s.m.select(c, bad, zero, bits);
+        self.as_float(clean)
+    }
+
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let e = *self
             .exports
@@ -15345,6 +15428,15 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        // Intel: a pixel's colour output is made finite before it is written
+        // (a NaN or an infinity reaching the composite target shows as the
+        // bright streaks seen on Intel's driver).
+        let finite_colors = self.s.pixel && intel_profile();
+        let color_ids: Vec<usize> = if finite_colors {
+            self.color_outputs.iter().flatten().copied().collect()
+        } else {
+            Vec::new()
+        };
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -15369,6 +15461,7 @@ impl<'a> Lower<'a> {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };
+                    let f = if color_ids.contains(&id) { self.finite(f) } else { f };
                     (".f32", f)
                 }
                 _ => (".i32", x),
