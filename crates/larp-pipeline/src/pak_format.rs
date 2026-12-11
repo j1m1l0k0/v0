@@ -282,30 +282,38 @@ pub fn parse_toc(bytes: &[u8], entry_count: u32) -> Result<Vec<PakEntry>, PakErr
 /// Finds the newest valid footer in a mapped file.
 ///
 /// The normal case is the footer at the end. After a crash mid-append the
-/// last footer may be torn: the scan then walks backwards in `8`-byte steps
+/// last footer may be torn: the scan then walks backwards byte by byte
 /// looking for an earlier intact `VODKAPAK` footer whose checksum and index
 /// still validate against `file_len`.
+///
+/// The scan cannot step by the alignment of the footer: a TOC follows an
+/// arbitrary-length compressed payload, so a footer sits at any byte offset.
 pub fn find_latest_footer(data: &[u8]) -> Option<(usize, PakFooter)> {
     if data.len() < FOOTER_SIZE {
         return None;
     }
     let file_len = data.len() as u64;
-    let mut pos = data.len() - FOOTER_SIZE;
-    loop {
-        // The magic is the first field, so checking it avoids parsing every
-        // candidate window.
-        if data[pos..pos + 8] == PAK_MAGIC
-            && let Ok(footer) = PakFooter::from_bytes(&data[pos..])
+    let last = data.len() - FOOTER_SIZE;
+    // Fast path: an intact footer at the end.
+    if let Ok(footer) = PakFooter::from_bytes(&data[last..])
+        && footer.validate().is_ok()
+        && footer.validate_index(file_len).is_ok()
+    {
+        return Some((last, footer));
+    }
+    // Crash path: the newest intact footer before the torn end.
+    for pos in (0..last).rev() {
+        if data[pos..pos + 8] != PAK_MAGIC {
+            continue;
+        }
+        if let Ok(footer) = PakFooter::from_bytes(&data[pos..])
             && footer.validate().is_ok()
             && footer.validate_index(file_len).is_ok()
         {
             return Some((pos, footer));
         }
-        if pos == 0 {
-            return None;
-        }
-        pos = pos.saturating_sub(8);
     }
+    None
 }
 
 /// Opens the newest footer and parses its table of contents.
