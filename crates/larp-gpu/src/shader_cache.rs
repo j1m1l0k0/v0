@@ -24,6 +24,7 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use larp_pipeline::vfs_writer::VfsError;
 use larp_pipeline::{
     Cache, Converter, ShaderFeatures, VfsShaderCache, cache_key, compute_compiler_stamp,
 };
@@ -62,11 +63,16 @@ fn vfs_enabled() -> bool {
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
-    if vfs_enabled() {
+    // A second call (another subsystem opening the same cache) must not try
+    // to take the writer lock again: the first VFS already owns it.
+    if vfs_enabled() && VFS.get().is_none() {
         match VfsShaderCache::open(dir.join("cache.pak")) {
             Ok(vfs) => {
                 let _ = VFS.set(vfs);
             }
+            Err(VfsError::Busy { .. }) => tracing::info!(
+                "shader cache: the VFS cache is held by another process, keeping the directory cache"
+            ),
             Err(e) => tracing::warn!(
                 error = %e,
                 "shader cache: the VFS cache cannot be opened, keeping only the directory cache"
@@ -601,6 +607,15 @@ fn cached(
                 let (features, stamp) = converter.stored_features(ran);
                 if let Err(e) = vfs.insert_with_stamp(key, features, stamp, bytes) {
                     tracing::debug!(error = %e, "shader cache: cannot add the entry to the VFS cache");
+                }
+                // The pending map keeps a copy of every payload until the
+                // writer's TOC is remapped; settle it once it grows, or a long
+                // `prepare-shaders` run would hold the whole cache in memory.
+                const PENDING_LIMIT: usize = 4096;
+                if vfs.stats().pending > PENDING_LIMIT
+                    && let Err(e) = vfs.settle()
+                {
+                    tracing::debug!(error = %e, "shader cache: cannot settle the VFS pending entries");
                 }
             }
             return Ok(shader);
