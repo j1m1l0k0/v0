@@ -153,6 +153,16 @@ impl std::fmt::Display for ReplacementHash {
 
 type ReplacementKey = (ReplacementHash, &'static str);
 
+/// A replacement compiled for the Intel profile (`INTEL_ARC_COMPAT`), beside
+/// the generic one (`<hash>.<stage>.intel.dxil`).
+struct IntelVariant {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    /// Whether its digest was wrong (zero: compiled without validation) and
+    /// was set.
+    digest_set: bool,
+}
+
 /// A usable file of the folder.
 struct File {
     path: PathBuf,
@@ -161,6 +171,8 @@ struct File {
     /// Whether the file's digest was wrong (zero: compiled without
     /// validation) and was set.
     digest_set: bool,
+    /// The Intel profile's variant of the same program, used on Intel cards.
+    intel: Option<IntelVariant>,
     bindings: Vec<Binding>,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
@@ -239,6 +251,14 @@ pub(crate) fn identity() -> [u8; 32] {
             hash.update(key.1.as_bytes());
             hash.update(&(file.bytes.len() as u64).to_le_bytes());
             hash.update(&file.bytes);
+            // An Intel card runs the Intel variant: it is part of the identity
+            // there, and nowhere else (so another card's identity is unchanged).
+            if larp_shader::emit::host_intel()
+                && let Some(v) = &file.intel
+            {
+                hash.update(&(v.bytes.len() as u64).to_le_bytes());
+                hash.update(&v.bytes);
+            }
             hash.update(&[u8::from(file.heap)]);
             hash.update(&(file.views.len() as u64).to_le_bytes());
             for v in &file.views {
@@ -325,7 +345,7 @@ fn retired(name: &str) -> bool {
 }
 
 fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
-    let mut files = HashMap::new();
+    let mut files: HashMap<ReplacementKey, File> = HashMap::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
@@ -341,8 +361,30 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
             continue;
         }
         match load(&path) {
-            Ok((key, file)) => {
-                files.insert(key, file);
+            Ok((key, file, intel)) => {
+                if intel {
+                    // The Intel variant sits beside its generic file, whose
+                    // views and interface it shares (the same program).
+                    match files.get_mut(&key) {
+                        Some(generic) => {
+                            generic.intel = Some(IntelVariant {
+                                path: file.path,
+                                bytes: file.bytes,
+                                digest_set: file.digest_set,
+                            });
+                        }
+                        None => {
+                            refused += 1;
+                            tracing::warn!(
+                                file = %path.display(),
+                                "shader replacement refused: an Intel variant with no generic .dxil beside it; \
+                                 the translation is used"
+                            );
+                        }
+                    }
+                } else {
+                    files.insert(key, file);
+                }
             }
             Err(why) => {
                 refused += 1;
@@ -519,13 +561,17 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
     Ok(f)
 }
 
-/// A file of the folder: its key (hash, stage) and contents, or why it is
-/// refused.
-fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
+/// A file of the folder: its key (hash, stage), contents and whether it is the
+/// Intel variant, or why it is refused.
+fn load(path: &Path) -> Result<(ReplacementKey, File, bool), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let Some((hash, stage, kind)) = key(name, ".dxil") else {
+    let (hash, stage, kind, intel) = if let Some((hash, stage, kind)) = key(name, ".intel.dxil") {
+        (hash, stage, kind, true)
+    } else if let Some((hash, stage, kind)) = key(name, ".dxil") {
+        (hash, stage, kind, false)
+    } else {
         return Err(
-            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
+            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>[.intel].dxil (or .views, a declaration)".to_owned()
         );
     };
     let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
@@ -551,12 +597,13 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
         path: path.to_owned(),
         bytes,
         digest_set,
+        intel: None,
         bindings,
         views: Vec::new(),
         heap: false,
         interface: None,
     };
-    Ok(((hash, stage), file))
+    Ok(((hash, stage), file, intel))
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -710,6 +757,11 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
+    // An Intel card takes the Intel profile's variant where the folder has one.
+    let variant = if larp_shader::emit::host_intel() { file.intel.as_ref() } else { None };
+    let path = variant.map_or(&file.path, |v| &v.path);
+    let bytes = variant.map_or(&file.bytes, |v| &v.bytes);
+    let digest_set = variant.map_or(file.digest_set, |v| v.digest_set);
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -717,7 +769,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             tracing::warn!(
                 hash,
                 stage,
-                file = %file.path.display(),
+                file = %path.display(),
                 "shader replacement refused: {why}; the translation is used"
             );
             return None;
@@ -732,7 +784,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         tracing::warn!(
             hash,
             stage,
-            file = %file.path.display(),
+            file = %path.display(),
             "shader replacement refused: it binds {b}, which the host does not declare for this program (it \
              declares: {}); the translation is used",
             interface(&with)
@@ -740,7 +792,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         return None;
     }
     *host = with;
-    host.dxil = file.bytes.clone();
+    host.dxil = bytes.clone();
     // The replacement's own code says how it reads its views: no place is
     // shown an unsigned twin for it (`crate::halves`).
     host.half_views.clear();
@@ -769,18 +821,18 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     tracing::info!(
         hash,
         stage,
-        file = %file.path.display(),
-        size = file.bytes.len(),
-        blake3 = %&blake3::hash(&file.bytes).to_hex()[..16],
-        vkd3d_hash = format_args!("{:016x}", fnv1(&file.bytes)),
-        digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
+        file = %path.display(),
+        size = bytes.len(),
+        blake3 = %&blake3::hash(bytes).to_hex()[..16],
+        vkd3d_hash = format_args!("{:016x}", fnv1(bytes)),
+        digest = if digest_set { "set (the file's did not match)" } else { "kept" },
         structure_views = %views_text(&file.views),
         heap_structures = file.heap,
         positions = if reads_positions(file) { "read" } else { "not read" },
         interface = %interface(host),
         "shader replaced"
     );
-    Some(&file.path)
+    Some(path)
 }
 
 /// Whether the folder has a usable replacement for program `hash` of `stage`.

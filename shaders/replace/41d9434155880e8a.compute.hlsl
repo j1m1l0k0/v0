@@ -1,4 +1,13 @@
 // 41d9434155880e8a, compute: RaytraceVBuffer_RayBinning_ShaderBinning_Mixed, the reflections' trace: the
+
+// Intel profile (`INTEL_ARC_COMPAT`, the second DXIL built beside this one):
+// Intel's RT units take no infinite ray data, so an infinite origin,
+// direction or tmax is refused where the generic form lets it through.
+#ifdef INTEL_ARC_COMPAT
+#define LARP_RQ_GUARD(o, d, t) ((0.0f < (t)) && ((t) < 3.402823466e+38f) && !any(isnan(o)) && !any(isnan(d)) && !any(isinf(o)) && !any(isinf(d)))
+#else
+#define LARP_RQ_GUARD(o, d, t) ((0.0f < (t)) && !any(isnan(o)) && !any(isnan(d)))
+#endif
 // V-buffer of traced hits (instance, primitive, barycentrics, record index) that the per-material shading
 // reads. Wave32, the console's 64-bit walk (image_bvh64_intersect_ray), three sites.
 // The same code, site for site, as
@@ -1252,7 +1261,7 @@ void comp_main()
                                         float3 rq_o = float3(asfloat(_5623), asfloat(_5664), asfloat(_5662));
                                         float3 rq_d = float3(asfloat(_835), asfloat(_827), asfloat(_831));
                                         float rq_tmax = asfloat(_5700);
-                                        if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                        if (LARP_RQ_GUARD(rq_o, rq_d, rq_tmax))
                                         {
                                             RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                             RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -4064,7 +4073,7 @@ void comp_main()
                                         float3 rq_o = float3(asfloat(_1191), asfloat(_1240), asfloat(_1238));
                                         float3 rq_d = float3(asfloat(_835), asfloat(_827), asfloat(_831));
                                         float rq_tmax = asfloat(_1275);
-                                        if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                        if (LARP_RQ_GUARD(rq_o, rq_d, rq_tmax))
                                         {
                                             RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                             RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -7783,7 +7792,7 @@ void comp_main()
                                             float3 rq_o = float3(asfloat(_853), asfloat(_857), asfloat(_849));
                                             float3 rq_d = float3(asfloat(_835), asfloat(_827), asfloat(_831));
                                             float rq_tmax = asfloat(_12463);
-                                            if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                            if (LARP_RQ_GUARD(rq_o, rq_d, rq_tmax))
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                 RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
