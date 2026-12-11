@@ -12,16 +12,22 @@
 //! renames it over the old file. The [`VfsWriter::generation`] counter is
 //! bumped at that point so mapped readers know to reopen.
 
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::fs::{File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use thiserror::Error;
 
-use crate::pak_format::PakError;
+use crate::pak_format::{
+    COMPRESSION_LZ4, FOOTER_SIZE, PakEntry, PakError, PakFooter, align_up_64, find_latest_footer,
+    open_toc, serialize_toc,
+};
 
 /// Commands the writer thread consumes.
 #[derive(Debug)]
@@ -105,6 +111,9 @@ pub const BATCH_MAX_ENTRIES: usize = 32;
 /// How much of the file may be dead before an automatic vacuum.
 pub const VACUUM_DEAD_RATIO_DIVISOR: u64 = 4;
 
+/// How many commands may queue between the foreground and the writer.
+const COMMAND_CAPACITY: usize = 1024;
+
 /// Handle to the writer thread.
 ///
 /// The API the reader and the tests use:
@@ -133,6 +142,59 @@ pub struct VfsWriter {
 }
 
 impl VfsWriter {
+    /// Opens (or creates) the `.pak` at `path` and starts its writer thread.
+    ///
+    /// An existing file is scanned for the newest valid footer and its TOC is
+    /// loaded, later entries for the same key replacing earlier ones.
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, VfsError> {
+        let path = path.into();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&path)?;
+        let file_len = file.metadata()?.len();
+        let data = if file_len == 0 {
+            Vec::new()
+        } else {
+            std::fs::read(&path)?
+        };
+        let (toc, footer) = read_index(&data)?;
+        drop(data);
+
+        let generation = Arc::new(AtomicU64::new(0));
+        let stats = Arc::new(Mutex::new(WriterStats {
+            dead_bytes: footer.map_or(0, |footer| footer.dead_bytes),
+            ..WriterStats::default()
+        }));
+        let (tx, rx) = crossbeam_channel::bounded(COMMAND_CAPACITY);
+        let worker = Worker {
+            path: path.clone(),
+            file,
+            file_len,
+            toc,
+            footer,
+            pending: Vec::new(),
+            generation: Arc::clone(&generation),
+            stats: Arc::clone(&stats),
+        };
+        let join = std::thread::Builder::new()
+            .name("vfs-writer".to_owned())
+            .spawn(move || worker.run(rx))?;
+        Ok(VfsWriter {
+            path,
+            tx,
+            generation,
+            stats,
+            join: Some(join),
+        })
+    }
+
     /// The `.pak` this writer owns.
     pub fn path(&self) -> &std::path::Path {
         &self.path
@@ -151,5 +213,462 @@ impl VfsWriter {
             // last consistent snapshot is still the best answer.
             Err(poisoned) => *poisoned.into_inner(),
         }
+    }
+
+    /// Queues one payload; it reaches the disk at the next batch flush.
+    ///
+    /// Blocks while the command channel is full (the writer is the only
+    /// consumer, so this is backpressure, not a deadlock).
+    pub fn write(&self, entry: PakWrite) -> Result<(), VfsError> {
+        self.tx
+            .send(WriterCommand::Write(entry))
+            .map_err(|_| self.worker_gone())?;
+        update_stats(&self.stats, |stats| stats.entries += 1);
+        Ok(())
+    }
+
+    /// Flushes every queued write and waits until it is on disk.
+    pub fn flush(&self) -> Result<(), VfsError> {
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+        self.tx
+            .send(WriterCommand::Flush(ack_tx))
+            .map_err(|_| self.worker_gone())?;
+        ack_rx.recv().unwrap_or_else(|_| Err(self.worker_gone()))
+    }
+
+    /// Flushes, then atomically compacts the file and reports the result.
+    pub fn vacuum(&self) -> Result<VacuumOutcome, VfsError> {
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+        self.tx
+            .send(WriterCommand::Vacuum(ack_tx))
+            .map_err(|_| self.worker_gone())?;
+        ack_rx.recv().unwrap_or_else(|_| Err(self.worker_gone()))
+    }
+
+    /// Flushes pending writes, stops the writer thread and joins it.
+    pub fn shutdown(mut self) -> Result<(), VfsError> {
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+        let result = if self.tx.send(WriterCommand::Shutdown(ack_tx)).is_ok() {
+            ack_rx.recv().unwrap_or_else(|_| Err(self.worker_gone()))
+        } else {
+            Err(self.worker_gone())
+        };
+        if let Some(join) = self.join.take()
+            && join.join().is_err()
+        {
+            return Err(VfsError::WorkerPanicked);
+        }
+        result
+    }
+
+    /// Best guess of why the worker stopped answering.
+    fn worker_gone(&self) -> VfsError {
+        match &self.join {
+            Some(join) if join.is_finished() => VfsError::WorkerPanicked,
+            _ => VfsError::Stopped,
+        }
+    }
+}
+
+impl Drop for VfsWriter {
+    fn drop(&mut self) {
+        // Best effort: a worker that already died makes both calls fail
+        // immediately, and a healthy one flushes the pending batch.
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+        if self.tx.send(WriterCommand::Shutdown(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(30));
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+/// State owned by the writer thread: the file handle, the live index and the
+/// batch accumulated since the last flush.
+struct Worker {
+    path: PathBuf,
+    file: File,
+    /// Current length of the file on disk.
+    file_len: u64,
+    /// Latest entry per key, in memory.
+    toc: BTreeMap<u64, PakEntry>,
+    /// Footer of the last committed TOC, if the file had one.
+    footer: Option<PakFooter>,
+    /// Writes received but not yet appended.
+    pending: Vec<PakWrite>,
+    generation: Arc<AtomicU64>,
+    stats: Arc<Mutex<WriterStats>>,
+}
+
+impl Worker {
+    /// Consumes commands until a shutdown, a disconnect or a fatal error.
+    fn run(mut self, rx: Receiver<WriterCommand>) {
+        loop {
+            match rx.recv_timeout(BATCH_INTERVAL) {
+                Ok(WriterCommand::Write(write)) => {
+                    self.pending.push(write);
+                    if self.pending.len() >= BATCH_MAX_ENTRIES && self.flush().is_err() {
+                        // The file may be inconsistent: stop answering.
+                        // Foreground callers observe the disconnect.
+                        break;
+                    }
+                }
+                Ok(WriterCommand::Flush(ack)) => {
+                    let result = self.flush();
+                    let failed = result.is_err();
+                    let _ = ack.send(result);
+                    if failed {
+                        break;
+                    }
+                }
+                Ok(WriterCommand::Vacuum(ack)) => {
+                    let result = self.flush().and_then(|()| self.compact());
+                    let failed = result.is_err();
+                    let _ = ack.send(result);
+                    if failed {
+                        break;
+                    }
+                }
+                Ok(WriterCommand::Shutdown(ack)) => {
+                    let result = self.flush();
+                    let _ = ack.send(result);
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if !self.pending.is_empty() && self.flush().is_err() {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    // Every foreground handle is gone: persist what we have.
+                    let _ = self.flush();
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Appends the pending batch, a fresh TOC and footer, syncs, and vacuums
+    /// when the file got too holey.
+    fn flush(&mut self) -> Result<(), VfsError> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let mut offset = self.file_len;
+        let mut written = 0u64;
+        for write in &pending {
+            // Payloads start at 64-byte aligned offsets, so a mapped reader
+            // can hand them to the decompressor without copies.
+            let aligned = align_up_64(offset);
+            if aligned > offset {
+                write_zeros(&mut self.file, offset, aligned - offset)?;
+                offset = aligned;
+            }
+            let uncompressed_size = u32::try_from(write.payload.len())
+                .map_err(|_| VfsError::Command("payload exceeds 4 GiB".to_owned()))?;
+            let compressed = lz4_flex::compress_prepend_size(&write.payload);
+            let compressed_size = u32::try_from(compressed.len())
+                .map_err(|_| VfsError::Command("compressed payload exceeds 4 GiB".to_owned()))?;
+            write_at(&mut self.file, offset, &compressed)?;
+            self.toc.insert(
+                write.key,
+                PakEntry {
+                    key: write.key,
+                    compiler_stamp: write.compiler_stamp,
+                    feature_mask: write.feature_mask,
+                    data_offset: offset,
+                    compressed_size,
+                    uncompressed_size,
+                    compression: COMPRESSION_LZ4,
+                    kind: write.kind,
+                    _pad: [0; 6],
+                },
+            );
+            offset += u64::from(compressed_size);
+            written += u64::from(compressed_size);
+        }
+
+        // The previous TOC/footer stay untouched before the new payloads: a
+        // crash here leaves them recoverable by the backwards footer scan.
+        let index_offset = offset;
+        let mut entries: Vec<PakEntry> = self.toc.values().copied().collect();
+        entries.sort_unstable_by_key(|entry| entry.data_offset);
+        let toc_bytes = serialize_toc(&entries);
+        write_at(&mut self.file, index_offset, &toc_bytes)?;
+        let footer_offset = index_offset
+            .checked_add(toc_bytes.len() as u64)
+            .ok_or_else(|| VfsError::Command("pak file exceeds u64 offsets".to_owned()))?;
+        let live_bytes: u64 = entries
+            .iter()
+            .map(|entry| u64::from(entry.compressed_size))
+            .sum();
+        let dead_bytes = index_offset.saturating_sub(live_bytes);
+        let entry_count = u32::try_from(entries.len())
+            .map_err(|_| VfsError::Command("too many entries for one TOC".to_owned()))?;
+        let footer = PakFooter::new(entry_count, index_offset, toc_bytes.len() as u64, dead_bytes);
+        write_at(&mut self.file, footer_offset, &footer.to_bytes())?;
+        self.file.sync_data()?;
+
+        self.file_len = footer_offset + FOOTER_SIZE as u64;
+        self.footer = Some(footer);
+        update_stats(&self.stats, |stats| {
+            stats.flushes += 1;
+            stats.bytes_written += written;
+            stats.dead_bytes = dead_bytes;
+        });
+        if footer.vacuum_needed(self.file_len) {
+            self.compact()?;
+        }
+        Ok(())
+    }
+
+    /// Rewrites the file with only live payloads and renames it into place.
+    fn compact(&mut self) -> Result<VacuumOutcome, VfsError> {
+        let data = std::fs::read(&self.path)?;
+        let bytes_before = data.len() as u64;
+        let (toc, _) = read_index(&data)?;
+        let tmp_path = tmp_path(&self.path);
+        let (entries, footer, file_len) = match write_compacted(&tmp_path, &data, &toc) {
+            Ok(compacted) => compacted,
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        };
+        if let Err(err) = std::fs::rename(&tmp_path, &self.path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        let generation = self.generation.fetch_add(1, Ordering::Release) + 1;
+        // The old handle still refers to the renamed-away file: reopen.
+        self.file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        self.file_len = file_len;
+        self.toc = entries.into_iter().map(|entry| (entry.key, entry)).collect();
+        self.footer = Some(footer);
+        update_stats(&self.stats, |stats| {
+            stats.vacuums += 1;
+            stats.dead_bytes = 0;
+        });
+        Ok(VacuumOutcome {
+            entries_kept: footer.entry_count,
+            bytes_before,
+            bytes_after: file_len,
+            generation,
+        })
+    }
+}
+
+/// Reads the newest valid footer and its TOC out of `data`.
+///
+/// Returns an empty index when the file has no footer yet (fresh or fully
+/// corrupt cache); later TOC records for a key replace earlier ones.
+fn read_index(data: &[u8]) -> Result<(BTreeMap<u64, PakEntry>, Option<PakFooter>), PakError> {
+    // A fresh (or fully corrupt) file has no footer: start with an empty index
+    // and let the first flush append one.
+    if find_latest_footer(data).is_none() {
+        return Ok((BTreeMap::new(), None));
+    }
+    let (footer, entries) = open_toc(data)?;
+    let mut toc = BTreeMap::new();
+    for entry in entries {
+        insert_latest(&mut toc, entry);
+    }
+    Ok((toc, Some(footer)))
+}
+
+/// Keeps the entry with the highest `data_offset` for a key: the file is
+/// append-only, so the newest copy is the one nearest the end.
+fn insert_latest(toc: &mut BTreeMap<u64, PakEntry>, entry: PakEntry) {
+    match toc.entry(entry.key) {
+        Entry::Occupied(mut slot) => {
+            if entry.data_offset >= slot.get().data_offset {
+                slot.insert(entry);
+            }
+        }
+        Entry::Vacant(slot) => {
+            slot.insert(entry);
+        }
+    }
+}
+
+/// Writes a compacted copy of `data` (only `toc`'s live entries) to
+/// `tmp_path`, with a zero dead-byte footer. Returns the new entries, footer
+/// and file length.
+fn write_compacted(
+    tmp_path: &Path,
+    data: &[u8],
+    toc: &BTreeMap<u64, PakEntry>,
+) -> Result<(Vec<PakEntry>, PakFooter, u64), VfsError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(tmp_path)?;
+    let mut ordered: Vec<PakEntry> = toc.values().copied().collect();
+    ordered.sort_unstable_by_key(|entry| entry.data_offset);
+    let mut entries = Vec::with_capacity(ordered.len());
+    let mut offset = 0u64;
+    for entry in ordered {
+        let range = entry.data_range();
+        let bad_range = || VfsError::CorruptEntry {
+            key: entry.key,
+            reason: format!(
+                "payload range {range:?} is outside the {}-byte file",
+                data.len()
+            ),
+        };
+        let start = usize::try_from(range.start).map_err(|_| bad_range())?;
+        let end = usize::try_from(range.end).map_err(|_| bad_range())?;
+        let payload = data.get(start..end).ok_or_else(bad_range)?;
+        let aligned = align_up_64(offset);
+        if aligned > offset {
+            write_zeros(&mut file, offset, aligned - offset)?;
+        }
+        write_at(&mut file, aligned, payload)?;
+        entries.push(PakEntry {
+            data_offset: aligned,
+            ..entry
+        });
+        offset = aligned + payload.len() as u64;
+    }
+    let index_offset = offset;
+    let toc_bytes = serialize_toc(&entries);
+    write_at(&mut file, index_offset, &toc_bytes)?;
+    let entry_count = u32::try_from(entries.len())
+        .map_err(|_| VfsError::Command("too many entries for one TOC".to_owned()))?;
+    let footer = PakFooter::new(entry_count, index_offset, toc_bytes.len() as u64, 0);
+    let footer_offset = index_offset
+        .checked_add(toc_bytes.len() as u64)
+        .ok_or_else(|| VfsError::Command("pak file exceeds u64 offsets".to_owned()))?;
+    write_at(&mut file, footer_offset, &footer.to_bytes())?;
+    file.sync_all()?;
+    let file_len = footer_offset + FOOTER_SIZE as u64;
+    Ok((entries, footer, file_len))
+}
+
+/// Sibling temporary path used by the atomic compaction.
+fn tmp_path(path: &Path) -> PathBuf {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    PathBuf::from(tmp)
+}
+
+/// Seeks to `offset` and writes `bytes`.
+fn write_at(file: &mut File, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(bytes)
+}
+
+/// Writes `len` zero bytes at `offset` (alignment padding).
+fn write_zeros(file: &mut File, offset: u64, len: u64) -> std::io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    const ZEROS: [u8; 64] = [0; 64];
+    let mut remaining = len;
+    while remaining > 0 {
+        let chunk = remaining.min(ZEROS.len() as u64) as usize;
+        file.write_all(&ZEROS[..chunk])?;
+        remaining -= chunk as u64;
+    }
+    Ok(())
+}
+
+/// Applies `update` to the shared counters, ignoring mutex poisoning.
+fn update_stats(stats: &Mutex<WriterStats>, update: impl FnOnce(&mut WriterStats)) {
+    match stats.lock() {
+        Ok(mut stats) => update(&mut stats),
+        Err(poisoned) => update(&mut poisoned.into_inner()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pak_format::{KIND_SHADER, entry_map, entry_payload, open_toc};
+
+    fn temp_pak(name: &str) -> PathBuf {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("vodka-vfs-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("cache.pak")
+    }
+
+    fn write_entry(writer: &VfsWriter, key: u64, payload: &[u8]) {
+        writer
+            .write(PakWrite {
+                key,
+                compiler_stamp: 1,
+                feature_mask: 0,
+                kind: KIND_SHADER,
+                payload: payload.to_vec(),
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn flush_and_vacuum_round_trip() {
+        let path = temp_pak("round-trip");
+        let writer = VfsWriter::open(&path).unwrap();
+        write_entry(&writer, 1, b"first payload");
+        write_entry(&writer, 2, b"second payload");
+        writer.flush().unwrap();
+        assert!(path.exists());
+
+        let before = writer.generation();
+        let outcome = writer.vacuum().unwrap();
+        assert_eq!(outcome.entries_kept, 2);
+        assert_eq!(outcome.bytes_after, std::fs::metadata(&path).unwrap().len());
+        assert!(outcome.generation > before);
+        assert_eq!(writer.generation(), outcome.generation);
+        assert_eq!(writer.stats().dead_bytes, 0);
+
+        // Replacing a key leaves the old payload dead and the new one wins.
+        write_entry(&writer, 1, b"first payload v2");
+        writer.flush().unwrap();
+        writer.shutdown().unwrap();
+
+        let data = std::fs::read(&path).unwrap();
+        let (footer, entries) = open_toc(&data).unwrap();
+        assert_eq!(footer.entry_count, 2);
+        let entry = entry_map(&entries)[&1];
+        let stored = entry_payload(&data, &entry).unwrap();
+        let plain = lz4_flex::decompress_size_prepended(stored).unwrap();
+        assert_eq!(plain, b"first payload v2");
+    }
+
+    #[test]
+    fn drop_flushes_pending_writes() {
+        let path = temp_pak("drop");
+        {
+            let writer = VfsWriter::open(&path).unwrap();
+            write_entry(&writer, 7, b"kept by drop");
+        }
+        let data = std::fs::read(&path).unwrap();
+        let (_, entries) = open_toc(&data).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key, 7);
+    }
+
+    #[test]
+    fn reopens_an_existing_pak() {
+        let path = temp_pak("reopen");
+        {
+            let writer = VfsWriter::open(&path).unwrap();
+            write_entry(&writer, 1, b"one");
+            writer.flush().unwrap();
+            writer.shutdown().unwrap();
+        }
+        let writer = VfsWriter::open(&path).unwrap();
+        write_entry(&writer, 2, b"two");
+        writer.flush().unwrap();
+        writer.shutdown().unwrap();
+        let data = std::fs::read(&path).unwrap();
+        let (_, entries) = open_toc(&data).unwrap();
+        assert_eq!(entries.len(), 2);
     }
 }
