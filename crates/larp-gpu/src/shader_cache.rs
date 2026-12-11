@@ -97,6 +97,19 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// Flushes the VFS shader cache, if it is open.
+///
+/// The writer batches translations, and the cache lives in a static that is
+/// never dropped: a process that exits right after a burst (a
+/// `prepare-shaders` run) would leave the last batch behind without this.
+pub fn flush_shader_cache() {
+    if let Some(vfs) = VFS.get()
+        && let Err(e) = vfs.flush()
+    {
+        tracing::debug!(error = %e, "shader cache: cannot flush the VFS cache");
+    }
+}
+
 /// Probes the host D3D12 device so view-heap limits and host wave width
 /// match `larp run` before offline cache warming (`prepare-shaders`).
 pub fn prepare_host_for_cache() {
