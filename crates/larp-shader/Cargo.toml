@@ -10,6 +10,9 @@ publish.workspace = true
 [dependencies]
 thiserror.workspace = true
 zlib-rs.workspace = true
+# Feature bitmask and compiler stamp of a translation.
+bitflags.workspace = true
+xxhash-rust.workspace = true
 # Keys of the rules for single programs (`emit::by_hash`).
 blake3.workspace = true
 larp-tracy.workspace = true

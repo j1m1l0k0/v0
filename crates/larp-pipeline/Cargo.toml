@@ -13,6 +13,14 @@ anyhow.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 larp-tracy.workspace = true
+thiserror.workspace = true
+memmap2.workspace = true
+lz4_flex.workspace = true
+xxhash-rust.workspace = true
+bitflags.workspace = true
+crossbeam-channel.workspace = true
+bytemuck.workspace = true
+dashmap.workspace = true
 
 [lints]
 workspace = true

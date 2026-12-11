@@ -48,6 +48,16 @@ opus-pure = "0.2.4"
 # from C++ source with the host compiler, no malloc override).
 mimalloc = { version = "0.1.52", default-features = false }
 
+# The shader cache's virtual file system (`.pak` container, background
+# writer and zero-copy reader).
+memmap2 = "0.9"
+lz4_flex = "0.11"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+bitflags = "2"
+crossbeam-channel = "0.5"
+bytemuck = { version = "1", features = ["derive"] }
+dashmap = "6"
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
