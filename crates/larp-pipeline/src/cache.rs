@@ -1,6 +1,6 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
@@ -9,7 +9,7 @@ use larp_shader::{ShaderFeatures, compute_compiler_stamp, compute_compiler_stamp
 use memmap2::Mmap;
 
 use crate::Converter;
-use crate::pak_format::{self, COMPRESSION_LZ4, COMPRESSION_NONE, KIND_SHADER, PakEntry};
+use crate::pak_format::{self, COMPRESSION_LZ4, COMPRESSION_NONE, KIND_SHADER, PakEntry, PakError};
 use crate::vfs_writer::{PakWrite, VacuumOutcome, VfsError, VfsWriter, WriterStats};
 
 /// Identifies one conversion result.
@@ -139,6 +139,8 @@ pub struct VfsShaderCache {
     entries: DashMap<u64, PakEntry>,
     /// Entries queued in the writer and not yet flushed.
     pending: DashMap<u64, PendingEntry>,
+    /// Serializes remappings so an older mapping never replaces a newer one.
+    refresh_lock: Mutex<()>,
     /// Writer generation the mapping was made from.
     generation: AtomicU64,
     hits: AtomicU64,
@@ -203,6 +205,7 @@ impl VfsShaderCache {
             map: RwLock::new(None),
             entries: DashMap::new(),
             pending: DashMap::new(),
+            refresh_lock: Mutex::new(()),
             generation,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -394,6 +397,10 @@ impl VfsShaderCache {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         };
+        if !self.still_current(key, entry) {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
         let stored = pak_format::entry_payload(map, entry)?;
         match entry.compression {
             COMPRESSION_NONE => out.extend_from_slice(stored),
@@ -442,6 +449,10 @@ impl VfsShaderCache {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         };
+        if !self.still_current(key, entry) {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
         let stored = pak_format::entry_payload(map, entry)?;
         let payload = match entry.compression {
             COMPRESSION_NONE => stored.to_vec(),
@@ -527,24 +538,73 @@ impl VfsShaderCache {
     }
 
     /// Remaps the `.pak` and reloads its table of contents.
+    ///
+    /// Serialized and published atomically: the mapping and the TOC it
+    /// indexes are swapped together under the map write lock, so a reader
+    /// holding the read lock always sees a matching pair. A vacuum that lands
+    /// mid-refresh bumps the generation and the loop retries.
     pub fn refresh(&self) -> std::result::Result<(), VfsError> {
-        let mapped = self.map_file()?;
-        let toc = match &mapped {
-            Some(map) => Some(pak_format::open_toc(map)?),
-            None => None,
-        };
-        {
-            let mut guard = self.map.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-            *guard = mapped;
-        }
-        self.entries.clear();
-        if let Some((_footer, entries)) = toc {
-            for (key, entry) in pak_format::entry_map(&entries) {
-                self.entries.insert(key, entry);
+        let _serial = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for _ in 0..4 {
+            let target = self.writer.generation();
+            let mapped = self.map_file()?;
+            let toc = match &mapped {
+                Some(map) => match pak_format::open_toc(map) {
+                    Ok(toc) => Some(toc),
+                    // No intact footer at all: a fresh or fully corrupt file.
+                    // The writer appends a new TOC after it, so start empty.
+                    Err(PakError::BadMagic | PakError::TooShort { .. }) => {
+                        tracing::warn!(
+                            path = %self.path.display(),
+                            "shader cache: no intact .pak footer, starting empty"
+                        );
+                        None
+                    }
+                    Err(e) => return Err(e.into()),
+                },
+                None => None,
+            };
+            let mut guard = self
+                .map
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.writer.generation() != target {
+                // A compaction landed while this mapping was made: remap.
+                continue;
             }
+            *guard = mapped;
+            self.entries.clear();
+            if let Some((_footer, entries)) = toc {
+                for (key, entry) in pak_format::entry_map(&entries) {
+                    self.entries.insert(key, entry);
+                }
+            }
+            self.generation.store(target, Ordering::Release);
+            return Ok(());
         }
-        self.generation.store(self.writer.generation(), Ordering::Release);
+        tracing::debug!(
+            path = %self.path.display(),
+            "shader cache: the .pak kept changing, keeping the previous mapping"
+        );
         Ok(())
+    }
+
+    /// Publishes the entries the writer already put on disk without forcing a
+    /// durable flush: the mapping is refreshed and settled pending entries are
+    /// dropped. Cheap enough to call when `pending` grows.
+    pub fn settle(&self) -> std::result::Result<(), VfsError> {
+        self.refresh()?;
+        self.settle_pending();
+        Ok(())
+    }
+
+    /// Whether `entry` is still the mapped record of `key`: a refresh may have
+    /// swapped the mapping and the TOC between the lookup and the read.
+    fn still_current(&self, key: u64, entry: &PakEntry) -> bool {
+        self.entries.get(&key).is_some_and(|current| *current == *entry)
     }
 
     /// Drops pending entries the writer has published.
