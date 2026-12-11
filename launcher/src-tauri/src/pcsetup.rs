@@ -248,17 +248,71 @@ fn parse_pagefile(data: &str) -> Pagefile {
     Pagefile::Custom(largest)
 }
 
+fn extract_drive(entry: &str) -> Option<String> {
+    let trimmed = entry.trim().trim_start_matches(r"\??\");
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+/// Drives that have a system-managed pagefile according to `PagingFiles` (and
+/// `ExistingPageFiles` when `PagingFiles` uses `?:\pagefile.sys`), falling back
+/// to `sys_drive` when no explicit drive letter is present (#236).
+fn managed_pagefile_drives(paging_files: &str, existing: Option<&str>, sys_drive: &str) -> Vec<String> {
+    let mut drives = Vec::new();
+    let mut saw_auto = false;
+    for entry in paging_files.split("\\0").map(str::trim).filter(|e| !e.is_empty()) {
+        let parts: Vec<&str> = entry.split_whitespace().collect();
+        let sizes: Vec<u64> = parts.iter().skip(1).filter_map(|p| p.parse().ok()).collect();
+        let is_managed = entry.starts_with('?') || sizes.is_empty() || sizes.iter().all(|&s| s == 0);
+        if !is_managed {
+            continue;
+        }
+        if entry.starts_with('?') {
+            saw_auto = true;
+        } else if let Some(d) = extract_drive(entry)
+            && !drives.contains(&d)
+        {
+            drives.push(d);
+        }
+    }
+    if saw_auto
+        && let Some(existing) = existing
+    {
+        for entry in existing.split("\\0").map(str::trim).filter(|e| !e.is_empty()) {
+            if let Some(d) = extract_drive(entry)
+                && !drives.contains(&d)
+            {
+                drives.push(d);
+            }
+        }
+    }
+    if drives.is_empty() {
+        drives.push(extract_drive(sys_drive).unwrap_or_else(|| "C:".to_owned()));
+    }
+    drives
+}
+
 fn check_pagefile(facts: &Facts) -> Check {
     let title = "Windows pagefile";
-    let state = reg_value(MEMORY_KEY, "PagingFiles").map(|d| parse_pagefile(&d));
+    let raw = reg_value(MEMORY_KEY, "PagingFiles");
+    let state = raw.as_deref().map(parse_pagefile);
     let ram_mb = (facts.ram_gb.max(0.0) * 1024.0) as u64;
     let min_commit_mb: u64 = 36 * 1024;
     let wanted_mb = min_commit_mb.saturating_sub(ram_mb).max(16 * 1024);
     let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
-    let sys_free_gb = free_gb(Path::new(&format!("{sys_drive}\\")));
     match state {
         Some(Pagefile::Managed) => {
-            if let Some(free) = sys_free_gb
+            let existing = reg_value(MEMORY_KEY, "ExistingPageFiles");
+            let drives = managed_pagefile_drives(raw.as_deref().unwrap_or(""), existing.as_deref(), &sys_drive);
+            let best = drives
+                .iter()
+                .filter_map(|d| free_gb(Path::new(&format!("{d}\\"))).map(|free| (d.as_str(), free)))
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((drive, free)) = best
                 && free < 20.0
             {
                 Check::new(
@@ -266,7 +320,7 @@ fn check_pagefile(facts: &Facts) -> Check {
                     title,
                     Status::Warn,
                     format!(
-                        "System managed, but only {free:.1} GB free on {sys_drive} — Windows needs ~20 GB free to grow the pagefile or the game can crash with os error 1455."
+                        "System managed, but only {free:.1} GB free on {drive} — Windows needs ~20 GB free to grow the pagefile or the game can crash with os error 1455."
                     ),
                 )
             } else {
@@ -832,6 +886,17 @@ mod tests {
         assert_eq!(parse_pagefile(r"C:\pagefile.sys 16 4096"), Pagefile::Custom(4096));
         assert_eq!(parse_pagefile(r"C:\pagefile.sys 1024 2048\0D:\pagefile.sys 8192 32768"), Pagefile::Custom(32768));
         assert_eq!(parse_pagefile(""), Pagefile::None);
+        // Issue #236: configured non-C: managed pagefile drive is respected instead of assuming C:.
+        assert_eq!(managed_pagefile_drives(r"g:\pagefile.sys 0 0", None, "C:"), vec!["G:"]);
+        assert_eq!(
+            managed_pagefile_drives(r"C:\pagefile.sys 1024 2048\0G:\pagefile.sys 0 0", None, "C:"),
+            vec!["G:"]
+        );
+        assert_eq!(
+            managed_pagefile_drives(r"?:\pagefile.sys", Some(r"\??\G:\pagefile.sys"), "C:"),
+            vec!["G:"]
+        );
+        assert_eq!(managed_pagefile_drives(r"?:\pagefile.sys", None, "C:"), vec!["C:"]);
     }
 
     #[test]

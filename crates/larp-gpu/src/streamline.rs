@@ -63,6 +63,15 @@ const RESULT_OK: i32 = 0;
 /// `sl::Result::eWarnOutOfVRAM` in Streamline v2.14.16 (`sl_result.h`: 39; 24 is `eErrorExceptionHandler`).
 const RESULT_WARN_OUT_OF_VRAM: i32 = 39;
 
+/// Both `slDLSSGSetOptions` and `slDLSSGGetState` still succeed and populate
+/// state when returning `eWarnOutOfVRAM` (39) on tight-VRAM cards (e.g. 8 GB
+/// GPUs past ~7 GB used). Treating 39 as a failure caused the stuck-FG watchdog
+/// to kill working DLSS Frame Generation every 90 presents.
+#[inline]
+const fn dlssg_result_ok(result: i32) -> bool {
+    result == RESULT_OK || result == RESULT_WARN_OUT_OF_VRAM
+}
+
 const BUFFER_DEPTH: u32 = 0;
 const BUFFER_MOTION_VECTORS: u32 = 1;
 const BUFFER_HUDLESS: u32 = 2;
@@ -979,7 +988,7 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
         };
         // SAFETY: options of the SDK's layout, alive for the call.
         let result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
-        if result == RESULT_OK || result == RESULT_WARN_OUT_OF_VRAM {
+        if dlssg_result_ok(result) {
             if on && try_count < requested {
                 STEPPED_DOWN_MAX.store(try_count, Relaxed);
                 tracing::info!(
@@ -1055,8 +1064,18 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
     let viewport = viewport();
     // SAFETY: a state of the SDK's layout for it to write; no options.
     let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
-    said("slDLSSGGetState", result);
-    if result == 0 {
+    if dlssg_result_ok(result) {
+        if result == RESULT_WARN_OUT_OF_VRAM {
+            static WARNED_VRAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED_VRAM.swap(true, Relaxed) {
+                tracing::info!(
+                    estimated_vram_mb = state.estimated_vram_usage_in_bytes >> 20,
+                    status = format_args!("{:#x}", state.status),
+                    presented = state.num_frames_actually_presented,
+                    "Streamline: slDLSSGGetState returned eWarnOutOfVRAM (39); keeping DLSS-G active with reported state"
+                );
+            }
+        }
         let vsync_ok = state.is_vsync_support_available != 0;
         let encoded = if vsync_ok { 2 } else { 1 };
         if VSYNC_SUPPORTED.swap(encoded, Relaxed) != encoded {
@@ -1068,6 +1087,7 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
         }
         Some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
     } else {
+        said("slDLSSGGetState", result);
         None
     }
 }
@@ -1114,5 +1134,14 @@ mod tests {
     fn dlss_int8_ini_enables_the_package_frame_generation_when_asked() {
         let ini = dlss_int8_ini("Auto-INT8", "Mixed", true);
         assert!(ini.contains("[General]\nEnabled=1\n"), "{ini}");
+    }
+
+    #[test]
+    fn dlssg_result_accepts_ok_and_out_of_vram_warning() {
+        use super::{RESULT_OK, RESULT_WARN_OUT_OF_VRAM, dlssg_result_ok};
+        assert!(dlssg_result_ok(RESULT_OK));
+        assert!(dlssg_result_ok(RESULT_WARN_OUT_OF_VRAM));
+        assert!(!dlssg_result_ok(24)); // eErrorExceptionHandler
+        assert!(!dlssg_result_ok(1));
     }
 }
