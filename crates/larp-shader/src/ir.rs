@@ -15,8 +15,14 @@
 //! operand's whole possible range: from the encoded register up to the
 //! program's VGPR count, all read (and all written, for a destination).
 
-use crate::ShaderError;
 use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
+use crate::{ShaderError, ShaderFeatures, note_feature};
+
+/// Translation version of this module ([`ShaderFeatures::IR_OPT`]): bump
+/// it whenever a change here changes the IR built or optimized, so
+/// [`crate::compute_compiler_stamp`] stops matching translations kept
+/// under the old version.
+pub const MOD_VERSION_HASH: u64 = 0xbb67_ae85_84ca_a73b;
 
 /// One register dword. Scalar codes as in [`Operand::Scalar`]: 0-105 SGPRs,
 /// 106/107 VCC, 108-123 trap temporaries, 124 M0, 126/127 EXEC. Codes from
@@ -160,6 +166,7 @@ impl Inst {
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
+    note_feature(ShaderFeatures::IR_OPT);
     let mut list = gfx10::decode(code)?;
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
