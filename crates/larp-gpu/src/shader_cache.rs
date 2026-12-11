@@ -15,9 +15,11 @@
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 //!
-//! With `LARP_SHADER_CACHE_VFS` set, the same entries also live in a `.pak`
-//! VFS cache beside the directory one ([`VFS`]): read first, and filled from
-//! what the directory cache serves ([`vfs_key`], [`cached`]).
+//! With `LARP_SHADER_CACHE_VFS` on (the default) the entries live in a `.pak`
+//! VFS cache beside the directory one ([`VFS`]) instead of being written as
+//! files: the `.pak` is read first, the directory cache is only read to
+//! migrate what it already holds, and new translations are written to the
+//! `.pak` alone ([`vfs_key`], [`cached`]).
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -26,31 +28,34 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::vfs_writer::VfsError;
 use larp_pipeline::{
-    Cache, Converter, ShaderFeatures, VfsShaderCache, cache_key, compute_compiler_stamp,
+    Cache, CacheKey, Converter, ShaderFeatures, VfsShaderCache, cache_key, compute_compiler_stamp,
 };
 use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
-/// The optional `.pak` cache beside the directory one (`LARP_SHADER_CACHE_VFS`).
+/// The `.pak` cache beside the directory one (`LARP_SHADER_CACHE_VFS`, on
+/// by default).
 static VFS: OnceLock<VfsShaderCache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
-/// The switch that keeps translations in the `.pak` VFS cache beside the
-/// directory cache; off unless asked.
+/// The switch that keeps translations in the `.pak` VFS cache: on by
+/// default, and the directory cache alone is used when it is set to
+/// `0`/`off`/`false`/`no` (or when the `.pak` cannot be opened).
 const VFS_SWITCH: &str = "LARP_SHADER_CACHE_VFS";
 
-/// Whether `value` asks for the VFS cache: "1", "on", "true" or "yes",
-/// case-insensitively (and around spaces). Nothing else does, so it is off
-/// by default.
+/// Whether `value` asks for the VFS cache: on unless it is one of the
+/// disabling words ("0", "off", "false", "no"), case-insensitively and
+/// around spaces. Unset or empty keeps the default (on), so the `.pak` is
+/// the store and the directory cache the opt-out.
 fn vfs_enabled_value(value: Option<&str>) -> bool {
     let Some(value) = value else {
-        return false;
+        return true;
     };
     let value = value.trim();
-    ["1", "on", "true", "yes"]
+    !["0", "off", "false", "no"]
         .iter()
         .any(|word| value.eq_ignore_ascii_case(word))
 }
@@ -556,8 +561,15 @@ fn cached(
     let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let key = vfs_key(id, &input);
-    // The VFS cache first: it is the faster read, and the directory cache
-    // below translates (and fills it) on a miss.
+    let converter = Translate {
+        id,
+        translate,
+        ran: AtomicBool::new(false),
+        instrumented: Mutex::new(None),
+    };
+    // With the VFS cache open the `.pak` is the only place a translation is
+    // written: the directory cache is read once more to migrate what it
+    // already holds, never filled again.
     if let Some(vfs) = VFS.get() {
         match vfs.get(key, ShaderFeatures::all()) {
             Ok(Some(bytes)) => {
@@ -566,21 +578,34 @@ fn cached(
                     tracing::trace!(key, "shader cache: from the VFS cache");
                     return Ok(shader);
                 }
-                tracing::debug!(key, "shader cache: VFS entry unreadable, trying the directory cache");
+                tracing::debug!(key, "shader cache: VFS entry unreadable, translating again");
             }
             Ok(None) => {}
             Err(e) => tracing::debug!(
                 error = %e,
-                "shader cache: VFS lookup failed, trying the directory cache"
+                "shader cache: VFS lookup failed, translating again"
             ),
         }
+        // Migration read of the directory cache: a hit is copied into the
+        // `.pak` with the same encoded bytes, and nothing is written beside it.
+        let path = cache.path_for(&CacheKey::new(&converter, &input));
+        if let Some(bytes) = std::fs::read(&path).ok()
+            && let Some(shader) = decode(&bytes)
+        {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            tracing::trace!(
+                path = %path.display(),
+                "shader cache: from the directory cache, migrating to the VFS cache"
+            );
+            let (features, stamp) = converter.stored_features(false);
+            insert_into_vfs(vfs, key, features, stamp, bytes);
+            return Ok(shader);
+        }
+        let (shader, features, stamp) = (converter.translate)(container)?;
+        insert_into_vfs(vfs, key, features, stamp, encode(&shader));
+        MISSES.fetch_add(1, Ordering::Relaxed);
+        return Ok(shader);
     }
-    let converter = Translate {
-        id,
-        translate,
-        ran: AtomicBool::new(false),
-        instrumented: Mutex::new(None),
-    };
     for _ in 0..2 {
         let path = cache
             .get_or_convert(&converter, &input)
@@ -599,25 +624,6 @@ fn cached(
             };
             counter.fetch_add(1, Ordering::Relaxed);
             tracing::trace!(path = %path.display(), "shader cache: {what}");
-            // Fill the VFS cache with what the directory cache just served,
-            // with the same encoded bytes.
-            if let Some(vfs) = VFS.get()
-                && let Some(bytes) = bytes
-            {
-                let (features, stamp) = converter.stored_features(ran);
-                if let Err(e) = vfs.insert_with_stamp(key, features, stamp, bytes) {
-                    tracing::debug!(error = %e, "shader cache: cannot add the entry to the VFS cache");
-                }
-                // The pending map keeps a copy of every payload until the
-                // writer's TOC is remapped; settle it once it grows, or a long
-                // `prepare-shaders` run would hold the whole cache in memory.
-                const PENDING_LIMIT: usize = 4096;
-                if vfs.stats().pending > PENDING_LIMIT
-                    && let Err(e) = vfs.settle()
-                {
-                    tracing::debug!(error = %e, "shader cache: cannot settle the VFS pending entries");
-                }
-            }
             return Ok(shader);
         }
         tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
@@ -625,6 +631,30 @@ fn cached(
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container).map(|(shader, _, _)| shader)
+}
+
+/// Files one payload in the VFS cache, best effort: a stopped writer or a
+/// failed write must not fail the translation that produced it.
+fn insert_into_vfs(
+    vfs: &VfsShaderCache,
+    key: u64,
+    features: ShaderFeatures,
+    stamp: u64,
+    bytes: Vec<u8>,
+) {
+    if let Err(e) = vfs.insert_with_stamp(key, features, stamp, bytes) {
+        tracing::debug!(error = %e, "shader cache: cannot add the entry to the VFS cache");
+        return;
+    }
+    // The pending map keeps a copy of every payload until the writer's TOC is
+    // remapped; settle it once it grows, or a long `prepare-shaders` run would
+    // hold the whole cache in memory.
+    const PENDING_LIMIT: usize = 4096;
+    if vfs.stats().pending > PENDING_LIMIT
+        && let Err(e) = vfs.settle()
+    {
+        tracing::debug!(error = %e, "shader cache: cannot settle the VFS pending entries");
+    }
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -885,13 +915,24 @@ mod tests {
 
     #[test]
     fn the_vfs_switch_reads_its_words() {
-        for on in ["1", "on", "true", "yes", "ON", "True", "YES", " on "] {
-            assert!(vfs_enabled_value(Some(on)), "{on:?} asks for the VFS cache");
-        }
-        for off in [
+        for on in [
             None,
             Some(""),
             Some(" "),
+            Some("1"),
+            Some("on"),
+            Some("true"),
+            Some("yes"),
+            Some("ON"),
+            Some("True"),
+            Some("YES"),
+            Some(" on "),
+            Some("2"),
+            Some("maybe"),
+        ] {
+            assert!(vfs_enabled_value(on), "{on:?} keeps the VFS cache on");
+        }
+        for off in [
             Some("0"),
             Some("off"),
             Some("false"),
@@ -899,10 +940,9 @@ mod tests {
             Some("OFF"),
             Some("False"),
             Some("No"),
-            Some("2"),
-            Some("maybe"),
+            Some(" no "),
         ] {
-            assert!(!vfs_enabled_value(off), "{off:?} leaves the VFS cache off");
+            assert!(!vfs_enabled_value(off), "{off:?} turns the VFS cache off");
         }
     }
 
