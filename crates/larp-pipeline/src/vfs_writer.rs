@@ -330,7 +330,7 @@ impl Worker {
             match rx.recv_timeout(BATCH_INTERVAL) {
                 Ok(WriterCommand::Write(write)) => {
                     self.pending.push(write);
-                    if self.pending.len() >= BATCH_MAX_ENTRIES && self.flush().is_err() {
+                    if self.pending.len() >= BATCH_MAX_ENTRIES && self.flush_batch().is_err() {
                         // The file may be inconsistent: stop answering.
                         // Foreground callers observe the disconnect.
                         break;
@@ -345,7 +345,9 @@ impl Worker {
                     }
                 }
                 Ok(WriterCommand::Vacuum(ack)) => {
-                    let result = self.flush().and_then(|()| self.compact());
+                    // A durable flush would already auto-vacuum; the soft flush
+                    // keeps the dead bytes for the explicit compaction below.
+                    let result = self.flush_batch().and_then(|()| self.compact());
                     let failed = result.is_err();
                     let _ = ack.send(result);
                     if failed {
@@ -358,7 +360,7 @@ impl Worker {
                     break;
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    if !self.pending.is_empty() && self.flush().is_err() {
+                    if !self.pending.is_empty() && self.flush_batch().is_err() {
                         break;
                     }
                 }
@@ -373,7 +375,23 @@ impl Worker {
 
     /// Appends the pending batch, a fresh TOC and footer, syncs, and vacuums
     /// when the file got too holey.
+    ///
+    /// `durable` marks a commit point (an explicit flush, vacuum, shutdown or
+    /// disconnect): only then are the bytes fsynced and the automatic vacuum
+    /// considered. The periodic batch flush skips both: the `.pak` is a cache,
+    /// the previous footer stays intact (append-only), and a crash simply
+    /// recovers it by the backwards scan. Paying an fsync and a full-file
+    /// rewrite every 32 entries made the writer I/O bound.
     fn flush(&mut self) -> Result<(), VfsError> {
+        self.flush_impl(true)
+    }
+
+    /// The periodic batch flush: no fsync, no automatic vacuum.
+    fn flush_batch(&mut self) -> Result<(), VfsError> {
+        self.flush_impl(false)
+    }
+
+    fn flush_impl(&mut self, durable: bool) -> Result<(), VfsError> {
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -431,7 +449,9 @@ impl Worker {
             .map_err(|_| VfsError::Command("too many entries for one TOC".to_owned()))?;
         let footer = PakFooter::new(entry_count, index_offset, toc_bytes.len() as u64, dead_bytes);
         write_at(&mut self.file, footer_offset, &footer.to_bytes())?;
-        self.file.sync_data()?;
+        if durable {
+            self.file.sync_data()?;
+        }
 
         self.file_len = footer_offset + FOOTER_SIZE as u64;
         self.footer = Some(footer);
@@ -440,7 +460,7 @@ impl Worker {
             stats.bytes_written += written;
             stats.dead_bytes = dead_bytes;
         });
-        if footer.vacuum_needed(self.file_len) {
+        if durable && footer.vacuum_needed(self.file_len) {
             self.compact()?;
         }
         Ok(())
