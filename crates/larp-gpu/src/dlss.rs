@@ -126,12 +126,25 @@ fn upscaler_of(taken: u64) -> u32 {
     (taken >> UPSCALER_SHIFT) as u32
 }
 
-/// The upscaler asked for, as it can answer: the default is DLSS where it
-/// is ready, else FSR where it is, else the title's own; one asked that is
+/// The upscalers a run that asked for none tries, in order: the card's own
+/// maker's first (XeSS on Intel, where it runs on the XMX units), then DLSS
+/// and FSR.
+fn preference(vendor: Option<crate::cardvendor::GpuVendor>) -> [u32; 3] {
+    match vendor {
+        Some(vendor) if vendor.is_intel() => [XESS, FSR, DLSS],
+        _ => [DLSS, FSR, XESS],
+    }
+}
+
+/// The upscaler asked for, as it can answer: the default is the first of
+/// [`preference`] that is ready, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
     match ASKED_UPSCALER.load(Relaxed) {
-        DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
+        DEFAULT => preference(crate::host::host().map(|h| h.vendor()))
+            .into_iter()
+            .find(|&u| ready(u))
+            .unwrap_or(OWN),
         u if ready(u) => u,
         _ => OWN,
     }
@@ -1813,7 +1826,7 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{perf_quality, sanitize_pre_exposure};
+    use super::{DLSS, FSR, XESS, perf_quality, preference, sanitize_pre_exposure};
 
     #[test]
     fn sanitize_pre_exposure_guards_non_finite_and_non_positive() {
@@ -1839,6 +1852,22 @@ mod tests {
                 let width = lines.min(output / 16).max(1) * 16;
                 assert_eq!(perf_quality(width as f32 / output as f32), expected, "{output} at {scale}");
             }
+        }
+    }
+
+    /// An Intel card tries XeSS first (it is Intel's, on the XMX units);
+    /// every other card keeps DLSS's and FSR's order, with XeSS last.
+    #[test]
+    fn intel_tries_xess_first() {
+        let arc = Some(crate::cardvendor::GpuVendor::from_pci(0x8086));
+        assert_eq!(preference(arc), [XESS, FSR, DLSS]);
+        for vendor in [
+            Some(crate::cardvendor::GpuVendor::from_pci(0x10de)),
+            Some(crate::cardvendor::GpuVendor::from_pci(0x1002)),
+            None,
+        ] {
+            assert_eq!(preference(vendor)[..2], [DLSS, FSR]);
+            assert_eq!(preference(vendor)[2], XESS);
         }
     }
 }

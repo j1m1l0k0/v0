@@ -24,8 +24,13 @@ fn is_driver_cache(path: &str) -> bool {
     path.to_ascii_lowercase().contains("\\nvidia\\dxcache\\")
 }
 
-/// Called from periodic host maintenance. Scans and trims on its own worker.
+/// Called from periodic host maintenance. Scans and trims on its own worker,
+/// on NVIDIA's card only: the cache it looks for is the NVIDIA driver's
+/// ([`is_driver_cache`]), and elsewhere there is nothing to find.
 pub(crate) fn start() {
+    if !crate::host::host().is_some_and(|h| h.vendor().is_nvidia()) {
+        return;
+    }
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
         let Some((every, trim)) = switch() else {

@@ -1558,6 +1558,23 @@ mod tests {
         }
     }
 
+    /// The auto category target follows the card: a 16 GB card (an Arc A770,
+    /// say) is over the 10 GiB threshold and keeps the title's native
+    /// streaming budgets; a smaller one gets a third of the lesser of its
+    /// memory and the process budget, on the 64 KiB grid.
+    #[test]
+    fn auto_category_target_follows_the_card() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        assert_eq!(auto_category_target(0, 15 * GIB, 16 * GIB), 0);
+        // What the launch asked for is kept whatever the card.
+        assert_eq!(auto_category_target(2500 * MIB, 15 * GIB, 16 * GIB), 2500 * MIB);
+        // 8 GiB / 3 = 0xAAAA_AAAA, cut to the grid.
+        assert_eq!(auto_category_target(0, 8 * GIB, 8 * GIB), 0xAAAA_0000);
+        // No size known: nothing to scale by.
+        assert_eq!(auto_category_target(0, 8 * GIB, 0), 0);
+    }
+
     #[test]
     fn map_reuses_both_small_page_classes_at_the_budget() {
         with_map_pool(2 * PAGE as u64, 4, |t, st| {
