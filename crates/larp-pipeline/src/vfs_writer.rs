@@ -347,11 +347,16 @@ impl Worker {
                 Ok(WriterCommand::Vacuum(ack)) => {
                     // A durable flush would already auto-vacuum; the soft flush
                     // keeps the dead bytes for the explicit compaction below.
-                    let result = self.flush_batch().and_then(|()| self.compact());
-                    let failed = result.is_err();
-                    let _ = ack.send(result);
-                    if failed {
-                        break;
+                    match self.flush_batch() {
+                        Err(e) => {
+                            let _ = ack.send(Err(e));
+                            break;
+                        }
+                        Ok(()) => {
+                            // A failed compaction leaves the old file
+                            // consistent: report it but keep the writer alive.
+                            let _ = ack.send(self.compact());
+                        }
                     }
                 }
                 Ok(WriterCommand::Shutdown(ack)) => {
@@ -460,8 +465,13 @@ impl Worker {
             stats.bytes_written += written;
             stats.dead_bytes = dead_bytes;
         });
-        if durable && footer.vacuum_needed(self.file_len) {
-            self.compact()?;
+        if durable && footer.vacuum_needed(self.file_len)
+            && let Err(e) = self.compact()
+        {
+            // The old file is still consistent: a failed compaction (a
+            // rename held by a scanner, a full disk) must not kill the
+            // writer for the rest of the process.
+            tracing::warn!(error = %e, "shader cache: compaction failed, keeping the current file");
         }
         Ok(())
     }
