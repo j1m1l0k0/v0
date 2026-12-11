@@ -1010,12 +1010,24 @@ fn queue(p: &Arc<Pending>) {
 /// `LARP_LAZY_PIPELINES=1`: skip eager preloading of all ~93k listed/created
 /// pipelines and compile only the pipelines actually drawn or dispatched
 /// (used by automated benchmarks to iterate on compiler changes in ~1 min).
+/// Unset on an Intel card it is on too: Intel's compiler is slow and crashes
+/// the driver under the bulk compile, so only what is drawn is compiled.
 fn lazy_pipelines() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_LAZY_PIPELINES")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        let setting = std::env::var("LARP_LAZY_PIPELINES").ok();
+        let intel = crate::host::host().is_some_and(|h| h.vendor().is_intel());
+        lazy_for(setting.as_deref(), intel)
     })
+}
+
+/// [`lazy_pipelines`] for the env value (none: unset) on a host that is
+/// Intel's (`intel`) or not.
+fn lazy_for(setting: Option<&str>, intel: bool) -> bool {
+    match setting {
+        Some(v) => matches!(v.trim(), "1" | "on" | "true"),
+        None => intel,
+    }
 }
 
 /// At the title's creation of a pipeline: the one with its key, queued for
@@ -1598,12 +1610,23 @@ fn worker_count() -> (usize, usize) {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
-    let (workers, while_held) = match asked {
-        Some(n) => (n, n),
-        None => (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib)),
-    };
+    let intel = crate::host::host().is_some_and(|h| h.vendor().is_intel());
+    let (workers, while_held) = workers_for(asked, logical, ram_gib, intel);
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
+}
+
+/// [`worker_count`]'s counts: the asked number for both, else the defaults by
+/// CPU and RAM, capped at two on Intel - its compiler takes hundreds of MB to
+/// gigabytes a compile, and the driver crashes under a wide burst.
+fn workers_for(asked: Option<usize>, logical: usize, ram_gib: Option<u64>, intel: bool) -> (usize, usize) {
+    match asked {
+        Some(n) => (n, n),
+        None => {
+            let (steady, held) = (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib));
+            if intel { (steady.min(2), held.min(2)) } else { (steady, held) }
+        }
+    }
 }
 
 /// Tightest of Windows virtual commit headroom (`ullAvailPageFile`) and
@@ -2062,6 +2085,20 @@ mod tests {
         assert_eq!(effective_compile_slots(1, Some(0)), 1);
         assert_eq!(effective_compile_slots(0, None), 1);
         assert_eq!(effective_compile_slots(0, Some(0)), 1);
+    }
+
+    #[test]
+    fn an_intel_host_compiles_two_at_a_time_and_lazily() {
+        // 16 threads, 32 GB: eight workers elsewhere.
+        assert_eq!(workers_for(None, 16, Some(31), false), (8, 8));
+        assert_eq!(workers_for(None, 16, Some(31), true), (2, 2));
+        // What was asked wins, Intel or not.
+        assert_eq!(workers_for(Some(6), 16, Some(31), true), (6, 6));
+        // Lazy pipelines: the env value when set, else on for Intel.
+        assert!(!lazy_for(None, false));
+        assert!(lazy_for(None, true));
+        assert!(!lazy_for(Some("0"), true));
+        assert!(lazy_for(Some("1"), false));
     }
 
     #[test]
