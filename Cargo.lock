@@ -409,6 +409,7 @@ dependencies = [
  "crossbeam-channel",
  "dashmap",
  "larp-core",
+ "larp-shader",
  "larp-tracy",
  "lz4_flex",
  "memmap2",
