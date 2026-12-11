@@ -194,12 +194,22 @@ Assert-BuildId 'vodka-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $bui
 # build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
 $shaderSource = Join-Path $repo 'shaders\replace'
 $shaderOutput = Join-Path $repo 'target\shader-replace'
+# Exclude shaders listed in RETIRED (crates/larp-gpu/src/shader_replace.rs) so clean installs
+# do not ship unused graphics-stage replacements or log "is retired" lines on boot (#227).
+$shaderReplaceRs = Get-Content -Raw (Join-Path $repo 'crates\larp-gpu\src\shader_replace.rs')
+$retiredBlock = [regex]::Match($shaderReplaceRs, '(?s)const RETIRED:\s*&\[&str\]\s*=\s*&\[(.*?)\];').Groups[1].Value
+$retiredShaders = @([regex]::Matches($retiredBlock, '"([0-9a-f]{16}\.(?:compute|pixel|vertex|mesh))"') |
+    ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() })
 $latestInclude = Get-ChildItem -LiteralPath (Join-Path $repo 'shaders') -File -Recurse |
     Where-Object Extension -In '.hlsli', '.h' |
     Sort-Object LastWriteTimeUtc -Descending |
     Select-Object -First 1
 $sources = @(Get-ChildItem -LiteralPath $shaderSource -File |
-    Where-Object Extension -In '.hlsl', '.views', '.interface')
+    Where-Object Extension -In '.hlsl', '.views', '.interface' |
+    Where-Object {
+        $stem = [IO.Path]::GetFileNameWithoutExtension($_.Name).ToLowerInvariant()
+        $retiredShaders -notcontains $stem
+    })
 if (-not ($sources | Where-Object Extension -EQ '.hlsl')) { throw 'No replacement shader sources found.' }
 
 $shaderFiles = foreach ($source in $sources) {

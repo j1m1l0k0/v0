@@ -94,6 +94,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'hidePipelineBanner',
+    label: 'Hide Compiling Pipelines Banner',
+    description: 'Hides the top-of-screen "Compiling pipelines" progress bar while keeping background pipeline compilation active.',
+    control: 'toggle',
+  },
+  {
     key: 'dsTriggers',
     label: 'DualSense Adaptive Triggers',
     description: 'Sends the game\'s own PS5 trigger effects to L2/R2 (gun resistance, the throttle notch in cars), with the PS5 rumble curve and the light bar. USB and Bluetooth; turns on by itself when a DualSense is connected.',
@@ -148,6 +154,34 @@ export const launchFields: LaunchFieldMeta[] = [
     key: 'vsync',
     label: 'VSync',
     description: 'Locks presents to your display refresh (sync interval 1) to eliminate screen tearing, including with DLSS Frame Generation when supported by your driver.',
+    control: 'toggle',
+  },
+  {
+    key: 'gameLanguage',
+    label: 'Game Language',
+    description: 'Overrides the in-game text and subtitle language (LARP_GAME_LANGUAGE). Leave on System Default to match Windows.',
+    control: 'select',
+    choices: [
+      ['auto', 'System Default'],
+      ['en-US', 'English'],
+      ['fr-FR', 'Français'],
+      ['de-DE', 'Deutsch'],
+      ['it-IT', 'Italiano'],
+      ['es-ES', 'Español (España)'],
+      ['es-MX', 'Español (Latinoamérica)'],
+      ['pt-BR', 'Português (Brasil)'],
+      ['pt-PT', 'Português (Portugal)'],
+      ['ru-RU', 'Русский'],
+      ['pl-PL', 'Polski'],
+      ['ko-KR', '한국어'],
+      ['zh-CN', '简体中文'],
+      ['zh-TW', '繁體中文'],
+    ],
+  },
+  {
+    key: 'autoMinimize',
+    label: 'Minimize Launcher While Playing',
+    description: 'Minimizes the launcher window when the game starts and restores it on exit. Also prevents the launcher window from interfering with NVIDIA Instant Replay.',
     control: 'toggle',
   },
   {
@@ -227,6 +261,15 @@ export const launchFields: LaunchFieldMeta[] = [
     min: 1,
     placeholder: 'Default',
     unit: 'MB',
+  },
+  {
+    key: 'keptMipsMb',
+    label: 'Texture Retention Cache Budget',
+    description: 'Optional MiB cap (LARP_KEPT_MIPS_MB) for keeping streamed texture mips resident in VRAM. Leave blank for Auto (128–512 MiB); 16–32 GB GPUs can raise this (e.g. 1024–2048) to reduce re-uploads.',
+    control: 'integer',
+    min: 1,
+    placeholder: 'Auto',
+    unit: 'MiB',
   },
   {
     key: 'dstorageCacheGb',
@@ -380,6 +423,7 @@ export const graphicsTabFields: string[] = [
   'texture_detail',
   'gamma',
   'perfOverlay',
+  'hidePipelineBanner',
 ]
 
 /** DualSense options shown on the Controls page. */
@@ -414,7 +458,7 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['skipIntro', 'weatherFix']
+export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
@@ -425,6 +469,7 @@ export const advancedEngineFields: string[] = [
   'mipBias',
   'streamBudget',
   'cardBudget',
+  'keptMipsMb',
   'dstorageCacheGb',
   'scaling_mode',
   'taa',
@@ -439,7 +484,7 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 export const friendlyDescriptions: Record<string, string> = {
   display_mode: 'Borderless fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed uses a standard movable frame. Alt+Enter toggles anytime.',
   hdr: 'HDR10 output (BT.2020 PQ). Requires Windows HDR enabled on an HDR display; falls back cleanly to SDR otherwise (applies on next launch).',
-  resolution: 'Output display resolution.',
+  resolution: 'Output display resolution. 16:10 sizes (2560×1600, 1920×1200, ...) turn on the bundled any-resolution patches (VI-Ultrawide) automatically; uw-options.ini is not used with them.',
   frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.',
   upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (Series X only, needs the most VRAM).',
