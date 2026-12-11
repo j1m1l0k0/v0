@@ -8,9 +8,14 @@
 //! rewrites the TOC plus [`crate::pak_format::PakFooter`] after them.
 //!
 //! When dead space grows past a quarter of the file, the writer compacts the
-//! `.pak` into `cache.pak.tmp`, keeps only live payloads and atomically
-//! renames it over the old file. The [`VfsWriter::generation`] counter is
-//! bumped at that point so mapped readers know to reopen.
+//! `.pak` into a sibling temporary file, keeps only live payloads and
+//! atomically renames it over the old file. The [`VfsWriter::generation`]
+//! counter is bumped at that point so mapped readers know to reopen.
+//!
+//! One writer owns a `.pak` at a time: opening takes an exclusive OS lock on
+//! `<pak>.lock`, so a second process (or handle) fails with
+//! [`VfsError::Busy`] instead of interleaving appends. Readers do not take
+//! the lock: they only map and validate the footer.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -90,6 +95,8 @@ pub struct WriterStats {
 pub enum VfsError {
     #[error(transparent)]
     Pak(#[from] PakError),
+    #[error(transparent)]
+    Policy(#[from] larp_core::PolicyError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("vfs writer is no longer running")]
@@ -98,6 +105,8 @@ pub enum VfsError {
     WorkerPanicked,
     #[error("vfs writer rejected the command: {0}")]
     Command(String),
+    #[error("another writer owns {path}")]
+    Busy { path: PathBuf },
     #[error("corrupt shader cache entry {key:#018x}: {reason}")]
     CorruptEntry { key: u64, reason: String },
 }
@@ -131,6 +140,8 @@ const COMMAND_CAPACITY: usize = 1024;
 pub struct VfsWriter {
     /// The `.pak` this writer owns.
     pub(crate) path: PathBuf,
+    /// Exclusive OS lock on `<pak>.lock`, held for the writer's lifetime.
+    _lock: File,
     /// Commands to the writer thread.
     pub(crate) tx: Sender<WriterCommand>,
     /// Bumped on every atomic vacuum, so mapped readers remap.
@@ -144,15 +155,25 @@ pub struct VfsWriter {
 impl VfsWriter {
     /// Opens (or creates) the `.pak` at `path` and starts its writer thread.
     ///
+    /// Takes the exclusive lock on `<pak>.lock` first: a second writer for
+    /// the same file fails with [`VfsError::Busy`]. The path must be outside
+    /// the larp source tree ([`larp_core::ensure_outside_repo`]), like every
+    /// other place game-derived data is written.
+    ///
     /// An existing file is scanned for the newest valid footer and its TOC is
     /// loaded, later entries for the same key replacing earlier ones.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, VfsError> {
         let path = path.into();
+        larp_core::ensure_outside_repo(&path)?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
+        let lock = open_lock(&path)?;
+        // Temporary files of a writer that died mid-vacuum are ours to clean:
+        // the lock proves no other writer is alive.
+        remove_stale_temporaries(&path);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -188,6 +209,7 @@ impl VfsWriter {
             .spawn(move || worker.run(rx))?;
         Ok(VfsWriter {
             path,
+            _lock: lock,
             tx,
             generation,
             stats,
@@ -437,7 +459,7 @@ impl Worker {
                 return Err(err);
             }
         };
-        if let Err(err) = std::fs::rename(&tmp_path, &self.path) {
+        if let Err(err) = replace_file(&tmp_path, &self.path) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(err.into());
         }
@@ -549,10 +571,100 @@ fn write_compacted(
 }
 
 /// Sibling temporary path used by the atomic compaction.
+///
+/// Carries the process id and a per-call counter like the other atomic
+/// writers of the workspace: a leaked temporary of a crashed writer can never
+/// be mistaken for (or truncated by) a live one.
 fn tmp_path(path: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(".tmp-{}-{n}", std::process::id()));
     PathBuf::from(tmp)
+}
+
+/// Opens (creating) `<pak>.lock` and takes an exclusive OS lock on it.
+///
+/// On Windows the standard library opens files with full sharing, so a plain
+/// `open` would let two writers interleave appends; this handle is opened
+/// with no sharing at all, which makes the second opener fail with
+/// [`VfsError::Busy`]. The lock is released when the returned handle (and
+/// the [`VfsWriter`] holding it) closes.
+fn open_lock(path: &Path) -> Result<File, VfsError> {
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock_path = PathBuf::from(lock_path);
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        /// `FILE_SHARE_NONE`: no other handle may open the lock file.
+        const FILE_SHARE_NONE: u32 = 0;
+        options.share_mode(FILE_SHARE_NONE);
+    }
+    match options.open(&lock_path) {
+        Ok(file) => Ok(file),
+        Err(e) if is_lock_contention(&e) => Err(VfsError::Busy { path: lock_path }),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether an open error means another handle holds the lock.
+///
+/// Windows reports a share-mode collision as `ERROR_SHARING_VIOLATION` (32),
+/// which the standard library maps to `Other`, and as access denied (5),
+/// which it maps to `PermissionDenied`; Unix locks report both as
+/// `WouldBlock`.
+fn is_lock_contention(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+    ) || error.raw_os_error() == Some(32)
+}
+
+/// Removes temporaries a dead writer left behind.
+///
+/// Runs only while holding the writer lock, so every `<pak>.tmp-*` found is
+/// orphaned (its writer is gone) and safe to delete.
+fn remove_stale_temporaries(path: &Path) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Some(name) = path.file_name() else {
+        return;
+    };
+    let prefix = format!("{}.tmp-", name.to_string_lossy());
+    let Ok(dir) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in dir.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Renames `tmp` over `path`, retrying while a mapped reader or an
+/// antivirus/indexer holds the destination.
+///
+/// Readers map the `.pak` read-only, and Rust opens files with delete sharing
+/// on Windows, so the rename normally succeeds; the retry covers the short
+/// windows where a scanner opened the file without sharing.
+fn replace_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    const ATTEMPTS: u32 = 20;
+    const BACKOFF: Duration = Duration::from_millis(25);
+    let mut attempt = 0;
+    loop {
+        match std::fs::rename(tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(BACKOFF);
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Seeks to `offset` and writes `bytes`.
@@ -670,5 +782,46 @@ mod tests {
         let data = std::fs::read(&path).unwrap();
         let (_, entries) = open_toc(&data).unwrap();
         assert_eq!(entries.len(), 2);
+    }
+
+    #[test]
+    fn one_writer_per_pak() {
+        let path = temp_pak("busy");
+        let writer = VfsWriter::open(&path).unwrap();
+        // The lock is exclusive: a second writer must not interleave appends.
+        match VfsWriter::open(&path) {
+            Err(VfsError::Busy { .. }) => {}
+            Err(other) => panic!("expected Busy, got {other}"),
+            Ok(second) => {
+                second.shutdown().unwrap();
+                panic!("a second writer opened the same pak");
+            }
+        }
+        drop(writer);
+        // Dropping the first writer releases the lock.
+        VfsWriter::open(&path).unwrap().shutdown().unwrap();
+    }
+
+    #[test]
+    fn stale_temporaries_are_cleaned_on_open() {
+        let path = temp_pak("stale");
+        let stale = tmp_path(&path);
+        std::fs::write(&stale, b"left by a dead writer").unwrap();
+        let writer = VfsWriter::open(&path).unwrap();
+        assert!(!stale.exists());
+        writer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn refuses_a_path_inside_the_repository() {
+        let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("cache.pak");
+        match VfsWriter::open(&inside) {
+            Err(VfsError::Policy(_)) => {}
+            Err(other) => panic!("expected Policy, got {other}"),
+            Ok(writer) => {
+                writer.shutdown().unwrap();
+                panic!("the writer accepted a path inside the repository");
+            }
+        }
     }
 }

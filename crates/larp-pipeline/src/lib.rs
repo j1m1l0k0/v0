@@ -13,7 +13,10 @@ mod cache;
 pub mod pak_format;
 pub mod vfs_writer;
 
-pub use cache::{Cache, CacheKey, VfsCacheStats, VfsShaderCache};
+pub use cache::{
+    Cache, CacheKey, VfsCacheStats, VfsShaderCache, cache_key, entry_is_valid,
+    entry_is_valid_with_override,
+};
 
 /// A deterministic transformation of one input into one output.
 pub trait Converter: Send + Sync {

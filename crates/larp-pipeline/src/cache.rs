@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use dashmap::DashMap;
-use larp_shader::{ShaderFeatures, compute_compiler_stamp};
+use larp_shader::{ShaderFeatures, compute_compiler_stamp, compute_compiler_stamp_with_override};
 use memmap2::Mmap;
 
 use crate::Converter;
@@ -124,10 +124,12 @@ struct PendingEntry {
 /// background [`VfsWriter`] thread appends translations and compacts the
 /// file when dead space grows.
 ///
-/// Lookups are keyed by the shader's content key and validated against the
-/// [`ShaderFeatures`] the shader would use and the compiler stamp computed
-/// from them: a change to one feature's module version only invalidates the
-/// shaders whose feature mask contains that feature.
+/// Keys are content keys combined with the translator's identity
+/// ([`VfsShaderCache::cache_key`]), and every entry carries the
+/// [`ShaderFeatures`] mask its translation used plus the compiler stamp of
+/// that mask. A lookup validates the stored entry against the features this
+/// build supports: a change to one module's version only invalidates the
+/// shaders whose mask contains that module.
 pub struct VfsShaderCache {
     path: PathBuf,
     writer: VfsWriter,
@@ -142,6 +144,51 @@ pub struct VfsShaderCache {
     hits: AtomicU64,
     misses: AtomicU64,
     inserts: AtomicU64,
+}
+
+/// The key of one cached translation: the shader's content hash, the
+/// translator's identity and the screen effects left out of the program.
+///
+/// The `.pak` stores one `u64` per entry, so the three inputs are folded
+/// with XXH3 here; the legacy directory cache instead hashes them into a
+/// [`CacheKey`]. Keeping the translator identity in the key is what stops a
+/// rebuilt translator from serving old translations (the compiler stamp
+/// alone only covers the feature modules).
+pub fn cache_key(container_hash: u64, translator_identity: u64, postfx_strips: u64) -> u64 {
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    hasher.update(&container_hash.to_le_bytes());
+    hasher.update(&translator_identity.to_le_bytes());
+    hasher.update(&postfx_strips.to_le_bytes());
+    hasher.digest()
+}
+
+/// Whether a stored entry can be served to a shader translated by this build.
+///
+/// The entry is valid when every feature its translation used is still
+/// supported (`supported` contains the stored mask) and its stamp is still
+/// the stamp of that mask under the current module versions. A version bump
+/// of one module therefore invalidates exactly the entries whose mask
+/// contains it; entries that never used it keep their stamp and stay hits.
+///
+/// A newly instrumented feature must bump the base module version
+/// ([`ShaderFeatures::GFX10_BASE`], which every translation uses): entries
+/// stored before it existed cannot know they should have used it.
+pub fn entry_is_valid(entry: &PakEntry, supported: ShaderFeatures) -> bool {
+    entry_is_valid_with_override(entry, supported, None)
+}
+
+/// [`entry_is_valid`] with one feature's version replaced: QA simulates a
+/// module change (like
+/// [`larp_shader::compute_compiler_stamp_with_override`]) without editing a
+/// [`MOD_VERSION_HASH`](larp_shader::MOD_VERSION_HASH).
+pub fn entry_is_valid_with_override(
+    entry: &PakEntry,
+    supported: ShaderFeatures,
+    override_hash: Option<(ShaderFeatures, u64)>,
+) -> bool {
+    let used = ShaderFeatures::from_bits_retain(entry.feature_mask);
+    supported.contains(used)
+        && entry.compiler_stamp == compute_compiler_stamp_with_override(used, override_hash)
 }
 
 impl VfsShaderCache {
@@ -163,6 +210,11 @@ impl VfsShaderCache {
         };
         cache.refresh()?;
         Ok(cache)
+    }
+
+    /// [`cache_key`] of a translation.
+    pub fn cache_key(container_hash: u64, translator_identity: u64, postfx_strips: u64) -> u64 {
+        cache_key(container_hash, translator_identity, postfx_strips)
     }
 
     /// The `.pak` this cache reads and writes.
@@ -187,19 +239,45 @@ impl VfsShaderCache {
         }
     }
 
-    /// Looks `key` up for a shader whose translation uses `features` (the
-    /// compiler stamp is computed from the same mask).
+    /// Looks `key` up for a shader that this build may translate with
+    /// `features`: the stored entry is validated against the build
+    /// ([`entry_is_valid`]), so a shader that used fewer modules stays a hit.
+    /// Without a known future mask this is the production lookup.
     pub fn get(
         &self,
         key: u64,
         features: ShaderFeatures,
     ) -> std::result::Result<Option<Vec<u8>>, VfsError> {
-        self.get_with_stamp(key, features, compute_compiler_stamp(features))
+        self.refresh_if_vacuumed()?;
+        if let Some(pending) = self.pending.get(&key) {
+            let used = ShaderFeatures::from_bits_retain(pending.feature_mask);
+            if features.contains(used) && pending.compiler_stamp == compute_compiler_stamp(used) {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(pending.payload.clone()));
+            }
+        }
+        let entry = match self.entries.get(&key) {
+            Some(entry) => *entry,
+            None => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
+        };
+        if !entry_is_valid(&entry, features) {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
+        self.read_entry(key, &entry)
     }
 
     /// [`Self::get`] with the stamp `larp_shader::translate_instrumented`
     /// returned beside the feature mask: granular invalidation without
     /// recomputing anything.
+    ///
+    /// A hit requires the stored entry to be valid for this build ([`Self::get`])
+    /// *and* the caller's `compiler_stamp` to match the stored one: a caller
+    /// that knows a module changed (QA, or a build with an override) misses
+    /// even if the entry would validate on its own.
     pub fn get_with_stamp(
         &self,
         key: u64,
@@ -222,16 +300,21 @@ impl VfsShaderCache {
                 return Ok(None);
             }
         };
-        if entry.feature_mask != mask || entry.compiler_stamp != compiler_stamp {
+        if entry.compiler_stamp != compiler_stamp || !entry_is_valid(&entry, features) {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         }
+        self.read_entry(key, &entry)
+    }
+
+    /// Copies and decompresses the payload of a validated `entry`.
+    fn read_entry(&self, key: u64, entry: &PakEntry) -> std::result::Result<Option<Vec<u8>>, VfsError> {
         let guard = self.map.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(map) = guard.as_ref() else {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         };
-        let stored = pak_format::entry_payload(map, &entry)?;
+        let stored = pak_format::entry_payload(map, entry)?;
         let payload = match entry.compression {
             COMPRESSION_NONE => stored.to_vec(),
             COMPRESSION_LZ4 => lz4_flex::decompress_size_prepended(stored).map_err(|e| {
@@ -458,5 +541,54 @@ mod vfs_cache_tests {
             Some(b"gfx".to_vec())
         );
         assert_eq!(cache.get_with_stamp(20, bvh, bvh_new).unwrap(), None);
+    }
+
+    #[test]
+    fn lookup_validates_the_entry_against_this_build() {
+        let dir = TempDir::new();
+        let cache = VfsShaderCache::open(dir.pak()).unwrap();
+        let gfx = features();
+        let bvh = gfx | ShaderFeatures::BVH_RAYTRACING;
+        cache
+            .insert_with_stamp(10, gfx, compute_compiler_stamp(gfx), b"gfx".to_vec())
+            .unwrap();
+        cache
+            .insert_with_stamp(20, bvh, compute_compiler_stamp(bvh), b"bvh".to_vec())
+            .unwrap();
+        cache.flush().unwrap();
+        // The caller does not know the mask a shader will use before
+        // translating it: it passes what this build supports.
+        let supported = ShaderFeatures::all();
+        assert_eq!(cache.get(10, supported).unwrap(), Some(b"gfx".to_vec()));
+        assert_eq!(cache.get(20, supported).unwrap(), Some(b"bvh".to_vec()));
+        // A build that dropped BVH cannot serve the BVH translation...
+        let without_bvh = ShaderFeatures::all() - ShaderFeatures::BVH_RAYTRACING;
+        assert_eq!(cache.get(20, without_bvh).unwrap(), None);
+        // ...while the plain graphics one stays a hit.
+        assert_eq!(cache.get(10, without_bvh).unwrap(), Some(b"gfx".to_vec()));
+    }
+
+    #[test]
+    fn a_changed_module_invalidates_only_the_entries_that_used_it() {
+        let gfx = features();
+        let bvh = gfx | ShaderFeatures::BVH_RAYTRACING;
+        let entry = |mask: ShaderFeatures| PakEntry {
+            feature_mask: mask.bits(),
+            compiler_stamp: compute_compiler_stamp(mask),
+            ..PakEntry::default()
+        };
+        let supported = ShaderFeatures::all();
+        let bvh_changed = Some((ShaderFeatures::BVH_RAYTRACING, 0x1234_5678));
+        assert!(entry_is_valid_with_override(&entry(gfx), supported, bvh_changed));
+        assert!(!entry_is_valid_with_override(&entry(bvh), supported, bvh_changed));
+    }
+
+    #[test]
+    fn cache_key_folds_all_three_inputs() {
+        let base = cache_key(1, 2, 3);
+        assert_ne!(base, cache_key(4, 2, 3));
+        assert_ne!(base, cache_key(1, 4, 3));
+        assert_ne!(base, cache_key(1, 2, 4));
+        assert_eq!(base, cache_key(1, 2, 3));
     }
 }
