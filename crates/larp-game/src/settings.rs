@@ -76,6 +76,15 @@ pub enum Target {
     CrowdDensity,
     /// Live road & parked vehicle traffic density multiplier (`larp_hle::population`).
     TrafficDensity,
+    /// The low-VRAM behavior (`larp_gpu::memprofile` `ask_low_vram`):
+    /// 0 auto (by the card's tier), 1 on, 2 off.
+    LowVram,
+    /// The host-RAM AutoTrim (`larp_gpu::ramtrim` `ask_enabled`): 0 auto,
+    /// 1 on, 2 off.
+    RamAutoTrim,
+    /// The AutoTrim plans without trimming (`larp_gpu::ramtrim`
+    /// `ask_dry_run`): 0 off, 1 on.
+    RamAutoTrimDryRun,
 }
 
 impl Target {
@@ -100,6 +109,8 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
+            Target::LowVram | Target::RamAutoTrim => Some("auto"),
+            Target::RamAutoTrimDryRun => Some("off"),
         }
     }
 
@@ -123,7 +134,10 @@ impl Target {
             | Target::DisplayMode
             | Target::Hdr
             | Target::CrowdDensity
-            | Target::TrafficDensity => false,
+            | Target::TrafficDensity
+            | Target::LowVram
+            | Target::RamAutoTrim
+            | Target::RamAutoTrimDryRun => false,
         }
     }
 }
@@ -534,6 +548,36 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "low_vram",
+        page: Page::Picture,
+        label: "Low VRAM mode",
+        about: "Sizes heaps, pools and streaming for a card whose memory is small (auto: on at 10 GiB of budget and below, the 8 GB class). On asks for it on any card; off keeps the large-card sizes. What is laid out once keeps its first answer.",
+        target: Target::LowVram,
+        choices: &[c("auto", 0.0), c("on", 1.0), c("off", 2.0)],
+        when: When::Now,
+        env: Some("LOW_VRAM"),
+    },
+    Setting {
+        key: "ram_autotrim",
+        page: Page::Picture,
+        label: "RAM AutoTrim",
+        about: "Keeps the process inside a band of the PC's memory, trimming rebuildable caches when it is above it and letting them grow below it. Auto is on; off leaves every cache alone.",
+        target: Target::RamAutoTrim,
+        choices: &[c("auto", 0.0), c("on", 1.0), c("off", 2.0)],
+        when: When::Now,
+        env: Some("LARP_RAM_AUTOTRIM"),
+    },
+    Setting {
+        key: "ram_autotrim_dry_run",
+        page: Page::Picture,
+        label: "RAM AutoTrim dry run",
+        about: "The AutoTrim logs what it would trim and by how much, and trims nothing: for a report.",
+        target: Target::RamAutoTrimDryRun,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_RAM_AUTOTRIM_DRYRUN"),
     },
     Setting {
         key: "depth_of_field",

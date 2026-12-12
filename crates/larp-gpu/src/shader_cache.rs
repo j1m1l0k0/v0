@@ -14,22 +14,76 @@
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
+//!
+//! With `LARP_SHADER_CACHE_VFS` on (the default) the entries live in a `.pak`
+//! VFS cache beside the directory one ([`VFS`]) instead of being written as
+//! files: the `.pak` is read first, the directory cache is only read to
+//! migrate what it already holds, and new translations are written to the
+//! `.pak` alone ([`vfs_key`], [`cached`]).
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use larp_pipeline::{Cache, Converter};
+use larp_pipeline::vfs_writer::VfsError;
+use larp_pipeline::{
+    Cache, CacheKey, Converter, ShaderFeatures, VfsShaderCache, cache_key, compute_compiler_stamp,
+};
 use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+/// The `.pak` cache beside the directory one (`LARP_SHADER_CACHE_VFS`, on
+/// by default).
+static VFS: OnceLock<VfsShaderCache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
+/// The switch that keeps translations in the `.pak` VFS cache: on by
+/// default, and the directory cache alone is used when it is set to
+/// `0`/`off`/`false`/`no` (or when the `.pak` cannot be opened).
+const VFS_SWITCH: &str = "LARP_SHADER_CACHE_VFS";
+
+/// Whether `value` asks for the VFS cache: on unless it is one of the
+/// disabling words ("0", "off", "false", "no"), case-insensitively and
+/// around spaces. Unset or empty keeps the default (on), so the `.pak` is
+/// the store and the directory cache the opt-out.
+fn vfs_enabled_value(value: Option<&str>) -> bool {
+    let Some(value) = value else {
+        return true;
+    };
+    let value = value.trim();
+    !["0", "off", "false", "no"]
+        .iter()
+        .any(|word| value.eq_ignore_ascii_case(word))
+}
+
+/// Whether `LARP_SHADER_CACHE_VFS` asks for the VFS cache.
+fn vfs_enabled() -> bool {
+    let value = std::env::var(VFS_SWITCH).ok();
+    vfs_enabled_value(value.as_deref())
+}
+
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    // A second call (another subsystem opening the same cache) must not try
+    // to take the writer lock again: the first VFS already owns it.
+    if vfs_enabled() && VFS.get().is_none() {
+        match VfsShaderCache::open(dir.join("cache.pak")) {
+            Ok(vfs) => {
+                let _ = VFS.set(vfs);
+            }
+            Err(VfsError::Busy { .. }) => tracing::info!(
+                "shader cache: the VFS cache is held by another process, keeping the directory cache"
+            ),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "shader cache: the VFS cache cannot be opened, keeping only the directory cache"
+            ),
+        }
+    }
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -41,6 +95,29 @@ pub fn use_shader_cache(dir: PathBuf) {
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
+}
+
+/// Flushes the VFS shader cache, if it is open.
+///
+/// The writer batches translations, and the cache lives in a static that is
+/// never dropped: a process that exits right after a burst (a
+/// `prepare-shaders` run) would leave the last batch behind without this.
+pub fn flush_shader_cache() {
+    if let Some(vfs) = VFS.get() {
+        if let Err(e) = vfs.flush() {
+            tracing::debug!(error = %e, "shader cache: cannot flush the VFS cache");
+        }
+        if crate::pipeline::blobs::prune_wanted()
+            && let Ok(Some(outcome)) = vfs.prune_stale()
+        {
+            tracing::info!(
+                kept = outcome.entries_kept,
+                before = outcome.bytes_before,
+                after = outcome.bytes_after,
+                "shader cache: pruned the entries this build cannot serve"
+            );
+        }
+    }
 }
 
 /// Probes the host D3D12 device so view-heap limits and host wave width
@@ -221,9 +298,13 @@ fn build() -> &'static [u8; 32] {
 }
 
 /// The translation of a console shader container, from the cache when
-/// there is one.
+/// there is one. Instrumented, so the VFS cache knows which features it used.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        larp_shader::translate_instrumented(c)
+            .map(|(blob, features, stamp)| (blob.host, features, stamp))
+            .map_err(|e| e.to_string())
+    };
     translation(container, "shader.dxil", translate)
 }
 
@@ -231,14 +312,18 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        larp_shader::emit::translate_quad_masked_instrumented(c)
+            .map(|(blob, features, stamp)| (blob.host, features, stamp))
+            .map_err(|e| e.to_string())
+    };
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
 fn translation(
     container: &[u8],
     id: &'static str,
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    translate: impl Fn(&[u8]) -> Result<(HostShader, ShaderFeatures, u64), String> + Send + Sync,
 ) -> Result<HostShader, String> {
     // The screen effects left out of this program ([`postfx_strips`]): set around the
     // translation itself, so every way to it (a cache miss, the retry of an entry that does
@@ -258,7 +343,7 @@ fn translation(
             container,
             translate,
         ),
-        None => translate(container),
+        None => translate(container).map(|(shader, _, _)| shader),
     };
     if strips.any() {
         stripped(container, id, strips, &out);
@@ -403,27 +488,63 @@ fn stripped(container: &[u8], id: &'static str, strips: Strips, out: &Result<Hos
     }
 }
 
+/// The converter's version, part of the VFS cache's translator identity
+/// ([`vfs_key`]): version 1 did not distinguish translations made for
+/// 32-lane hosts.
+const TRANSLATOR_VERSION: u32 = 2;
+
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,
 /// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
+/// translation out. `ran` tells a miss from a hit; `instrumented` keeps what
+/// the translation used, for the VFS cache's entry.
 struct Translate<F> {
     /// The converter's name: the translation or its quad mask variant.
     id: &'static str,
     translate: F,
     ran: AtomicBool,
+    /// The feature mask and compiler stamp of the translation `convert` made.
+    instrumented: Mutex<Option<(u64, u64)>>,
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
+impl<F> Translate<F> {
+    /// The feature mask and compiler stamp to file a translation under in the
+    /// VFS cache: the instrumented ones when this call translated it. A hit
+    /// of the directory cache did not translate it, and its entry does not
+    /// say which modules made it, so it is filed under every feature
+    /// ([`ShaderFeatures::all`]) with that set's stamp: any build may serve it
+    /// and a version bump of any module invalidates it, which costs a
+    /// retranslation, never a wrong shader.
+    fn stored_features(&self, ran: bool) -> (ShaderFeatures, u64) {
+        if ran
+            && let Some((mask, stamp)) = *self
+                .instrumented
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            return (ShaderFeatures::from_bits_retain(mask), stamp);
+        }
+        let all = ShaderFeatures::all();
+        (all, compute_compiler_stamp(all))
+    }
+}
+
+impl<F: Fn(&[u8]) -> Result<(HostShader, ShaderFeatures, u64), String> + Send + Sync> Converter
+    for Translate<F>
+{
     fn id(&self) -> &'static str {
         self.id
     }
     fn version(&self) -> u32 {
-        // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+        TRANSLATOR_VERSION
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
+        let (shader, features, stamp) =
+            (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
+        *self
+            .instrumented
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((features.bits(), stamp));
         let _zone = larp_tracy::zone!("shader cache: encode");
         Ok(encode(&shader))
     }
@@ -432,6 +553,29 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
 /// The key's bytes before the container: the build, the host wave mode, the
 /// diagnostics mark and the rules.
 const KEYED: usize = 32 + 1 + 1 + 32;
+
+/// The first eight bytes of `hash` as a little-endian word.
+fn digest_word(hash: &blake3::Hash) -> u64 {
+    u64::from_le_bytes(
+        hash.as_bytes()[..8]
+            .try_into()
+            .expect("a BLAKE3 digest is 32 bytes"),
+    )
+}
+
+/// The VFS cache key of one translation: [`cache_key`] of the content
+/// (`input`, the exact bytes the directory cache keys on) and of the
+/// translator's identity (the converter's `id` and [`TRANSLATOR_VERSION`]),
+/// with no screen-effect part of its own: the rules in `input` already carry
+/// the strips ([`postfx_key`]).
+fn vfs_key(id: &str, input: &[u8]) -> u64 {
+    let content = digest_word(&blake3::hash(input));
+    let mut translator = blake3::Hasher::new();
+    translator.update(id.as_bytes());
+    translator.update(&TRANSLATOR_VERSION.to_le_bytes());
+    let translator = digest_word(&translator.finalize());
+    cache_key(content, translator, 0)
+}
 
 /// `diagnostics`: whether this build's translation of the container is one a
 /// build without the diagnostics feature does not make
@@ -447,25 +591,68 @@ fn cached(
     diagnostics: bool,
     rules: &[u8; 32],
     container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    translate: impl Fn(&[u8]) -> Result<(HostShader, ShaderFeatures, u64), String> + Send + Sync,
 ) -> Result<HostShader, String> {
     let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
+    let key = vfs_key(id, &input);
     let converter = Translate {
         id,
         translate,
         ran: AtomicBool::new(false),
+        instrumented: Mutex::new(None),
     };
+    // With the VFS cache open the `.pak` is the only place a translation is
+    // written: the directory cache is read once more to migrate what it
+    // already holds, never filled again.
+    if let Some(vfs) = VFS.get() {
+        match vfs.get(key, ShaderFeatures::all()) {
+            Ok(Some(bytes)) => {
+                if let Some(shader) = decode(&bytes) {
+                    HITS.fetch_add(1, Ordering::Relaxed);
+                    tracing::trace!(key, "shader cache: from the VFS cache");
+                    return Ok(shader);
+                }
+                tracing::debug!(key, "shader cache: VFS entry unreadable, translating again");
+            }
+            Ok(None) => {}
+            Err(e) => tracing::debug!(
+                error = %e,
+                "shader cache: VFS lookup failed, translating again"
+            ),
+        }
+        // Migration read of the directory cache: a hit is copied into the
+        // `.pak` with the same encoded bytes, and nothing is written beside it.
+        let path = cache.path_for(&CacheKey::new(&converter, &input));
+        if let Some(bytes) = std::fs::read(&path).ok()
+            && let Some(shader) = decode(&bytes)
+        {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            tracing::trace!(
+                path = %path.display(),
+                "shader cache: from the directory cache, migrating to the VFS cache"
+            );
+            let (features, stamp) = converter.stored_features(false);
+            insert_into_vfs(vfs, key, features, stamp, bytes);
+            return Ok(shader);
+        }
+        let (shader, features, stamp) = (converter.translate)(container)?;
+        insert_into_vfs(vfs, key, features, stamp, encode(&shader));
+        MISSES.fetch_add(1, Ordering::Relaxed);
+        return Ok(shader);
+    }
     for _ in 0..2 {
         let path = cache
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
-        let read = {
+        let bytes = {
             let _zone = larp_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
+            std::fs::read(&path).ok()
         };
+        let read = bytes.as_deref().and_then(decode);
         if let Some(shader) = read {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
+            let ran = converter.ran.load(Ordering::Relaxed);
+            let (counter, what) = if ran {
                 (&MISSES, "translated and cached")
             } else {
                 (&HITS, "from the cache")
@@ -478,7 +665,31 @@ fn cached(
         let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    (converter.translate)(container).map(|(shader, _, _)| shader)
+}
+
+/// Files one payload in the VFS cache, best effort: a stopped writer or a
+/// failed write must not fail the translation that produced it.
+fn insert_into_vfs(
+    vfs: &VfsShaderCache,
+    key: u64,
+    features: ShaderFeatures,
+    stamp: u64,
+    bytes: Vec<u8>,
+) {
+    if let Err(e) = vfs.insert_with_stamp(key, features, stamp, bytes) {
+        tracing::debug!(error = %e, "shader cache: cannot add the entry to the VFS cache");
+        return;
+    }
+    // The pending map keeps a copy of every payload until the writer's TOC is
+    // remapped; settle it once it grows, or a long `prepare-shaders` run would
+    // hold the whole cache in memory.
+    const PENDING_LIMIT: usize = 4096;
+    if vfs.stats().pending > PENDING_LIMIT
+        && let Err(e) = vfs.settle()
+    {
+        tracing::debug!(error = %e, "shader cache: cannot settle the VFS pending entries");
+    }
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -735,5 +946,96 @@ mod tests {
             strips_of(false, false, false, false),
             Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
         );
+    }
+
+    #[test]
+    fn the_vfs_switch_reads_its_words() {
+        for on in [
+            None,
+            Some(""),
+            Some(" "),
+            Some("1"),
+            Some("on"),
+            Some("true"),
+            Some("yes"),
+            Some("ON"),
+            Some("True"),
+            Some("YES"),
+            Some(" on "),
+            Some("2"),
+            Some("maybe"),
+        ] {
+            assert!(vfs_enabled_value(on), "{on:?} keeps the VFS cache on");
+        }
+        for off in [
+            Some("0"),
+            Some("off"),
+            Some("false"),
+            Some("no"),
+            Some("OFF"),
+            Some("False"),
+            Some("No"),
+            Some(" no "),
+        ] {
+            assert!(!vfs_enabled_value(off), "{off:?} turns the VFS cache off");
+        }
+    }
+
+    #[test]
+    fn the_vfs_key_is_the_content_and_the_translator() {
+        let input = b"[build|wave32|diagnostics|rules|container]";
+        let key = vfs_key("shader.dxil", input);
+        // Deterministic.
+        assert_eq!(key, vfs_key("shader.dxil", input));
+        // Sensitive to the input...
+        assert_ne!(key, vfs_key("shader.dxil", b"[build|wave32|diagnostics|rules|container2]"));
+        assert_ne!(vfs_key("shader.dxil", b"a"), vfs_key("shader.dxil", b"b"));
+        // ...and to the converter's identity.
+        assert_ne!(key, vfs_key("shader-quad-mask.dxil", input));
+    }
+
+    fn empty_shader() -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_converter_reads_the_container_after_the_keyed_part() {
+        let seen = Mutex::new(Vec::new());
+        let converter = Translate {
+            id: "test.dxil",
+            translate: |input: &[u8]| -> Result<(HostShader, ShaderFeatures, u64), String> {
+                seen.lock().unwrap().extend_from_slice(input);
+                let features = ShaderFeatures::GFX10_BASE | ShaderFeatures::IR_OPT;
+                Ok((empty_shader(), features, 0x1234))
+            },
+            ran: AtomicBool::new(false),
+            instrumented: Mutex::new(None),
+        };
+        let input: Vec<u8> = (0..KEYED as u8).chain([9, 8, 7]).collect();
+        let encoded = converter.convert(&input).unwrap();
+        // The key part is skipped, the container reaches the translator.
+        assert_eq!(*seen.lock().unwrap(), [9, 8, 7]);
+        assert!(converter.ran.load(Ordering::Relaxed));
+        let features = ShaderFeatures::GFX10_BASE | ShaderFeatures::IR_OPT;
+        assert_eq!(
+            *converter.instrumented.lock().unwrap(),
+            Some((features.bits(), 0x1234))
+        );
+        assert_eq!(decode(&encoded), Some(empty_shader()));
     }
 }

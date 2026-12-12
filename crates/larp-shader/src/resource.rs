@@ -12,11 +12,17 @@
 //! memory address is traced through the SSA values back to those
 //! parameters, by data flow: copies, phis that agree, and additions.
 
-use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, RootParam, RootType};
 use crate::structure::{Bool, LaneExit, Meets, Structured};
+use crate::{ShaderError, ShaderFeatures, note_feature};
+
+/// Translation version of this module ([`ShaderFeatures::RESOURCE_BIND`]):
+/// bump it whenever a change here changes what a program's descriptors and
+/// addresses trace to, so [`crate::compute_compiler_stamp`] stops matching
+/// translations kept under the old version.
+pub const MOD_VERSION_HASH: u64 = 0x1f83_d9ab_fb41_bd6b;
 
 /// An instruction: block and index in [`crate::ir::Block::insts`].
 pub type Site = (usize, usize);
@@ -204,6 +210,7 @@ pub fn track(
     stage: HwStage,
     lanes: Option<&Structured>,
 ) -> Result<Resources, ShaderError> {
+    note_feature(ShaderFeatures::RESOURCE_BIND);
     let _zone = larp_tracy::zone!("shader: resource tracking");
     let t = Tracer::new(p, layout, stage, lanes)?;
     let mut out = Resources {
@@ -257,6 +264,7 @@ pub fn track(
             };
             match &inst.fields {
                 Fields::Image { rsrc, .. } if inst.name().starts_with("image_bvh") => {
+                    note_feature(ShaderFeatures::BVH_RAYTRACING);
                     // The ray and node test names no texture. A descriptor
                     // whose flag dwords the code sets as numbers and whose
                     // type is a ray-tracing structure is a range of title

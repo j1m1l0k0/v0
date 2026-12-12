@@ -119,11 +119,12 @@ pub(crate) struct Figures {
 }
 
 impl Figures {
-    /// What the layer aims to stay under: the budget less a thirty-second
-    /// of it, at least [`MARGIN_LEAST`].
+    /// What the layer aims to stay under: the budget less the margin of its
+    /// tier (`crate::memprofile`): a thirty-second of it on T2/T3, a fixed
+    /// margin on T1/T0, where the card is small and the driver needs more.
     /// (LarpCity PR #5691.)
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
+        self.budget.saturating_sub(crate::memprofile::margin(self.budget))
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -135,12 +136,6 @@ impl Figures {
     }
 }
 
-/// The least margin between the budget and the target. (A sixteenth of the
-/// budget, at least 256 MB, held a 6 GB card at 4.7-4.8 GB of a budget of
-/// 5226 MB that never moved, with streamed textures thinned for want of
-/// room.)
-/// (LarpCity PR #5691.)
-const MARGIN_LEAST: u64 = 160 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
@@ -180,6 +175,12 @@ fn refresh_look(l: &mut Look) {
         system,
         used,
     });
+    // The profile follows the same figures the layer sizes itself by: the
+    // monitor thread also reads them, and the pressure's hysteresis goes by
+    // the clock, so a second look changes nothing by itself.
+    if let Some(f) = l.figures {
+        crate::memprofile::observe(f.system, f.used, crate::host::now_ms());
+    }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
@@ -467,6 +468,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
+        profile = %crate::memprofile::line(),
+        ram = %crate::ramtrim::line(),
         "card memory summary"
     );
 }
@@ -564,24 +567,19 @@ pub(crate) fn share_pool() -> bool {
             Ok("0") => Some(false),
             _ => None,
         });
-    // By the first figures there are, and then for the run: the budget
-    // moves while the title runs, and a pool laid out is not taken apart.
-    static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
-        Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
-    })
+    // By the card's tier (`crate::memprofile`), which moves only by hysteresis:
+    // a pool laid out is not taken apart, so a budget that dips for a moment
+    // must not switch it. T0/T1 share, T2/T3 keep a copy each.
+    ASKED.unwrap_or_else(crate::memprofile::low_vram)
 }
 
 /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
 /// independent of `LARP_ALIAS_SHARE`: used to pick smaller streamed-texture
 /// pool blocks to curb heap slack and WDDM paging near the VRAM budget.
+/// Read from the card's tier (`crate::memprofile`, which keeps the hysteresis)
+/// at every call: a transient low budget no longer latches it for the run.
 pub(crate) fn tight_budget() -> bool {
-    static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    match TIGHT.get() {
-        Some(&tight) => tight,
-        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
-    }
+    crate::memprofile::low_vram()
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -720,9 +718,10 @@ mod tests {
 
     #[test]
     fn the_target_is_unchanged_by_the_upscaler_room() {
-        // (LarpCity PR #5691: the margin is a thirty-second now.)
+        // An 8 GB card is T1: its margin is the fixed one of the low-VRAM
+        // profile (`crate::memprofile`), not a thirty-second.
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
-        assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 32);
+        assert_eq!(f.target(), EIGHT_GB_BUDGET - (512 << 20));
     }
 
     // LarpCity PR #5691: the streaming pressure.
@@ -774,13 +773,13 @@ mod tests {
     }
 
     #[test]
-    fn a_small_cards_target_leaves_a_thirty_second_of_its_budget() {
+    fn the_target_keeps_the_tiers_margin() {
         let f = |budget: u64| Figures { budget, system: budget, used: 0 };
-        // A 6 GB laptop's budget: 5226 MB, the target 163 MB under it.
-        assert_eq!(f(5226 << 20).target() >> 20, 5226 - 5226 / 32 - 1);
-        // A small budget keeps the least margin.
-        assert_eq!(f(4096 << 20).target(), (4096 - 160) << 20);
-        // A large one a thirty-second.
+        // A 6 GB laptop's budget: 5226 MB is T0, 768 MB of margin.
+        assert_eq!(f(5226 << 20).target(), (5226 - 768) << 20);
+        // A 4 GB budget is T0 too, and its margin is not a quarter of it.
+        assert_eq!(f(4096 << 20).target(), (4096 - 768) << 20);
+        // A large card keeps the thirty-second it always had.
         assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
     }
 

@@ -307,6 +307,8 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
+    // Persist the last batch the VFS shader writer holds.
+    larp_gpu::shader_cache::flush_shader_cache();
     Ok(())
 }
 

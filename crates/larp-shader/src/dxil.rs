@@ -9,10 +9,16 @@
 //! 0x14  bitcode size u32
 //! ```
 
-use crate::ShaderError;
 use crate::dxbc::u32_at;
+use crate::{ShaderError, ShaderFeatures, note_feature};
 
 const LLVM_BITCODE_MAGIC: [u8; 4] = [0x42, 0x43, 0xC0, 0xDE];
+
+/// Translation version of this module ([`ShaderFeatures::DXIL_EMIT`]):
+/// bump it whenever a change here changes what the DXIL program parses to,
+/// so [`crate::compute_compiler_stamp`] stops matching translations kept
+/// under the old version.
+pub const MOD_VERSION_HASH: u64 = 0x510e_527f_ade6_82d1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShaderKind {
@@ -84,6 +90,7 @@ pub struct XboxExtras {
 
 impl<'a> DxilProgram<'a> {
     pub fn parse(part: &'a [u8]) -> Result<Self, ShaderError> {
+        note_feature(ShaderFeatures::DXIL_EMIT);
         let version = u32_at(part, 0)?;
         let size = (u32_at(part, 4)? as usize)
             .checked_mul(4)
