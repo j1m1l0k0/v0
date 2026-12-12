@@ -1617,16 +1617,29 @@ fn worker_count() -> (usize, usize) {
 }
 
 /// [`worker_count`]'s counts: the asked number for both, else the defaults by
-/// CPU and RAM, capped at two on Intel - its compiler takes hundreds of MB to
-/// gigabytes a compile, and the driver crashes under a wide burst.
+/// CPU and RAM, capped on Intel by the memory its compiler takes
+/// ([`intel_workers`]).
 fn workers_for(asked: Option<usize>, logical: usize, ram_gib: Option<u64>, intel: bool) -> (usize, usize) {
     match asked {
         Some(n) => (n, n),
         None => {
             let (steady, held) = (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib));
-            if intel { (steady.min(2), held.min(2)) } else { (steady, held) }
+            if intel {
+                let most = intel_workers(ram_gib);
+                (steady.min(most), held.min(most))
+            } else {
+                (steady, held)
+            }
         }
     }
+}
+
+/// The most compile workers Intel's compiler gets: about 2.5 GiB a compile
+/// (23 GB at eight, seen on an Arc A770), so one for each 8 GiB of the PC's
+/// RAM, at least one (two when the RAM is not known). The run's throttle
+/// still cuts it to [`THROTTLED_WORKERS`] when the commit headroom runs low.
+fn intel_workers(ram_gib: Option<u64>) -> usize {
+    ram_gib.map_or(2, |gb| (gb / 8).max(1) as usize)
 }
 
 /// Tightest of Windows virtual commit headroom (`ullAvailPageFile`) and
@@ -2088,10 +2101,14 @@ mod tests {
     }
 
     #[test]
-    fn an_intel_host_compiles_two_at_a_time_and_lazily() {
-        // 16 threads, 32 GB: eight workers elsewhere.
+    fn an_intel_host_scales_its_compiles_with_memory_and_is_lazy() {
+        // 16 threads, 32 GB: eight workers elsewhere; on Intel one per 8 GiB.
         assert_eq!(workers_for(None, 16, Some(31), false), (8, 8));
-        assert_eq!(workers_for(None, 16, Some(31), true), (2, 2));
+        assert_eq!(workers_for(None, 16, Some(31), true), (3, 3));
+        assert_eq!(intel_workers(Some(8)), 1);
+        assert_eq!(intel_workers(Some(16)), 2);
+        assert_eq!(intel_workers(Some(32)), 4);
+        assert_eq!(intel_workers(None), 2);
         // What was asked wins, Intel or not.
         assert_eq!(workers_for(Some(6), 16, Some(31), true), (6, 6));
         // Lazy pipelines: the env value when set, else on for Intel.
