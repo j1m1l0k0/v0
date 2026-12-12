@@ -398,6 +398,16 @@ impl Worker {
 
     fn flush_impl(&mut self, durable: bool) -> Result<(), VfsError> {
         if self.pending.is_empty() {
+            // Nothing to append, but a durable commit point is still the
+            // moment to compact a file that earlier replacements made holey:
+            // the exit flush often finds every write already batched out.
+            if durable
+                && let Some(footer) = self.footer
+                && footer.vacuum_needed(self.file_len)
+                && let Err(e) = self.compact()
+            {
+                tracing::warn!(error = %e, "shader cache: compaction failed, keeping the current file");
+            }
             return Ok(());
         }
         let pending = std::mem::take(&mut self.pending);
@@ -781,6 +791,38 @@ mod tests {
         let stored = entry_payload(&data, &entry).unwrap();
         let plain = lz4_flex::decompress_size_prepended(stored).unwrap();
         assert_eq!(plain, b"first payload v2");
+    }
+
+    #[test]
+    fn a_durable_flush_with_nothing_pending_still_vacuums() {
+        let path = temp_pak("late-vacuum");
+        // A file left by earlier replacements: one live entry, a kilobyte of
+        // dead space, and a footer that says so - but nothing pending to
+        // write. The exit flush is the last chance to compact it.
+        let payload = b"live payload";
+        let entry = PakEntry {
+            key: 1,
+            compiler_stamp: 1,
+            data_offset: 0,
+            compressed_size: payload.len() as u32,
+            uncompressed_size: payload.len() as u32,
+            ..Default::default()
+        };
+        let toc = serialize_toc(&[entry]);
+        let dead = 1024u64;
+        let index_offset = payload.len() as u64 + dead;
+        let footer = PakFooter::new(1, index_offset, toc.len() as u64, dead);
+        let mut bytes = payload.to_vec();
+        bytes.resize(payload.len() + dead as usize, 0);
+        bytes.extend_from_slice(&toc);
+        bytes.extend_from_slice(&footer.to_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+
+        let writer = VfsWriter::open(&path).unwrap();
+        writer.flush().unwrap();
+        assert_eq!(writer.stats().vacuums, 1, "the durable flush must compact the dead space");
+        assert!(std::fs::metadata(&path).unwrap().len() < bytes.len() as u64);
+        writer.shutdown().unwrap();
     }
 
     #[test]
