@@ -10,7 +10,13 @@
 //! part: fourcc[4], size u32, data[size]
 //! ```
 
-use crate::ShaderError;
+use crate::{ShaderError, ShaderFeatures, note_feature};
+
+/// Translation version of this module ([`ShaderFeatures::DXBC_EMIT`]):
+/// bump it whenever a change here changes what the container parses to, so
+/// [`crate::compute_compiler_stamp`] stops matching translations kept under
+/// the old version.
+pub const MOD_VERSION_HASH: u64 = 0x9b05_688c_2b3e_6c1f;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FourCC(pub [u8; 4]);
@@ -72,6 +78,7 @@ const MAX_PARTS: usize = 256;
 
 impl<'a> Container<'a> {
     pub fn parse(data: &'a [u8]) -> Result<Self, ShaderError> {
+        note_feature(ShaderFeatures::DXBC_EMIT);
         if data.len() < HEADER_SIZE || &data[0..4] != b"DXBC" {
             return Err(ShaderError::NotDxbc);
         }
