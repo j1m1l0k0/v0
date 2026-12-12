@@ -533,14 +533,13 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
-    /// The name of the pipeline [`pipeline`] was last asked for on this
-    /// thread ([`take_last_name`]).
+    /// The last graphics or mesh pipeline name for the warm manifest
+    /// on this thread ([`take_last_name`]).
     static LAST_NAME: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// The name of the pipeline [`pipeline`] was last asked for on this
-/// thread, made, loaded or passed over, taken (so `None` until it is asked
-/// for another): what `super::manifest` keeps against a title pipeline's key.
+/// Takes the graphics or mesh pipeline name recorded for the warm manifest
+/// on this thread, whether made, loaded or passed over.
 pub(crate) fn take_last_name() -> Option<String> {
     LAST_NAME.with(|name| name.borrow_mut().take())
 }
@@ -570,8 +569,12 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
-/// Checks the cache during warming, before building the host description.
-pub(crate) fn pass_over_if_on_disk(name: &str) -> bool {
+/// Record the name once for the manifest and check the cache when warming.
+/// A compute pipeline always needs its host object and never uses the manifest.
+fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
+    if kind == "compute" {
+        return false;
+    }
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     if WARMING.get().0 && on_disk(name) {
         WARMING.set((true, true));
@@ -774,8 +777,7 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if kind != "compute" && pass_over_if_on_disk(name) {
+    if pass_over_if_on_disk(kind, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
@@ -1372,6 +1374,30 @@ mod tests {
     fn storage_round_trip_migrates_files_into_the_pak_and_flushes() -> std::io::Result<()> {
         let root = std::env::temp_dir().join(format!("larp-blob-store-{}", std::process::id()));
         std::fs::create_dir(&root)?;
+
+        // The legacy scan indexes the entry files by metadata, and a load
+        // validates the payload it reads.
+        let old = "01000000000000000000000000000000";
+        let old_key = parse_hex(old).unwrap();
+        let old_path = path_of(&root, old);
+        let other = "02000000000000000000000000000000";
+        let other_key = parse_hex(other).unwrap();
+        let other_path = path_of(&root, other);
+        std::fs::create_dir(old_path.parent().unwrap())?;
+        std::fs::create_dir(other_path.parent().unwrap())?;
+        std::fs::write(&old_path, [0u8; HEADER + 1])?;
+        std::fs::write(&other_path, [0u8; HEADER])?;
+        let index = DiskIndex::scan(&root);
+        assert!(index.contains(&old_key));
+        assert!(!index.contains(&other_key));
+        assert!(validated_payload(&std::fs::read(&old_path)?).is_none());
+        std::fs::remove_file(&old_path)?;
+        std::fs::remove_file(&other_path)?;
+        std::fs::remove_dir(old_path.parent().unwrap())?;
+        std::fs::remove_dir(other_path.parent().unwrap())?;
+        std::fs::remove_dir(&root)?;
+
+        std::fs::create_dir(&root)?;
         use_pipeline_cache(root.clone());
         let dir = entries().expect("pipeline cache has an entries directory");
         assert!(dir.starts_with(&root));
@@ -1422,10 +1448,29 @@ mod tests {
             }
             assert!(on_disk(name));
         }
+
+        // Names of their own: the writes hash to every shard, and `end` has
+        // them all on disk when it returns.
+        let keys: Vec<_> = (100..132).map(|i| format!("{i:032x}")).collect();
+        for name in &keys {
+            queue(name, Arc::from(name.as_bytes()), false);
+        }
+        end();
+
+        assert_eq!(COUNTS.queue.load(Acquire), 0);
+        for name in &keys {
+            match read_entry(dir, name) {
+                Found::Blob(blob) => assert_eq!(&*blob, name.as_bytes()),
+                _ => panic!("{name} reads back from the .pak"),
+            }
+            assert!(on_disk(name));
+        }
+
         // The .pak's writer holds its lock until the process ends, so the
         // folder stays: no writer of this process can be dropped here.
         Ok(())
     }
+
 
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
