@@ -1221,6 +1221,13 @@ pub(crate) fn blobs_report() {
     blobs::report();
 }
 
+/// The bytes of compiled pipeline blobs queued for the writer now: a shader
+/// compile burst, during which the RAM controller holds off
+/// (`crate::ramtrim`).
+pub(crate) fn compile_queue_bytes() -> u64 {
+    blobs::queued_bytes()
+}
+
 /// Pixel programs translated (or taken from the cache) whose killed lanes go on with their
 /// quad, and their kills (`larp_shader::emit::live_quad_kills`).
 #[cfg(feature = "diagnostics")]

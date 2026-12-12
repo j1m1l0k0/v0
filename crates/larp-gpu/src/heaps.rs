@@ -257,7 +257,8 @@ pub(crate) fn second() {
     if !crate::perf_flags::upload_heap_retain() && !crate::perf_flags::heap_grow_one() {
         return;
     }
-    let pressure = crate::host::host().and_then(|h| h.video_memory())
+    let profile = crate::memprofile::pressure() >= crate::memprofile::Pressure::Pressure;
+    let pressure = profile || crate::host::host().and_then(|h| h.video_memory())
         .is_some_and(|[_, _, budget, used]| budget > 0 && used > budget / 4 * 3);
     PRESSURE.store(pressure, Ordering::Relaxed);
     if !crate::perf_flags::upload_heap_retain() {
@@ -305,6 +306,48 @@ fn retire_uploads(heaps: Vec<Heap>) {
         },
         None => release_all(heaps),
     }
+}
+
+/// The bytes of upload heaps that are completely free: host RAM held for a
+/// burst that may not come. The RAM controller's cache (`crate::ramtrim`).
+pub(crate) fn upload_spare_bytes() -> u64 {
+    let pools = pools();
+    pools[Kind::Upload as usize]
+        .heaps
+        .iter()
+        .flatten()
+        .filter(|h| h.empty())
+        .map(|h| h.size)
+        .sum()
+}
+
+/// Releases fully free upload heaps until `bytes` are given back (or none is
+/// left), and returns the bytes released. Only empty heaps go: no piece of
+/// any is in use, so no recorded or in-flight GPU work can name them; the
+/// release itself runs on the reaper thread ([`retire_uploads`]). Called from
+/// the RAM controller's thread, never from a draw.
+pub(crate) fn trim_upload_spares(bytes: u64) -> u64 {
+    let mut retired = Vec::new();
+    let mut freed = 0;
+    {
+        let mut pools = pools();
+        let pool = &mut pools[Kind::Upload as usize];
+        for slot in &mut pool.heaps {
+            if freed >= bytes {
+                break;
+            }
+            if slot.as_ref().is_some_and(|h| h.empty()) {
+                if let Some(heap) = slot.take() {
+                    freed += heap.size;
+                    retired.push(heap);
+                }
+            }
+        }
+    }
+    if !retired.is_empty() {
+        retire_uploads(retired);
+    }
+    freed
 }
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
@@ -408,6 +451,9 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         pool.growth = previous.failed(error, crate::host::now_ms());
         let state = pool.growth;
         drop(pools);
+        // The profile hears of it: a tier down for a while, and pressure up,
+        // rather than the same sizes asked for again.
+        crate::memprofile::note_allocation_failure(error);
         if previous == Growth::Ready || (previous != state && state == Growth::Unsupported) {
             tracing::warn!(kind = kind as usize, ?error, ?state, "heap growth failed, falling back to committed buffers");
         }
@@ -494,22 +540,26 @@ fn release(kind: Kind, released: Option<Heap>) {
     }
 }
 
-fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
-    empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
+fn spare_idle(empty_since: Option<u64>, now: u64, idle_ms: u64) -> bool {
+    empty_since.is_some_and(|since| now.saturating_sub(since) >= idle_ms)
 }
 
 /// Releases a cold, fully empty DEFAULT heap under local memory pressure.
 /// The pool lock covers the age check and removal, so a racing allocation
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
-    if !crate::cardmem::tight_budget() || !crate::cardmem::figures().is_some_and(|f| f.used >= f.target()) {
+    let pressed = crate::memprofile::pressure() >= crate::memprofile::Pressure::Pressure;
+    if !pressed && (!crate::cardmem::tight_budget() || !crate::cardmem::figures().is_some_and(|f| f.used >= f.target())) {
         return;
     }
+    // Under the pressure's own signal a spare is cold much sooner: the card
+    // is over its budget now, not merely small.
+    let idle_ms = if pressed { SPARE_IDLE_MS.min(1_000) } else { SPARE_IDLE_MS };
     let now = crate::host::now_ms();
     let released = {
         let mut pools = pools();
         pools[Kind::Card as usize].heaps.iter_mut()
-            .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
+            .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now, idle_ms)))
             .and_then(Option::take)
     };
     release(Kind::Card, released);
@@ -540,11 +590,14 @@ mod tests {
 
     #[test]
     fn trim_requires_a_continuously_empty_spare() {
-        assert!(!spare_idle(None, 20_000));
-        assert!(!spare_idle(Some(1_000), 999));
-        assert!(!spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS - 1));
-        assert!(spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS));
-        assert!(!spare_idle(Some(6_001), 6_001));
+        assert!(!spare_idle(None, 20_000, SPARE_IDLE_MS));
+        assert!(!spare_idle(Some(1_000), 999, SPARE_IDLE_MS));
+        assert!(!spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS - 1, SPARE_IDLE_MS));
+        assert!(spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS, SPARE_IDLE_MS));
+        assert!(!spare_idle(Some(6_001), 6_001, SPARE_IDLE_MS));
+        // Under pressure the same spare is cold after a second.
+        assert!(spare_idle(Some(1_000), 2_000, 1_000));
+        assert!(!spare_idle(Some(1_000), 1_999, 1_000));
     }
 
     #[test]

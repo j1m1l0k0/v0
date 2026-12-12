@@ -33,6 +33,8 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod cardvendor;
+pub mod memprofile;
+pub mod ramtrim;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
