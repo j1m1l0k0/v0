@@ -334,6 +334,9 @@ const LOWER_MS: u64 = 5_000;
 const CRITICAL_WARN_MS: u64 = 3 * 60_000;
 /// How long an allocation failure holds the tier down, no figure raising it.
 const DEGRADED_MS: u64 = 30_000;
+/// How far the budget must move to count as a change (the RAM controller is
+/// held off after one).
+const BUDGET_MOVE: u64 = 64 << 20;
 
 /// One look at the card for [`Machine::step`].
 #[derive(Debug, Clone, Copy)]
@@ -520,6 +523,11 @@ pub(crate) fn observe(budget: u64, used: u64, now_ms: u64) {
     if cfg.pin.is_none() && now_ms < state.hold_until_ms && tier > held {
         tier = held;
     }
+    // The budget moved by a real amount (another program took memory, the
+    // window lost focus): the RAM controller holds off for a few seconds,
+    // as the title rearranges around the new figures
+    // (`crate::ramtrim::pause`).
+    let moved = state.budget != 0 && state.budget.abs_diff(budget) >= BUDGET_MOVE;
     state.tier = tier;
     state.origin = origin;
     state.budget = budget;
@@ -537,6 +545,9 @@ pub(crate) fn observe(budget: u64, used: u64, now_ms: u64) {
             "vram profile: the card's memory budget puts it in tier {}",
             tier.name()
         );
+    }
+    if moved {
+        crate::ramtrim::pause(5_000);
     }
     if let Some(changed) = state.machine.step(Sample { budget, used }, now_ms) {
         PRESSURE.store(changed.bits(), Relaxed);

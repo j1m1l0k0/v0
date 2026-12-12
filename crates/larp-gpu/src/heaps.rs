@@ -308,6 +308,48 @@ fn retire_uploads(heaps: Vec<Heap>) {
     }
 }
 
+/// The bytes of upload heaps that are completely free: host RAM held for a
+/// burst that may not come. The RAM controller's cache (`crate::ramtrim`).
+pub(crate) fn upload_spare_bytes() -> u64 {
+    let pools = pools();
+    pools[Kind::Upload as usize]
+        .heaps
+        .iter()
+        .flatten()
+        .filter(|h| h.empty())
+        .map(|h| h.size)
+        .sum()
+}
+
+/// Releases fully free upload heaps until `bytes` are given back (or none is
+/// left), and returns the bytes released. Only empty heaps go: no piece of
+/// any is in use, so no recorded or in-flight GPU work can name them; the
+/// release itself runs on the reaper thread ([`retire_uploads`]). Called from
+/// the RAM controller's thread, never from a draw.
+pub(crate) fn trim_upload_spares(bytes: u64) -> u64 {
+    let mut retired = Vec::new();
+    let mut freed = 0;
+    {
+        let mut pools = pools();
+        let pool = &mut pools[Kind::Upload as usize];
+        for slot in &mut pool.heaps {
+            if freed >= bytes {
+                break;
+            }
+            if slot.as_ref().is_some_and(|h| h.empty()) {
+                if let Some(heap) = slot.take() {
+                    freed += heap.size;
+                    retired.push(heap);
+                }
+            }
+        }
+    }
+    if !retired.is_empty() {
+        retire_uploads(retired);
+    }
+    freed
+}
+
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
 /// offset. Taken from the fullest heap with a free piece that long (module
 /// comment, "Heaps go back"), first fit within it; a heap is made when none

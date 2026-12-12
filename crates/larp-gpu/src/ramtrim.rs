@@ -64,6 +64,29 @@ pub(crate) fn register(cache: Arc<dyn Cache>) {
     tracing::debug!(cache = name, bytes, caches = caches.len(), "host RAM: a cache registered");
 }
 
+/// Until when the controller must not trim, in ms on the host clock: a
+/// critical window (a world load, a shader compile burst, the seconds after a
+/// VRAM budget change, [`pause`]).
+static PAUSE_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Holds the controller off for `ms`: during a world load, a shader compile
+/// burst or the seconds after a VRAM budget change, freed RAM is asked for
+/// again at once (and the page faults are the title's). The controller
+/// resumes on its own when the window ends; a later call extends it.
+pub(crate) fn pause(ms: u64) {
+    let until = host::now_ms().saturating_add(ms);
+    PAUSE_UNTIL.fetch_max(until, Relaxed);
+}
+
+/// Whether a critical window is open at `now`.
+fn paused(now: u64) -> bool {
+    PAUSE_UNTIL.load(Relaxed) > now
+}
+
+/// How many bytes of compiled blobs queued for the writer make a compile
+/// burst, during which the RAM controller holds off.
+const COMPILE_PAUSE_BYTES: u64 = 16 << 20;
+
 /// Trims since the start that asked something of a cache.
 static ACTIONS: AtomicU64 = AtomicU64::new(0);
 /// The bytes the caches gave up, and of them the bytes they regrew after
@@ -301,6 +324,8 @@ pub(crate) struct Reading {
     pub(crate) private: u64,
     /// The process's page faults so far.
     pub(crate) page_faults: u64,
+    /// A critical window is open ([`pause`]): nothing is trimmed this step.
+    pub(crate) paused: bool,
 }
 
 /// The system's memory figures, from `GlobalMemoryStatusEx`.
@@ -341,6 +366,7 @@ fn read(now_ms: u64) -> Option<Reading> {
         working_set: c.WorkingSetSize as u64,
         private: c.PagefileUsage as u64,
         page_faults: u64::from(c.PageFaultCount),
+        paused: paused(now_ms) || crate::pipeline::compile_queue_bytes() > COMPILE_PAUSE_BYTES,
     })
 }
 
@@ -464,6 +490,12 @@ impl Controller {
 
         let mut plan = Plan::default();
         if !self.cfg.enabled {
+            plan.action = Action::Hold;
+            return plan;
+        }
+        // A critical window (a load, a compile burst, a budget change just
+        // seen) is waited out: what it would free is needed again at once.
+        if r.paused {
             plan.action = Action::Hold;
             return plan;
         }
@@ -682,6 +714,38 @@ impl Cache for KeptMips {
     }
 }
 
+/// The upload heaps' fully free spares as a cache: host RAM held for an upload
+/// burst that may not come. Only empty heaps are released, and on the heap
+/// reaper thread, so no recorded work can name them.
+struct UploadSpares;
+
+impl Cache for UploadSpares {
+    fn name(&self) -> &'static str {
+        "upload heap spares"
+    }
+
+    fn bytes(&self) -> u64 {
+        crate::heaps::upload_spare_bytes()
+    }
+
+    fn protected_min(&self) -> u64 {
+        8 << 20
+    }
+
+    fn rebuild_cost(&self) -> u32 {
+        // A heap is made again in one driver call.
+        0
+    }
+
+    fn last_used_ms(&self) -> u64 {
+        0
+    }
+
+    fn trim(&self, bytes: u64) -> u64 {
+        crate::heaps::trim_upload_spares(bytes)
+    }
+}
+
 /// Starts the host RAM controller: reads the machine's RAM once, takes
 /// [`Config::auto`], says what it will do, registers the kept mip textures and
 /// spawns the low-priority thread that steps it every sample period.
@@ -719,6 +783,7 @@ pub(crate) fn start() {
             return;
         }
         register(Arc::new(KeptMips));
+        register(Arc::new(UploadSpares));
         let spawned = std::thread::Builder::new().name("larp-ram-trim".into()).spawn(move || run(cfg));
         if let Err(error) = spawned {
             tracing::warn!(%error, "host RAM: the AutoTrim thread did not start");
@@ -879,6 +944,7 @@ mod tests {
             working_set: private,
             private,
             page_faults: 0,
+            paused: false,
         }
     }
 
@@ -999,6 +1065,19 @@ mod tests {
         assert!(plan.requested > 0);
         assert_eq!(plan.trimmed, vec![("dry", plan.requested)]);
         assert_eq!(f.held(), 1600 * MIB);
+        assert_eq!(f.calls(), 0);
+    }
+
+    #[test]
+    fn a_critical_window_trims_nothing() {
+        let f = Fake::new("paused", 4096 * MIB, 0);
+        let caches = [cache(&f)];
+        let mut c = Controller::new(config());
+        let mut r = reading(500, 4096 * MIB);
+        r.paused = true;
+        let plan = c.step(r, &caches);
+        assert_eq!(plan.action, Action::Hold);
+        assert_eq!(plan.requested, 0);
         assert_eq!(f.calls(), 0);
     }
 

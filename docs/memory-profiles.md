@@ -62,8 +62,14 @@ low one it lets caches grow, and inside it it does nothing.
 
 Caches register through one trait (`name`, current bytes, protected minimum,
 rebuild cost, last used, `trim(bytes) -> bytes freed`), so new caches plug in
-without touching the controller. The kept mip textures are registered
-today.
+without touching the controller. Registered today: the kept mip textures and
+the fully free upload heaps.
+
+The controller holds off during **critical windows**: a world load, a shader
+compile burst (compiled blobs queued for the writer), or the seconds after a
+VRAM budget change. Freeing RAM there would just be asked back at once, and
+the page faults would be the title's. It resumes on its own when the window
+ends.
 
 Trimming is rate limited (a fraction of the RAM per second) and cooled down
 between actions. **Regret protection** watches whether a cache rebuilds what

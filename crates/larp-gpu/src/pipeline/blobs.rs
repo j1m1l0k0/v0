@@ -792,6 +792,12 @@ impl ByteGate {
 /// The blobs' bytes queued for the writers ([`ByteGate`]).
 static QUEUED_BYTES: ByteGate = ByteGate::new();
 
+/// The bytes queued for the writers now: a shader compile burst, during which
+/// the RAM controller holds off (`crate::ramtrim`).
+pub(crate) fn queued_bytes() -> u64 {
+    QUEUED_BYTES.queued()
+}
+
 /// The most bytes queued for the writers at once, and at least what an
 /// eighth of the commit headroom allows ([`queue_cap`]).
 const QUEUE_CAP: u64 = 256 << 20;
