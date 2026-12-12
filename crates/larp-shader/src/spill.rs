@@ -20,6 +20,13 @@ use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{self, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, StageIo};
+use crate::{ShaderFeatures, note_feature};
+
+/// Translation version of this module ([`ShaderFeatures::SPILL_MEM`]):
+/// bump it whenever a change here changes how the spilled user-data table
+/// is rewritten, so [`crate::compute_compiler_stamp`] stops matching
+/// translations kept under the old version.
+pub const MOD_VERSION_HASH: u64 = 0x3c6e_f372_fe94_f82b;
 
 /// The user-data index of the table's first dword.
 const FIRST: u32 = 16;
@@ -27,6 +34,7 @@ const FIRST: u32 = 16;
 /// [`ir::build`] of `native`'s code as the hardware runs it, with the loads
 /// of a spilled user-data table rewritten ([`user_data`]).
 pub fn build(native: &NativeProgram) -> Result<Program, ShaderError> {
+    note_feature(ShaderFeatures::SPILL_MEM);
     let _zone = larp_tracy::zone!("shader: build IR");
     let mut p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
     user_data(&mut p, native);

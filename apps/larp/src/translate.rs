@@ -1056,6 +1056,8 @@ pub fn prepare_shaders(
     }
 
     let (hits, misses) = larp_hle::modules::d3d12x::shader_cache_stats();
+    // Persist the last batch the VFS writer holds before the process exits.
+    larp_gpu::shader_cache::flush_shader_cache();
     println!(
         "prepared     {}/{total} shaders ({hits} cached, {misses} newly translated, {} pipelines, {} skipped)",
         ok_count.load(Ordering::Relaxed),
