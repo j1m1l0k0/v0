@@ -527,12 +527,16 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let ecores = crate::modules::placement::background_ecores_count();
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|n| n.trim().parse::<usize>().ok())
             .map_or_else(
-                || dstorage_workers_for(total_ram_gib(), parallelism),
+                || {
+                    let base = dstorage_workers_for(total_ram_gib(), parallelism);
+                    if ecores >= 4 { base.min(ecores) } else { base }
+                },
                 |n| n.clamp(1, 64),
             );
         let started = (0..workers)
@@ -577,6 +581,7 @@ fn depth_now() -> (usize, usize) {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    crate::modules::placement::bind_background_ecores(true);
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
     // so Windows never starves world/map streaming behind game threads on 6C/12T CPUs (#185),
@@ -1484,8 +1489,15 @@ fn into_destination(
             // SAFETY: the buffer holds the request's `destination_size`
             // bytes, at least `len`, and the request's hold keeps them until
             // it has run.
-            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-            return fill(out).map(drop);
+            let whole = request.destination_size as usize;
+            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), whole) };
+            let written = fill(&mut out[..len])?;
+            // Every byte of the destination is written: those the request
+            // does not bring are zeros. The buffer's bytes are not zeroed
+            // when it is made (`larp_gpu::mips`, a pooled buffer holds an
+            // earlier read's), and its detiling reads every byte.
+            zero_rest(out, written);
+            return Ok(());
         }
         // (None: a page destination, which `execute` fails before.)
         Some(Destination::Refused) | None => return Err(E_INVALIDARG),
@@ -1504,6 +1516,13 @@ fn into_destination(
     // nothing to tell it again. (After a failure too: part may be written.)
     larp_gpu::kernel_wrote(request.destination as usize, len);
     done.map(drop)
+}
+
+/// Zeroes `out` from `written` on (nothing when the bytes written fill it).
+fn zero_rest(out: &mut [u8], written: usize) {
+    if let Some(rest) = out.get_mut(written..) {
+        rest.fill(0);
+    }
 }
 
 /// Slots by the 2020 order, which the argument shapes at
@@ -1534,6 +1553,21 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    /// A mip buffer's destination is written whole: what the request does
+    /// not bring is zeros, whatever the buffer held before.
+    #[test]
+    fn the_rest_of_a_buffer_destination_is_zeroed() {
+        let mut out = [0xA5u8; 16];
+        zero_rest(&mut out, 10);
+        assert_eq!(out[..10], [0xA5; 10]);
+        assert_eq!(out[10..], [0; 6]);
+        let mut full = [0xA5u8; 4];
+        zero_rest(&mut full, 4);
+        assert_eq!(full, [0xA5; 4]);
+        zero_rest(&mut full, 9);
+        assert_eq!(full, [0xA5; 4]);
+    }
 
     #[test]
     fn dstorage_workers_are_capped_by_installed_memory() {

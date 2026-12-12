@@ -47,6 +47,11 @@ impl GpuVendor {
     pub(crate) fn is_intel(self) -> bool {
         self == Self::Intel
     }
+
+    /// Whether the card is AMD's.
+    pub(crate) fn is_amd(self) -> bool {
+        self == Self::Amd
+    }
 }
 
 #[cfg(test)]
