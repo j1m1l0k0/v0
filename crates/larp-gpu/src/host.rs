@@ -1869,8 +1869,9 @@ fn create() -> windows::core::Result<Host> {
             None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
-        // Before any swap chain is made (skip Streamline if Intel XeSS FG is requested).
-        if !crate::xefg::on() {
+        // Before any swap chain is made (skip Streamline if Intel XeSS FG is requested,
+        // and on Intel altogether: Streamline is NVIDIA's, and DLSS-G and Reflex with it).
+        if !crate::xefg::on() && crate::cardvendor::nvidia_stack_enabled() {
             crate::streamline::init(&device);
         }
         #[cfg(feature = "aftermath")]

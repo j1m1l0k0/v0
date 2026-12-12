@@ -118,6 +118,17 @@ pub fn init_from_env() {
 /// Selected only by the manual frame_warp entry in settings.ini.
 pub fn set_mode(mode: Mode) {
     init_from_env();
+    // Frame Warp is NVIDIA's Reflex 2: on Intel's card it is never armed,
+    // whatever the setting says (its latewarp library is NVIDIA's too).
+    if !crate::cardvendor::nvidia_stack_enabled() {
+        if mode != Mode::Off {
+            tracing::info!("frame warp: not used on Intel; it is NVIDIA's Reflex 2");
+        }
+        MODE.store(Mode::Off as u8, Ordering::Release);
+        ACTIVE_BACKEND.store(0, Ordering::Relaxed);
+        TRUSTED_NOW.store(false, Ordering::Relaxed);
+        return;
+    }
     let prev = MODE.swap(mode as u8, Ordering::AcqRel);
     if prev != mode as u8 {
         GENERATION.fetch_add(1, Ordering::AcqRel);
@@ -133,13 +144,16 @@ pub fn set_mode(mode: Mode) {
 #[inline]
 pub fn mode() -> Mode {
     init_from_env();
+    if !crate::cardvendor::nvidia_stack_enabled() {
+        return Mode::Off;
+    }
     Mode::from_u8(MODE.load(Ordering::Relaxed))
 }
 
 /// Fast-path check: true when Reflex 2 Frame Warp is enabled.
 #[inline]
 pub fn active() -> bool {
-    MODE.load(Ordering::Relaxed) != Mode::Off as u8
+    mode() != Mode::Off
 }
 
 /// Whether `dlssfg::dispatched` should capture depth + camera inputs for Frame Warp.

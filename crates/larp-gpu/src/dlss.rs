@@ -56,8 +56,11 @@ use crate::object::This;
 /// `LARP_UPSCALER=off` leaves the title's own, unhooked.
 pub fn wanted() -> bool {
     // Title startup checks this before preparing either upscaler on the host device.
-    crate::streamline::load_mfg_unlocker();
-    crate::streamline::load_dlss_int8();
+    // NVIDIA's optional DLLs (MFG-Unlocker, DLSS INT8) are not loaded on Intel's card.
+    if crate::cardvendor::nvidia_stack_enabled() {
+        crate::streamline::load_mfg_unlocker();
+        crate::streamline::load_dlss_int8();
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_UPSCALER").map_or(true, |v| !v.trim().eq_ignore_ascii_case("off")))
 }
@@ -105,7 +108,8 @@ const GRID: i32 = 16;
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
-        DLSS => NGX.get().is_some(),
+        // DLSS is NVIDIA's: never on Intel, even where NGX was left by another card.
+        DLSS => crate::cardvendor::nvidia_stack_enabled() && NGX.get().is_some(),
         FSR => crate::fsr::ready(),
         XESS => crate::xess::ready(),
         _ => true,
@@ -128,12 +132,13 @@ fn upscaler_of(taken: u64) -> u32 {
 
 /// The upscalers a run that asked for none tries, in order: XeSS on Intel,
 /// where XeSS-SR/XMX is the vendor's own super-resolution path and XeLL its
-/// frame generation; FSR the conservative fallback right after it, and DLSS
-/// last (an Intel host has no NGX core in practice). Every other card keeps
-/// DLSS first, then FSR, then XeSS.
+/// frame generation; FSR the conservative fallback right after it. DLSS is
+/// never tried on Intel (NVIDIA's stack is off there), so the title's own
+/// upscaler is the last answer. Every other card keeps DLSS first, then FSR,
+/// then XeSS.
 fn preference(vendor: Option<crate::cardvendor::GpuVendor>) -> [u32; 3] {
     match vendor {
-        Some(vendor) if vendor.is_intel() => [XESS, FSR, DLSS],
+        Some(vendor) if vendor.is_intel() => [XESS, FSR, OWN],
         _ => [DLSS, FSR, XESS],
     }
 }
@@ -559,7 +564,7 @@ pub(crate) fn ngx() -> Option<&'static Ngx> {
 }
 
 pub fn rr_available() -> bool {
-    NGX.get().is_some_and(|ngx| ngx.rr_available)
+    crate::cardvendor::nvidia_stack_enabled() && NGX.get().is_some_and(|ngx| ngx.rr_available)
 }
 
 /// Whether startup would use DLSS with the RR runtime available.
@@ -727,6 +732,11 @@ fn rr_runtime_present(model: Option<&str>) -> bool {
 /// Err: why DLSS is not used.
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
+    // NVIDIA's stack is off on Intel's card: NGX is never loaded beside Intel's
+    // driver (the caller keeps XeSS and FSR, which are prepared separately).
+    if !crate::cardvendor::nvidia_stack_enabled() {
+        return Err("DLSS is NVIDIA-only; on Intel Arc the upscaler is XeSS (or FSR)".to_owned());
+    }
     crate::streamline::load_dlss_int8();
     let host = crate::host::host().ok_or("no host D3D12 device")?;
     let (module, core) = load_core()?;
@@ -1892,7 +1902,7 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{DLSS, FSR, XESS, perf_quality, preference, sanitize_pre_exposure};
+    use super::{DLSS, FSR, OWN, XESS, perf_quality, preference, sanitize_pre_exposure};
 
     #[test]
     fn sr_prewarm_respects_budget_and_available_room() {
@@ -1930,12 +1940,14 @@ mod tests {
     }
 
     /// An Intel card tries XeSS first (its vendor's own upscaler, with XeLL
-    /// for frame generation), then FSR; every other card keeps DLSS's and
-    /// FSR's order, with XeSS last.
+    /// for frame generation), then FSR, and never DLSS (NVIDIA's stack is
+    /// off there): the title's own upscaler is the last answer. Every other
+    /// card keeps DLSS's and FSR's order, with XeSS last.
     #[test]
     fn intel_tries_xess_first() {
         let arc = Some(crate::cardvendor::GpuVendor::from_pci(0x8086));
-        assert_eq!(preference(arc), [XESS, FSR, DLSS]);
+        assert_eq!(preference(arc), [XESS, FSR, OWN]);
+        assert!(!preference(arc).contains(&DLSS), "DLSS is never tried on Intel");
         for vendor in [
             Some(crate::cardvendor::GpuVendor::from_pci(0x10de)),
             Some(crate::cardvendor::GpuVendor::from_pci(0x1002)),

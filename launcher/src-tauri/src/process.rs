@@ -286,6 +286,7 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
 /// XeSS. The `LARP_*` managed cleanup already removes inherited ones; this
 /// also covers the values `prepare_command` resolves for this launch.
 const NVIDIA_ONLY_ENV_KEYS: &[&str] = &[
+    "LARP_DLSS_PATH",
     "LARP_MFG_UNLOCKER",
     "LARP_DLSS_PRESET",
     "LARP_DLSS_INT8",

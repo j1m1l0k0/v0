@@ -172,7 +172,9 @@ const NO_CAMERA_HOOK: &str = "no hook for this build (the title's viewport recor
 
 /// `generator` can generate in this run.
 fn can(generator: Generator) -> bool {
-    GAVE_UP[generator.index()].get().is_none() && matches!(OFFERED[generator.index()].get(), Some(Ok(_)))
+    // DLSS's generator is NVIDIA's (Streamline): never on Intel's card.
+    let vendor_allows = generator != Generator::Dlss || crate::cardvendor::nvidia_stack_enabled();
+    vendor_allows && GAVE_UP[generator.index()].get().is_none() && matches!(OFFERED[generator.index()].get(), Some(Ok(_)))
 }
 
 /// The most frames `generator` can generate to one of the title's, or why
@@ -225,7 +227,15 @@ fn most_for(generator: Generator, offered: u32, said: u32) -> u32 {
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
 /// can generate, else FSR where it can.
 fn chosen() -> Generator {
-    match ASKED_GENERATOR.load(Relaxed) {
+    // On Intel's card DLSS's generator is off (NVIDIA's stack), so a setting
+    // left at DLSS falls to the default: FSR where it can generate. XeSS FG is
+    // picked up by `crate::xefg` at startup, before this.
+    let asked = if crate::cardvendor::nvidia_stack_enabled() {
+        ASKED_GENERATOR.load(Relaxed)
+    } else {
+        0
+    };
+    match asked {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
@@ -349,7 +359,7 @@ fn wanted() -> (Generator, u32) {
 
 /// Whether DLSS Frame Generation through Streamline is currently requested.
 pub(crate) fn dlss_wanted() -> bool {
-    !crate::xefg::on() && {
+    crate::cardvendor::nvidia_stack_enabled() && !crate::xefg::on() && {
         let (generator, count) = wanted();
         generator == Generator::Dlss && count != 0
     }
@@ -440,6 +450,9 @@ pub fn prepare() -> Vec<String> {
 /// there: Streamline with its frame generation, which it loads only on a
 /// card and driver that support it.
 fn available_dlss() -> Result<u32, String> {
+    if !crate::cardvendor::nvidia_stack_enabled() {
+        return Err("DLSS is NVIDIA-only; on Intel Arc frame generation is XeSS FG (XeLL) or FSR".to_owned());
+    }
     if !crate::streamline::active() {
         return Err(crate::streamline::status().unwrap_or_else(|| "Streamline is not set up".to_owned()));
     }

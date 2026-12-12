@@ -956,6 +956,18 @@ pub(crate) fn running_on_intel() -> bool {
     }
 }
 
+/// Whether NVIDIA's runtime stack may run in this process: NGX/DLSS, its Ray
+/// Reconstruction, Streamline and DLSS frame generation, NVAPI Reflex, Frame
+/// Warp, the MFG-Unlocker and DLSS INT8. False on Intel's card, where all of
+/// them are turned off automatically: an Arc host has no NGX core, and loading
+/// NVIDIA's libraries beside Intel's driver is what mixes two vendors'
+/// settings (a machine that once held a GeForce keeps NVIDIA's files and
+/// environment). Every other vendor keeps exactly the behavior it had: its
+/// stack loads and reports its own absence where it is not there.
+pub(crate) fn nvidia_stack_enabled() -> bool {
+    !running_on_intel()
+}
+
 /// The Intel part of a translation/PSO cache identity: device, driver version,
 /// shader capability mask and the active workaround names. `None` for every
 /// other vendor, so NVIDIA's and AMD's keys are byte for byte what they were.

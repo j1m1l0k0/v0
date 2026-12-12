@@ -58,6 +58,11 @@ pub fn ask(on: Option<bool>) {
 }
 
 pub fn asked() -> bool {
+    // NVIDIA's stack is off on Intel's card: Ray Reconstruction is DLSS's
+    // denoiser, and the setting cannot arm it there.
+    if !crate::cardvendor::nvidia_stack_enabled() {
+        return false;
+    }
     match ASKED_OVERRIDE.load(Relaxed) {
         1 => false,
         2 => true,
@@ -73,6 +78,9 @@ pub(crate) fn ready() -> bool {
 }
 
 pub fn status() -> String {
+    if !crate::cardvendor::nvidia_stack_enabled() {
+        return "Off: Ray Reconstruction is NVIDIA's (DLSS); Intel Arc uses XeSS Super Resolution.".to_owned();
+    }
     if !crate::dlss::rr_available() {
         return "Unavailable (NGX SuperSamplingDenoising missing; check bin/dlss/nvngx_dlssd.dll).".to_owned();
     }

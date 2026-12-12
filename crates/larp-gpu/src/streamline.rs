@@ -366,6 +366,12 @@ pub fn status() -> Option<String> {
 /// Sets Streamline up for `device`: right after the host device is made,
 /// before any swap chain.
 pub(crate) fn init(device: &ID3D12Device) {
+    // NVIDIA's stack is off on Intel's card: Streamline is never loaded there
+    // (DLSS-G and Reflex go through it), whatever a stale environment says.
+    if !crate::cardvendor::nvidia_stack_enabled() {
+        tracing::info!("Streamline: not loaded on Intel (NVIDIA-only: DLSS frame generation and Reflex)");
+        return;
+    }
     load_mfg_unlocker();
     load_dlss_int8();
     let found = API.get_or_init(|| load(device));

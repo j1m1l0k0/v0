@@ -564,6 +564,20 @@ fn read_index(data: &[u8]) -> Result<(BTreeMap<u64, PakEntry>, Option<PakFooter>
     for entry in entries {
         insert_latest(&mut toc, entry);
     }
+    // A record whose payload lies outside the file (a torn append, a
+    // truncated copy) can never be served: drop it here, so a lookup does not
+    // discover it one entry at a time and a later vacuum does not carry it.
+    let file_len = data.len() as u64;
+    let before = toc.len();
+    toc.retain(|_, entry| entry.validate_data(file_len).is_ok());
+    if toc.len() != before {
+        tracing::warn!(
+            dropped = before - toc.len(),
+            kept = toc.len(),
+            file_len,
+            "shader cache: entries whose payload is outside the .pak were dropped"
+        );
+    }
     Ok((toc, Some(footer)))
 }
 
@@ -800,6 +814,34 @@ mod tests {
                 payload: payload.to_vec(),
             })
             .unwrap();
+    }
+
+    #[test]
+    fn an_entry_past_the_end_is_dropped_when_the_index_is_read() {
+        // A TOC record whose payload lies outside the file (a torn append or a
+        // truncated copy) is never served: the index keeps only what the file
+        // can hold.
+        let payload = b"good payload";
+        let entry = |key: u64, offset: u64, size: u32| PakEntry {
+            key,
+            compiler_stamp: 1,
+            data_offset: offset,
+            compressed_size: size,
+            uncompressed_size: size,
+            ..Default::default()
+        };
+        let toc = serialize_toc(&[
+            entry(1, 0, payload.len() as u32),
+            entry(2, 4096, 32), // past the end of this file
+        ]);
+        let footer = PakFooter::new(2, payload.len() as u64, toc.len() as u64, 0);
+        let mut bytes = payload.to_vec();
+        bytes.extend_from_slice(&toc);
+        bytes.extend_from_slice(&footer.to_bytes());
+        let (toc, footer) = read_index(&bytes).unwrap();
+        assert!(footer.is_some());
+        assert!(toc.contains_key(&1), "the entry inside the file stays");
+        assert!(!toc.contains_key(&2), "the entry outside it is dropped");
     }
 
     #[test]

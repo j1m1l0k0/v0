@@ -516,6 +516,24 @@ fn lookup(id: &str) -> Result<&'static Package> {
         .context("Unknown runtime package")
 }
 
+/// Runtime packages that only NVIDIA's stack uses: DLSS, DLSS Ray
+/// Reconstruction, the DLSS INT8 accelerator, Streamline with DLSS Frame
+/// Generation, and the MFG-Unlocker. On Intel's adapter they are neither
+/// downloaded nor imported (the launcher disables their buttons), so an Arc
+/// install never mixes the two vendors' runtimes.
+const NVIDIA_ONLY: &[&str] = &["dlss", "dlss-rr", "dlss-int8", "streamline", "mfg"];
+
+/// Whether runtime `id` may be installed on a host whose adapter is Intel's
+/// (`intel`): every package but NVIDIA's.
+fn usable_on(id: &str, intel: bool) -> bool {
+    !(intel && NVIDIA_ONLY.contains(&id))
+}
+
+/// [`usable_on`] for this PC, by the adapter's vendor id (never its name).
+fn refused_on_intel(id: &str) -> bool {
+    !usable_on(id, crate::hardware::detect().is_intel())
+}
+
 fn install_one(
     app: &AppHandle,
     client: &Client,
@@ -569,6 +587,11 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
         .build()?;
     if let Some(id) = id {
         let package = lookup(id)?;
+        ensure!(
+            !refused_on_intel(package.id),
+            "{} is NVIDIA-only: Intel Arc uses XeSS, XeSS Frame Generation and XeLL",
+            package.title
+        );
         let current = status(root, package);
         if current.status != State::Verified {
             install_one(app, &client, root, package, &current)?;
@@ -577,6 +600,9 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
     }
     let mut errors = Vec::new();
     for package in PACKAGES {
+        if refused_on_intel(package.id) {
+            continue;
+        }
         let current = status(root, package);
         if current.status == State::Missing
             && let Err(error) = install_one(app, &client, root, package, &current)
@@ -590,6 +616,11 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
 
 pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Result<()> {
     let package = lookup(id)?;
+    ensure!(
+        !refused_on_intel(package.id),
+        "{} is NVIDIA-only: Intel Arc uses XeSS, XeSS Frame Generation and XeLL",
+        package.title
+    );
     let dir = root.join(package.folder);
     ensure!(!files.is_empty(), "Choose at least one runtime file");
     fs::create_dir_all(&dir)?;
@@ -631,6 +662,19 @@ pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvidia_runtimes_are_not_offered_on_intel() {
+        // NVIDIA's packages: refused on an Intel adapter, offered elsewhere.
+        for id in ["dlss", "dlss-rr", "dlss-int8", "streamline", "mfg"] {
+            assert!(!usable_on(id, true), "{id} is NVIDIA-only");
+            assert!(usable_on(id, false), "{id} stays available off Intel");
+        }
+        // The generic, AMD and Intel ones apply to an Arc host too.
+        for id in ["agility", "sdl", "fsr", "xess"] {
+            assert!(usable_on(id, true), "{id} applies to Intel too");
+        }
+    }
 
     #[test]
     fn commit_creates_nested_runtime_directories() {

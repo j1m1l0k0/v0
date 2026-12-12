@@ -399,6 +399,12 @@ pub(crate) fn apply() {
 /// write needs administrator rights, 3 nothing to do here (no NVIDIA
 /// driver settings).
 pub fn command() -> i32 {
+    // NVIDIA's stack is off on Intel's card: there is no NVIDIA driver
+    // profile to set beside the Arc driver.
+    if !crate::cardvendor::nvidia_stack_enabled() {
+        println!("NVIDIA driver profile: not used on Intel; the Arc driver configures its own settings");
+        return 3;
+    }
     let path = std::env::current_exe().map_or_else(|_| "this program".to_owned(), |p| p.display().to_string());
     match ensure() {
         Outcome::NotHere(why) => {

@@ -150,6 +150,9 @@ pub fn set(mode: Mode) {
 
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
+    if !crate::cardvendor::nvidia_stack_enabled() {
+        return "Off: Reflex is NVIDIA-only; Intel Arc paces frames with XeLL (XeSS Frame Generation).".to_owned();
+    }
     let wanted = WANTED.load(Relaxed);
     if crate::xefg::on() && !reflex_with_xefg() {
         return if wanted != Mode::Off as u8 {
@@ -192,6 +195,11 @@ enum Backend {
 /// - While NVIDIA DLSS Frame Generation through Streamline is enabled, promote
 ///   `Off` to `On` because DLSS-G requires Reflex.
 fn wanted_now() -> u8 {
+    // NVIDIA's stack is off on Intel's card, whatever the settings say: no
+    // NVAPI is loaded beside Intel's driver, and XeLL paces XeSS FG's frames.
+    if !crate::cardvendor::nvidia_stack_enabled() {
+        return Mode::Off as u8;
+    }
     let wanted = WANTED.load(Relaxed);
     if crate::xefg::on() && !reflex_with_xefg() {
         if wanted != Mode::Off as u8 {

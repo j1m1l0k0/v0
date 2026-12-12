@@ -263,6 +263,83 @@ function isAmdGpu(): boolean {
   return Boolean(hardware?.gpu && /\bamd\b|\bradeon\b/i.test(hardware.gpu))
 }
 
+/**
+ * Segmented choices for `key`, with NVIDIA-only options disabled on an Intel
+ * adapter: DLSS as an upscaler or frame generator, and Reflex. The same
+ * options on every other vendor.
+ */
+function vendorSegmentedOptions(key: string): SegmentedOption[] {
+  const options = segmentedTitleControls[key] ?? []
+  if (!isIntelGpu()) return options
+  const nvidiaOnly =
+    key === 'upscaler' || key === 'frame_generator'
+      ? ['dlss']
+      : key === 'reflex'
+        ? ['on', 'boost']
+        : []
+  if (!nvidiaOnly.length) return options
+  const why =
+    key === 'reflex'
+      ? 'Reflex is NVIDIA-only: Intel Arc paces frames with XeLL.'
+      : 'DLSS is NVIDIA-only: on Intel Arc use XeSS (or FSR).'
+  return options.map(opt =>
+    nvidiaOnly.includes(opt.value) ? { ...opt, disabled: true, title: why } : opt,
+  )
+}
+
+/**
+ * Runtime packages that only NVIDIA's stack uses: DLSS, Ray Reconstruction,
+ * DLSS INT8, Streamline/DLSS-FG and the MFG-Unlocker. On an Intel adapter
+ * their downloads are disabled (the Rust commands refuse them too), so an Arc
+ * install never mixes the two vendors' runtimes.
+ */
+const NVIDIA_ONLY_RUNTIMES = new Set(['dlss', 'dlss-rr', 'dlss-int8', 'streamline', 'mfg'])
+
+/** Whether runtime `pkg` applies to this PC's adapter. */
+function runtimeApplies(pkg: Package): boolean {
+  return !(isIntelGpu() && NVIDIA_ONLY_RUNTIMES.has(pkg.id))
+}
+
+/** The runtime packages this adapter can use (NVIDIA's are left out on Intel). */
+function applicablePackages(): Package[] {
+  return packages.filter(runtimeApplies)
+}
+
+/**
+ * Turns NVIDIA-only settings off automatically on an Intel adapter: a
+ * machine that switched cards, or a preset saved under a GeForce, must not
+ * hand DLSS, DLSS Frame Generation, Ray Reconstruction or Reflex to Intel's
+ * driver (the game ignores them there too, but the launcher shows no stale
+ * NVIDIA configuration beside XeSS). Only NVIDIA-specific values are
+ * touched; FSR, XeSS and the title's own settings are left as they are.
+ */
+function enforceIntelNvidiaOff(): void {
+  if (!isIntelGpu()) return
+  const wanted: Values = {}
+  if (settingValue('upscaler') === 'dlss') wanted.upscaler = 'xess'
+  if (settingValue('frame_generator') === 'dlss') wanted.frame_generator = 'xess'
+  if (settingValue('ray_reconstruction') === 'on') wanted.ray_reconstruction = 'off'
+  const reflex = settingValue('reflex')
+  if (reflex !== 'off' && reflex !== 'default') wanted.reflex = 'off'
+  const frameWarp = settingValue('frame_warp')
+  if (frameWarp !== 'off' && frameWarp !== 'default') wanted.frame_warp = 'off'
+  let configChanged = false
+  if (config.launch.useMfgUnlocker) {
+    config.launch.useMfgUnlocker = false
+    configChanged = true
+  }
+  if (config.launch.dlssInt8 !== 'off') {
+    config.launch.dlssInt8 = 'off'
+    configChanged = true
+  }
+  if (Object.keys(wanted).length > 0) {
+    Object.assign(values, wanted)
+    Object.assign(pendingSettingWrites, wanted)
+    void flushSettingWrites('NVIDIA-only features off on Intel')
+  }
+  if (configChanged) void saveConfig('NVIDIA-only features off on Intel').catch(() => undefined)
+}
+
 /** Human label for the Intel generation the backend classified from the device id. */
 function intelGenerationLabel(): string {
   switch (hardware?.intelGeneration) {
@@ -699,10 +776,13 @@ function getTopbarSubtitle(): string {
     case 'Settings':
       return 'Synced with settings.ini and the launcher config. Changes save automatically and apply the next time the game starts.'
     case 'Runtimes': {
-      const verified = packages.filter(p => p.status === 'Verified').length
+      const usable = applicablePackages()
+      const verified = usable.filter(p => p.status === 'Verified').length
       return runtimesChecked
-        ? `${verified} / ${packages.length} verified · SHA-256`
-        : 'Signed runtimes & MFG-Unlocker'
+        ? `${verified} / ${usable.length} verified · SHA-256`
+        : isIntelGpu()
+          ? 'Signed runtimes'
+          : 'Signed runtimes & MFG-Unlocker'
     }
     case 'Console':
       return `${logLines.length.toLocaleString()} lines captured`
@@ -766,8 +846,9 @@ function updateChrome(): void {
 
   const runtimesBadge = el('nav-badge-runtimes')
   if (runtimesBadge) {
-    const missing = packages.filter(p => p.status !== 'Verified').length
-    if (!runtimesChecked || packages.length === 0 || missing === 0) {
+    const usable = applicablePackages()
+    const missing = usable.filter(p => p.status !== 'Verified').length
+    if (!runtimesChecked || usable.length === 0 || missing === 0) {
       runtimesBadge.hidden = true
     } else {
       runtimesBadge.hidden = false
@@ -1224,7 +1305,7 @@ function renderQuickGraphicsInner(): string {
       ${row(
         t('Upscaler'),
         t('Draws at a lower resolution and upscales the picture.'),
-        renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler) +
+        renderSegmentedHtml('setting', 'upscaler', up, vendorSegmentedOptions('upscaler')) +
           renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
       )}
       ${row(
@@ -1235,7 +1316,7 @@ function renderQuickGraphicsInner(): string {
             ? 'AMD FSR inserts 1 generated frame (2×) on any GPU.'
             : 'Inserts generated frames between rendered ones.',
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
-          renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
+          renderSegmentedHtml('setting', 'frame_generator', gen, vendorSegmentedOptions('frame_generator'), fgOff),
       )}
       ${row(
         'FPS cap',
@@ -1258,8 +1339,8 @@ function renderFactsBarInner(): string {
   const vram = hardware?.vramBytes != null ? formatBytes(hardware.vramBytes) : ''
   const gpuLine = vram ? `${gpuShort} · ${vram}` : gpuShort
   const gameName = config.paths.gameDir ? baseName(config.paths.gameDir) : 'Not set'
-  const verifiedCount = packages.filter(p => p.status === 'Verified').length
-  const totalCount = packages.length || 9
+  const verifiedCount = applicablePackages().filter(p => p.status === 'Verified').length
+  const totalCount = applicablePackages().length || 9
   const rtOk = runtimesChecked && verifiedCount === totalCount
   const rtLabel = !runtimesChecked
     ? 'Checking runtimes…'
@@ -1374,7 +1455,7 @@ function renderTitleSettingRow(def: Definition): string {
         <span class="slider-readout ${sl.isDefault ? 'is-default' : ''}" id="slider-readout-${esc(def.key)}">${esc(sl.text)}</span>
       </div>`
   } else if (!isRes && segmentedTitleControls[def.key]) {
-    const segOptions = def.key === 'frame_generation' ? frameGenerationOptions() : segmentedTitleControls[def.key]
+    const segOptions = def.key === 'frame_generation' ? frameGenerationOptions() : vendorSegmentedOptions(def.key)
     controlHtml = renderSegmentedHtml('setting', def.key, current, segOptions, dim.disabled)
   } else if (!isRes && isBinarySwitchDef(def)) {
     controlHtml = renderSegmentedHtml(
@@ -2452,8 +2533,11 @@ function renderRuntimeBadgeHtml(status: string): string {
 
 function renderRuntimes(): string {
   const root = larpRootDir()
-  const missingCount = packages.filter(p => p.status === 'Missing').length
-  const verifiedCount = packages.filter(p => p.status === 'Verified').length
+  // What this adapter can use: NVIDIA's packages are left out of the counts
+  // (and their buttons disabled below) on an Intel one.
+  const usable = applicablePackages()
+  const missingCount = usable.filter(p => p.status === 'Missing').length
+  const verifiedCount = usable.filter(p => p.status === 'Verified').length
   const canInstallAll = missingCount > 0 && !!config.paths.larpExe
 
   const listHtml = packages.length
@@ -2462,10 +2546,13 @@ function renderRuntimes(): string {
           const isDownloading = runtimeBusy && runtimeProgress?.id === pkg.id
           const status = isDownloading ? 'Downloading' : pkg.status
           const installLabel = pkg.status === 'Installed' ? 'Repair' : 'Install'
-          const highlight = runtimeHighlights[pkg.id]
+          // NVIDIA's packages on an Intel adapter: shown, but not offered.
+          const nvidiaOnly = !runtimeApplies(pkg)
+          const highlight = nvidiaOnly ? undefined : runtimeHighlights[pkg.id]
           const folderDisp = pkg.folder ? `${pkg.folder}\\` : '.\\'
-          const dotCls =
-            status === 'Verified'
+          const dotCls = nvidiaOnly
+            ? 'hollow'
+            : status === 'Verified'
               ? 'ok'
               : status === 'Downloading'
                 ? 'live'
@@ -2481,7 +2568,7 @@ function renderRuntimes(): string {
                 <div class="runtime-title-line">
                   <span class="dot ${dotCls}" id="rt-dot-${esc(pkg.id)}"></span>
                   <h2 class="runtime-title">${esc(pkg.title)}</h2>
-                  ${highlight ? `<span class="runtime-tag">${esc(highlight)}</span>` : ''}
+                  ${nvidiaOnly ? '<span class="runtime-tag">NVIDIA-only</span>' : highlight ? `<span class="runtime-tag">${esc(highlight)}</span>` : ''}
                   <span class="runtime-folder-tag">${esc(folderDisp)}</span>
                 </div>
                 <p class="runtime-detail">${esc(pkg.detail)}</p>
@@ -2491,11 +2578,11 @@ function renderRuntimes(): string {
               <div class="runtime-actions">
                 <span class="verify-badge" id="badge-${esc(pkg.id)}" data-status="${esc(status)}">${renderRuntimeBadgeHtml(status)}</span>
                 ${
-                  pkg.status !== 'Verified'
+                  pkg.status !== 'Verified' && !nvidiaOnly
                     ? `<button type="button" class="btn sm primary" data-runtime="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}">${icons.download}<span>${installLabel}</span></button>`
                     : ''
                 }
-                <button type="button" class="btn sm" data-runtime="import" data-package="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}" title="Import local verified files">
+                <button type="button" class="btn sm" data-runtime="import" data-package="${esc(pkg.id)}" data-unavailable="${nvidiaOnly || !config.paths.larpExe}" title="Import local verified files">
                   ${icons.upload}<span>Import</span>
                 </button>
                 <button type="button" class="btn sm ghost" data-open-runtime-folder="${esc(pkg.id)}" ${!root ? 'disabled' : ''} title="Open ${esc(runtimeFolderFor(pkg) || 'runtime folder')}">
@@ -2521,10 +2608,10 @@ function renderRuntimes(): string {
       <section class="runtimes-header-bar">
         <div class="runtimes-summary">
           <div class="runtimes-summary-top">
-            <span class="card-title">Verified Runtimes &amp; MFG-Unlocker</span>
+            <span class="card-title">${isIntelGpu() ? 'Verified Runtimes' : 'Verified Runtimes &amp; MFG-Unlocker'}</span>
             <span class="readiness-pill">
-              <span class="dot ${verifiedCount === packages.length && packages.length > 0 ? 'ok' : 'warn'}"></span>
-              <span>${verifiedCount}/${packages.length || 8} Verified</span>
+              <span class="dot ${verifiedCount === usable.length && usable.length > 0 ? 'ok' : 'warn'}"></span>
+              <span>${verifiedCount}/${usable.length || 8} Verified</span>
             </span>
           </div>
           <div class="runtimes-dir">
@@ -2975,6 +3062,9 @@ async function refreshSettings(report = false): Promise<void> {
     if (request !== settingsRequest) return
     const changed = JSON.stringify(snapshot) !== JSON.stringify(values)
     values = snapshot
+    // An Intel adapter keeps no NVIDIA-only value (see
+    // `enforceIntelNvidiaOff`): they are cleared as soon as settings load.
+    enforceIntelNvidiaOff()
     if (changed) {
       if (tab === 'Play') updateQuickGraphics()
       else if (tab === 'Settings') refreshSettingsViewPreservingFocus()
@@ -3120,7 +3210,7 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
       packages = await invoke<Package[]>('install_runtimes', { larpExe, id })
     }
     runtimesChecked = true
-    setNotice('Installed and verified DLSS Frame Gen + MFG-Unlocker runtimes.')
+    setNotice('Runtimes installed and verified.')
   } catch (error) {
     setNotice(error, true)
     await refreshRuntimes(false)
@@ -4598,6 +4688,9 @@ async function main(): Promise<void> {
   void invoke<Hardware>('hardware_info')
     .then(result => {
       hardware = result
+      // The adapter is known now: clear any NVIDIA-only setting left from
+      // another card before showing the graphics controls.
+      enforceIntelNvidiaOff()
       if (tab === 'Play') {
         updateFactsBar()
         updateQuickGraphics()
