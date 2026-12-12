@@ -511,6 +511,8 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     if larp_shader::emit::host_intel() {
         hash.update(b"intel");
         hash.update(&[u8::from(larp_shader::emit::intel_compat())]);
+        // As in `crate::shader_cache::build`: the adapter's identity.
+        crate::cardvendor::feed_cache_identity(&mut hash);
     }
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());

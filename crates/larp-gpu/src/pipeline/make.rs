@@ -335,6 +335,18 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
+        // A key whose compile crashed IGC or panicked a worker in an earlier
+        // run is not described or compiled again: the safe dummy answer
+        // (none), as for one the host refused, so draws and dispatches with
+        // it are dropped instead of risking the same crash.
+        if quarantined(&self.key) {
+            say_quarantined(&self.key, &format!("{:?}", self.shaders));
+            let _ = self.made.set(None);
+            // Full fence before a waiter reads `DONE_WAITERS` (`notify_done`).
+            std::sync::atomic::fence(Ordering::SeqCst);
+            notify_done();
+            return;
+        }
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
@@ -1250,6 +1262,11 @@ fn queue(p: &Arc<Pending>) {
 /// pipelines a cutscene cannot afford to wait on during its first shots.
 /// Unset on an Intel card it is on too: Intel's compiler is slow and crashes
 /// the driver under the bulk compile, so only what is drawn is compiled.
+/// It defers *queueing*, not the warm paths: a deferred pipeline's first
+/// draw still goes through `Pending::make`, whose `super::blobs::pipeline`
+/// reads its entry on disk by name (warm manifest or not) and loads it
+/// instead of compiling, so `LARP_WARM_MANIFEST` keeps its meaning and a
+/// warm install never recompiles because of lazy mode.
 fn lazy_pipelines() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -1925,38 +1942,92 @@ fn worker_count() -> (usize, usize) {
         None => None,
     };
     let intel = crate::host::host().is_some_and(|h| h.vendor().is_intel());
-    let (workers, while_held) = workers_for(asked, logical, ram_gib, intel);
+    let caps = crate::cardvendor::host_caps();
+    // With caps queried, the Intel cap is the workaround's (off: the counts
+    // before it). With none (tests, an offline tool) the old Intel cap by
+    // RAM stays, as before the workaround.
+    let headroom = caps.is_none_or(|caps| {
+        crate::cardvendor::workaround_active(caps, crate::cardvendor::WorkaroundId::IntelAlchemistPsoWorkerHeadroom)
+    });
+    let vram_gib = caps.map(|caps| caps.dedicated_vram >> 30).filter(|gib| *gib > 0);
+    let (workers, while_held) = workers_for(asked, logical, ram_gib, intel, headroom, vram_gib);
     let workers = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
         .ok().and_then(|n| n.trim().parse::<usize>().ok())
         .map_or(workers, |n| n.clamp(1, while_held.max(1)));
-    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, vram_gib = ?vram_gib, intel, headroom, "host pipeline workers: started");
     (workers, while_held)
 }
 
 /// [`worker_count`]'s counts: the asked number for both, else the defaults by
-/// CPU and RAM, capped on Intel by the memory its compiler takes
-/// ([`intel_workers`]).
-fn workers_for(asked: Option<usize>, logical: usize, ram_gib: Option<u64>, intel: bool) -> (usize, usize) {
+/// CPU and RAM. On Intel with [`crate::cardvendor::WorkaroundId::IntelAlchemistPsoWorkerHeadroom`]
+/// active (`headroom`), the defaults are capped by the memory its compiler takes
+/// ([`intel_workers`]) and leave one logical hardware thread free. The explicit
+/// `LARP_PIPELINE_WORKERS` / `LARP_PRELOAD_*` override wins over both.
+fn workers_for(
+    asked: Option<usize>,
+    logical: usize,
+    ram_gib: Option<u64>,
+    intel: bool,
+    headroom: bool,
+    vram_gib: Option<u64>,
+) -> (usize, usize) {
     match asked {
         Some(n) => (n, n),
         None => {
             let (steady, held) = (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib));
-            if intel {
-                let most = intel_workers(ram_gib);
+            if intel && headroom {
+                let most = intel_workers(ram_gib, vram_gib).min(logical.saturating_sub(1).max(1));
                 (steady.min(most), held.min(most))
             } else {
+                // No Intel workaround (or not Intel): the counts as before it.
                 (steady, held)
             }
         }
     }
 }
 
-/// The most compile workers Intel's compiler gets: about 2.5 GiB a compile
-/// (23 GB at eight, seen on an Arc A770), so one for each 8 GiB of the PC's
-/// RAM, at least one (two when the RAM is not known). The run's throttle
-/// still cuts it to [`THROTTLED_WORKERS`] when the commit headroom runs low.
-fn intel_workers(ram_gib: Option<u64>) -> usize {
-    ram_gib.map_or(2, |gb| (gb / 8).max(1) as usize)
+/// The most concurrent compile workers Intel's compiler gets: about 2.5 GiB of
+/// commit per compile (23 GB at eight, seen on an Arc A770), so one worker per
+/// 8 GiB of the PC's RAM while the driver keeps its own headroom, one per
+/// 3 GiB of dedicated VRAM when that is known (two compiles' 2.5 GiB plus
+/// driver headroom; see [`IntelAlchemistPsoWorkerHeadroom`]'s symptom string),
+/// and never more than [`INTEL_COMPILE_BUDGET_BYTES`] pays for: 8 GiB proved
+/// enough for compilation, and more workers only trade memory for a
+/// compile-time win the driver's background compiler already covers.
+/// At least one, and two when the RAM is not known. The run's throttle still
+/// cuts it to [`THROTTLED_WORKERS`] when the commit headroom runs low.
+///
+/// [`IntelAlchemistPsoWorkerHeadroom`]: crate::cardvendor::WorkaroundId::IntelAlchemistPsoWorkerHeadroom
+fn intel_workers(ram_gib: Option<u64>, vram_gib: Option<u64>) -> usize {
+    let ram = ram_gib.map_or(2, |gb| (gb / 8).max(1) as usize);
+    let by_memory = match vram_gib.filter(|gb| *gb > 0) {
+        Some(gb) => ram.min((gb / 3).max(1) as usize),
+        None => ram,
+    };
+    by_memory.min(INTEL_COMPILE_BUDGET_WORKERS).max(1)
+}
+
+/// The commit the concurrent Intel compiles may take: 8 GiB, enough for
+/// compilation on an Arc A770 (measured), and the ceiling the workers are
+/// chosen by.
+const INTEL_COMPILE_BUDGET_BYTES: u64 = 8 << 30;
+/// Commit one IGC compile of a PSO takes at the high end (23 GB at eight,
+/// seen on an Arc A770): the budget's divisor.
+const INTEL_COMPILE_BYTES: u64 = 5 << 29; // 2.5 GiB
+/// The compile workers [`INTEL_COMPILE_BUDGET_BYTES`] pays for.
+const INTEL_COMPILE_BUDGET_WORKERS: usize = (INTEL_COMPILE_BUDGET_BYTES / INTEL_COMPILE_BYTES) as usize;
+
+/// The most compile workers an Intel host gets at this PC's memory
+/// ([`intel_workers`] by this PC's RAM and dedicated VRAM), with one logical
+/// hardware thread left free for the driver's background threads: the offline
+/// warm of the cache ([`crate::pipeline::intel_compile_workers`]) caps its
+/// threads by it, as a run's own compile does.
+pub(crate) fn intel_worker_cap() -> usize {
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let vram_gib = crate::cardvendor::host_caps()
+        .map(|caps| caps.dedicated_vram >> 30)
+        .filter(|gib| *gib > 0);
+    intel_workers(total_ram_gib(), vram_gib).min(logical.saturating_sub(1).max(1))
 }
 
 /// Tightest of Windows virtual commit headroom (`ullAvailPageFile`) and
@@ -2313,7 +2384,22 @@ fn workers() -> bool {
                         };
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
-                        p.make();
+                        // A panic in a translation or the host's compiler
+                        // must not lose the worker for the run (or leave
+                        // waiters on a pipeline that will never be made):
+                        // it is caught, the pipeline stands as unmakeable,
+                        // and its key is quarantined for the next runs.
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.make())).is_err() {
+                            tracing::error!(
+                                key = %p.key(),
+                                "pipeline worker: a pipeline panicked while being made; it is quarantined"
+                            );
+                            note_crash(p.key());
+                            let _ = p.made.set(None);
+                            // Full fence before a waiter reads `DONE_WAITERS`.
+                            std::sync::atomic::fence(Ordering::SeqCst);
+                            notify_done();
+                        }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
@@ -2377,6 +2463,316 @@ fn say_drained() {
     }
 }
 
+/// Persistent quarantine of host PSOs whose Intel compiler (IGC) crashed
+/// the process or panicked a worker: the workaround
+/// [`crate::cardvendor::WorkaroundId::IntelAlchemistCompilerCrashQuarantine`]
+/// (`LARP_INTEL_COMPILER_GUARD`, on by default).
+///
+/// IGC's access violations end the process inside `CreatePipelineState`, so
+/// nothing in-process can record them: a compile about to run is written to
+/// `pso-compiling-v1.<pid>.txt` beside the PSO blobs first, and removed when
+/// it returns. A compiling file of a process that is gone can only be a
+/// crash's, so its keys are folded into `pso-quarantine-v1.txt` at the next
+/// start; a worker's panic (which this survives) is recorded at once, by
+/// pipeline key. Later runs skip quarantined keys: a quarantined blob is not
+/// compiled again (the host tries its next translation form, or the pipeline
+/// is left out), and a quarantined title pipeline is left out whole.
+///
+/// The format is a version line then one key per line, ASCII, written to a
+/// temporary file and renamed over the old one, so a crash mid-write leaves
+/// the old file whole. At most [`MOST`] keys are kept, the oldest dropped.
+/// One process per install is assumed (as the blob writer does): another
+/// instance's in-flight file would be read as a crash's.
+mod quarantine {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+
+    /// The quarantine file's first line and its name beside the blobs.
+    pub(super) const VERSION: &str = "pso-quarantine-v1";
+    const FILE: &str = "pso-quarantine-v1.txt";
+    /// The in-flight file's first line; its name is this and the process id.
+    const COMPILING_VERSION: &str = "pso-compiling-v1";
+    const COMPILING_PREFIX: &str = "pso-compiling-v1.";
+    /// The most keys either file keeps: the oldest are dropped first.
+    pub(super) const MOST: usize = 4096;
+
+    /// The keys of one file in the order read, with a set for the lookups.
+    #[derive(Default)]
+    pub(super) struct Keys {
+        order: Vec<String>,
+        index: HashSet<String>,
+    }
+
+    impl Keys {
+        /// The keys of `text` if its first line is `version`; none otherwise
+        /// (a file of another version is not read into this one).
+        pub(super) fn parse(text: &str, version: &str) -> Keys {
+            let mut keys = Keys::default();
+            let mut lines = text.lines().map(str::trim);
+            if lines.next() != Some(version) {
+                return keys;
+            }
+            for line in lines {
+                keys.insert(line);
+            }
+            keys
+        }
+
+        /// The file's text: the version line, then one key per line.
+        pub(super) fn render(&self, version: &str) -> String {
+            let mut text = String::with_capacity(
+                version.len() + 1 + self.order.iter().map(|key| key.len() + 1).sum::<usize>(),
+            );
+            text.push_str(version);
+            text.push('\n');
+            for key in &self.order {
+                text.push_str(key);
+                text.push('\n');
+            }
+            text
+        }
+
+        /// Adds `key` if it is one a file may hold (ASCII letters, digits,
+        /// `-` and `_`, at most 128) and new; keeps at most [`MOST`], the
+        /// oldest first out. Whether it was added.
+        pub(super) fn insert(&mut self, key: &str) -> bool {
+            let key = key.trim();
+            if key.is_empty()
+                || key.len() > 128
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return false;
+            }
+            if !self.index.insert(key.to_owned()) {
+                return false;
+            }
+            self.order.push(key.to_owned());
+            while self.order.len() > MOST {
+                let old = self.order.remove(0);
+                self.index.remove(&old);
+            }
+            true
+        }
+
+        pub(super) fn contains(&self, key: &str) -> bool {
+            self.index.contains(key)
+        }
+
+        pub(super) fn remove(&mut self, key: &str) -> bool {
+            if !self.index.remove(key) {
+                return false;
+            }
+            self.order.retain(|held| held != key);
+            true
+        }
+
+        #[cfg(test)]
+        pub(super) fn len(&self) -> usize {
+            self.order.len()
+        }
+    }
+
+    struct State {
+        dir: PathBuf,
+        quarantine: Mutex<Keys>,
+        in_flight: Mutex<Keys>,
+        /// Keys whose skip was already said (a warn once per key).
+        said: Mutex<HashSet<String>>,
+    }
+
+    static STATE: OnceLock<Option<State>> = OnceLock::new();
+
+    /// Whether the guard is on: an Intel adapter whose caps match, and
+    /// `LARP_INTEL_COMPILER_GUARD` (default on).
+    fn enabled() -> bool {
+        crate::cardvendor::host_caps().is_some_and(|caps| {
+            caps.vendor.is_intel()
+                && crate::cardvendor::workaround_active(
+                    caps,
+                    crate::cardvendor::WorkaroundId::IntelAlchemistCompilerCrashQuarantine,
+                )
+        })
+    }
+
+    fn state() -> Option<&'static State> {
+        STATE
+            .get_or_init(|| {
+                if !enabled() {
+                    return None;
+                }
+                let dir = super::super::blobs::entries_dir()?.to_path_buf();
+                let path = dir.join(FILE);
+                let mut quarantine = Keys::parse(
+                    &std::fs::read_to_string(&path).unwrap_or_default(),
+                    VERSION,
+                );
+                // Files of compiles that never returned: the process that
+                // wrote them is gone (a clean one removes its file), so its
+                // IGC crashed. Fold them in and clear them.
+                let mut stale: Vec<PathBuf> = std::fs::read_dir(&dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.starts_with(COMPILING_PREFIX))
+                    })
+                    .collect();
+                // A folder's listing has no order of its own: the file's is
+                // by name, so which keys fill it past `MOST` is repeatable.
+                stale.sort();
+                let mut folded = false;
+                for path in stale {
+                    let keys = Keys::parse(
+                        &std::fs::read_to_string(&path).unwrap_or_default(),
+                        COMPILING_VERSION,
+                    );
+                    for key in keys.order {
+                        folded |= quarantine.insert(&key);
+                    }
+                    let _ = std::fs::remove_file(&path);
+                }
+                if folded {
+                    write(&path, &quarantine.render(VERSION));
+                }
+                Some(State {
+                    dir,
+                    quarantine: Mutex::new(quarantine),
+                    in_flight: Mutex::new(Keys::default()),
+                    said: Mutex::new(HashSet::new()),
+                })
+            })
+            .as_ref()
+    }
+
+    /// The in-flight file of this process.
+    fn compiling_path(dir: &Path) -> PathBuf {
+        dir.join(format!("{COMPILING_PREFIX}{}.txt", std::process::id()))
+    }
+
+    /// Writes `text` to `path` through a temporary file of this process and a
+    /// rename over the old one: a crash mid-write leaves the old file whole.
+    fn write(path: &Path, text: &str) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let tmp = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
+        if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)) {
+            tracing::warn!(error = %e, path = %path.display(), "pipeline quarantine: not saved");
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    /// Saves this process's in-flight keys (none: removes the file).
+    fn save_compiling(state: &State, keys: &Keys) {
+        let path = compiling_path(&state.dir);
+        if keys.order.is_empty() {
+            let _ = std::fs::remove_file(path);
+        } else {
+            write(&path, &keys.render(COMPILING_VERSION));
+        }
+    }
+
+    /// Whether `key` (a blob or pipeline key) is quarantined.
+    pub(super) fn quarantined(key: &str) -> bool {
+        state().is_some_and(|state| {
+            state
+                .quarantine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(key)
+        })
+    }
+
+    /// Says once that `key` is skipped, with the shaders it stands for.
+    pub(super) fn say_skipped(key: &str, shaders: &str) {
+        let Some(state) = state() else { return };
+        let mut said = state.said.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.insert(key.to_owned()) {
+            return;
+        }
+        tracing::warn!(
+            key,
+            shaders,
+            "pipeline quarantine: skipped after an IGC crash or panic in an earlier run \
+             (LARP_INTEL_COMPILER_GUARD=0 turns the guard off)"
+        );
+    }
+
+    /// Records `key` as quarantined now (a survived panic; a crash that ended
+    /// the process is recorded from its in-flight file at the next start).
+    pub(super) fn note(key: &str) {
+        let Some(state) = state() else { return };
+        let mut quarantine = state.quarantine.lock().unwrap_or_else(|e| e.into_inner());
+        if quarantine.insert(key) {
+            tracing::warn!(key, "pipeline quarantine: recorded after a compiler crash or panic");
+            write(&state.dir.join(FILE), &quarantine.render(VERSION));
+        }
+    }
+
+    /// A compile in flight: its key stays in this process's compiling file
+    /// until it returns. Dropped while unwinding it is left there, for the
+    /// next start to quarantine.
+    pub(crate) struct Compiling {
+        key: String,
+        /// It was new to the file (else another compile of the same key
+        /// holds it and this one removes nothing).
+        wrote: bool,
+    }
+
+    impl Drop for Compiling {
+        fn drop(&mut self) {
+            if !self.wrote || std::thread::panicking() {
+                return;
+            }
+            let Some(state) = state() else { return };
+            let mut in_flight = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if in_flight.remove(&self.key) {
+                save_compiling(state, &in_flight);
+            }
+        }
+    }
+
+    /// Marks a compile of `key` in flight; none when the guard is off.
+    pub(super) fn compiling(key: &str) -> Option<Compiling> {
+        let state = state()?;
+        let mut in_flight = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        let wrote = in_flight.insert(key);
+        if wrote {
+            save_compiling(state, &in_flight);
+        }
+        Some(Compiling {
+            key: key.to_owned(),
+            wrote,
+        })
+    }
+}
+
+/// Whether `key` is quarantined after a compiler crash ([`quarantine`]).
+pub(crate) fn quarantined(key: &str) -> bool {
+    quarantine::quarantined(key)
+}
+
+/// Says once that `key` was skipped as quarantined.
+pub(crate) fn say_quarantined(key: &str, shaders: &str) {
+    quarantine::say_skipped(key, shaders);
+}
+
+/// Records `key` as quarantined after a panic ([`quarantine`]).
+pub(crate) fn note_crash(key: &str) {
+    quarantine::note(key);
+}
+
+/// Marks the compile of `key` in flight for as long as the guard lives
+/// ([`quarantine`]): a crash that ends the process leaves it for the next
+/// start to quarantine.
+pub(crate) fn compiling(key: &str) -> Option<quarantine::Compiling> {
+    quarantine::compiling(key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2419,20 +2815,57 @@ mod tests {
 
     #[test]
     fn an_intel_host_scales_its_compiles_with_memory_and_is_lazy() {
-        // 16 threads, 32 GB: eight workers elsewhere; on Intel one per 8 GiB.
-        assert_eq!(workers_for(None, 16, Some(31), false), (8, 8));
-        assert_eq!(workers_for(None, 16, Some(31), true), (3, 3));
-        assert_eq!(intel_workers(Some(8)), 1);
-        assert_eq!(intel_workers(Some(16)), 2);
-        assert_eq!(intel_workers(Some(32)), 4);
-        assert_eq!(intel_workers(None), 2);
+        // 16 threads, 32 GB: eight workers elsewhere; on Intel with the
+        // workaround active one per 8 GiB of RAM.
+        assert_eq!(workers_for(None, 16, Some(31), false, false, None), (8, 8));
+        assert_eq!(workers_for(None, 16, Some(31), true, true, None), (3, 3));
+        // Told off (LARP_INTEL_PSO_HEADROOM=0): the counts before the workaround.
+        assert_eq!(workers_for(None, 16, Some(31), true, false, None), (8, 8));
+        // VRAM known: one per 3 GiB of dedicated VRAM too (RAM still caps).
+        assert_eq!(workers_for(None, 16, Some(63), true, true, Some(6)), (2, 2));
+        // And the 8 GiB compile budget caps both (3 compiles of 2.5 GiB).
+        assert_eq!(workers_for(None, 16, Some(63), true, true, Some(24)), (3, 3));
+        // At least one logical hardware thread stays free.
+        assert_eq!(workers_for(None, 2, Some(63), true, true, Some(24)), (1, 1));
+        assert_eq!(intel_workers(Some(8), None), 1);
+        assert_eq!(intel_workers(Some(16), None), 2);
+        assert_eq!(intel_workers(Some(32), None), 3);
+        assert_eq!(intel_workers(None, None), 2);
+        assert_eq!(intel_workers(Some(64), Some(3)), 1);
+        assert_eq!(intel_workers(Some(64), Some(0)), 3);
+        assert_eq!(intel_workers(Some(64), None), 3, "the 8 GiB budget binds");
         // What was asked wins, Intel or not.
-        assert_eq!(workers_for(Some(6), 16, Some(31), true), (6, 6));
+        assert_eq!(workers_for(Some(6), 16, Some(31), true, true, Some(6)), (6, 6));
         // Lazy pipelines: the env value when set, else on for Intel.
         assert!(!lazy_for(None, false));
         assert!(lazy_for(None, true));
         assert!(!lazy_for(Some("0"), true));
         assert!(lazy_for(Some("1"), false));
+    }
+
+    #[test]
+    fn quarantine_keys_round_trip_and_stay_bounded() {
+        let mut keys = quarantine::Keys::default();
+        assert!(keys.insert("0123456789abcdef"));
+        assert!(keys.insert("a-pipeline_key"));
+        // The same key twice, or one a file cannot hold, is not taken.
+        assert!(!keys.insert("0123456789abcdef"));
+        assert!(!keys.insert("bad key with spaces"));
+        let text = keys.render(quarantine::VERSION);
+        let back = quarantine::Keys::parse(&text, quarantine::VERSION);
+        assert!(back.contains("0123456789abcdef"));
+        assert!(back.contains("a-pipeline_key"));
+        assert_eq!(back.len(), 2);
+        // A file of another version is not read into this one.
+        assert_eq!(quarantine::Keys::parse(&text, "pso-quarantine-v2").len(), 0);
+        // Bounded at MOST entries: the oldest go first.
+        let mut many = quarantine::Keys::default();
+        for i in 0..=quarantine::MOST {
+            assert!(many.insert(&format!("{i:012x}")));
+        }
+        assert_eq!(many.len(), quarantine::MOST);
+        assert!(!many.contains("000000000000"));
+        assert!(many.contains(&format!("{:012x}", quarantine::MOST)));
     }
 
     #[test]

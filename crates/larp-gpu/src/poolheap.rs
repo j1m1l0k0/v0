@@ -466,6 +466,17 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     }
     .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
+    // The same device's startup profile: a disagreement would mean the pools
+    // were built for another tier than the one the run logged.
+    let by_caps = host.caps().heap_strategy == crate::cardvendor::HeapPoolStrategy::SharedTier2;
+    if by_caps != one_heap {
+        tracing::warn!(
+            by_caps,
+            one_heap,
+            tier = options.ResourceHeapTier.0,
+            "heap tier: the startup profile and the pool's own query disagree"
+        );
+    }
     // Tiles (module comment, "Tiled"): one heap of any resource, every tile
     // of a reserved texture mapped (3D textures need the third tier).
     let tier = options.TiledResourcesTier.0;

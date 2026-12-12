@@ -476,6 +476,16 @@ pub(crate) const SPLIT: u32 = 2;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
+/// Whether an indirect execution of at most `max` records runs nothing:
+/// `max` is `ExecuteIndirect`'s `MaxCommandCount`, and a count buffer (when
+/// one is given) is clamped to it, so zero records is no work whatever the
+/// buffer holds. Intel's Alchemist driver (`LARP_INTEL_INDIRECT_GUARD`) still
+/// takes its batching path for such a call; skipping it does what it would
+/// have done.
+pub(crate) fn executes_nothing(max: u32) -> bool {
+    max == 0
+}
+
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
 /// (`larp_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into a
@@ -867,6 +877,14 @@ mod tests {
         assert_eq!(expand_rect_vertices(9), 18);
         assert_eq!(expand_rect_vertices(300), 600);
         assert_eq!(expand_rect_vertices(u32::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn zero_indirect_records_execute_nothing() {
+        // MaxCommandCount 0 runs no record, count buffer or not.
+        assert!(executes_nothing(0));
+        assert!(!executes_nothing(1));
+        assert!(!executes_nothing(u32::MAX));
     }
 
     #[test]

@@ -246,6 +246,8 @@ function compactGpuName(gpu: string | null | undefined): string {
 }
 
 function isNvidiaGpu(): boolean {
+  // The adapter's PCI vendor id when the backend knows it; else the name.
+  if (hardware?.vendor != null) return hardware.vendor === 0x10de
   return !hardware?.gpu || /nvidia|geforce|rtx|gtx/i.test(hardware.gpu)
 }
 
@@ -253,6 +255,28 @@ function isIntelGpu(): boolean {
   // The adapter's vendor id when the backend knows it; else the name.
   if (hardware?.vendor != null) return hardware.vendor === 0x8086
   return Boolean(hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu))
+}
+
+function isAmdGpu(): boolean {
+  // The adapter's vendor id when the backend knows it; else the name.
+  if (hardware?.vendor != null) return hardware.vendor === 0x1002
+  return Boolean(hardware?.gpu && /\bamd\b|\bradeon\b/i.test(hardware.gpu))
+}
+
+/** Human label for the Intel generation the backend classified from the device id. */
+function intelGenerationLabel(): string {
+  switch (hardware?.intelGeneration) {
+    case 'alchemist':
+      return 'Arc A-series · Xe-HPG (Alchemist)'
+    case 'battlemage':
+      return 'Arc B-series · Xe2-HPG (Battlemage)'
+    case 'integratedXeLpg':
+      return 'integrated · Xe-LPG'
+    case 'integratedLegacy':
+      return 'integrated · Iris Xe / UHD'
+    default:
+      return 'Intel graphics'
+  }
 }
 
 function frameGenerationOptions(): SegmentedOption[] {
@@ -330,6 +354,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (up === 'off') return { disabled: true, offHint: 'Only when Upscaler is enabled.' }
   }
   if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
+    if (isIntelGpu()) return { disabled: true, offHint: 'DLSS is NVIDIA-only: use XeSS on Intel Arc.' }
     if (up === 'off' || up === 'fsr' || up === 'xess') {
       return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto.' }
     }
@@ -347,6 +372,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to choose DLSS, FSR, or XeSS.' }
   }
   if (key === 'useMfgUnlocker') {
+    if (isIntelGpu()) return { disabled: true, offHint: 'MFG-Unlocker is NVIDIA-only: Intel Arc uses XeSS Frame Generation (XeFG) + XeLL.' }
     if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to use MFG-Unlocker.' }
     if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
   }
@@ -1548,15 +1574,35 @@ function renderFieldByKey(key: string): string {
 
 function renderUpscalingCallout(): string {
   const nvidia = isNvidiaGpu()
+  const intel = isIntelGpu()
   const stack = dlssFgStackState()
 
+  if (intel) {
+    const generation = hardware?.intelGeneration
+    const arc = generation === 'alchemist' || generation === 'battlemage' || generation == null
+    const xessMissing = runtimesChecked && packages.some(p => p.id === 'xess' && p.status === 'Missing')
+    return `
+      <div class="callout" role="note">
+        <div class="callout-body">
+          <span class="callout-icon">${icons.spark}</span>
+          <p class="callout-text">
+            <strong>Recommended Setup (${esc(intelGenerationLabel())}):</strong> Enable <strong>XeSS Quality</strong> Super Resolution${arc ? ' (XMX-accelerated on Arc)' : ''} with <strong>XeSS Frame Generation</strong> (XeFG) and <strong>XeLL</strong> low-latency pacing${xessMissing ? ' once the XeSS runtime is installed' : ''}. <strong>DLSS and DLSS Frame Generation are NVIDIA-only</strong> and are not used on Intel.
+          </p>
+        </div>
+        <div class="callout-actions">
+          <button type="button" class="btn sm primary" data-action="apply-best-preset">Apply XeSS Setup</button>
+        </div>
+      </div>`
+  }
+
   if (!nvidia) {
+    const gpuLabel = isAmdGpu() ? 'AMD Radeon GPUs' : 'AMD and other GPUs'
     return `
       <div class="callout" role="note">
         <div class="callout-body">
           <span class="callout-icon">${icons.info}</span>
           <p class="callout-text">
-            <strong>Recommended Setup:</strong> Enable <strong>FSR Quality</strong> and <strong>FSR 2× Frame Generation</strong> for smooth 60+ FPS on AMD and Intel GPUs.
+            <strong>Recommended Setup:</strong> Enable <strong>FSR Quality</strong> and <strong>FSR 2× Frame Generation</strong> for smooth 60+ FPS on ${gpuLabel}.
           </p>
         </div>
         <div class="callout-actions">
@@ -1587,7 +1633,8 @@ function renderUpscalingCallout(): string {
 
 function renderDlssRuntimeCallouts(): string {
   if (!runtimesChecked) return ''
-  const dlssAvailable = !getFieldDimState('dlssInt8').disabled
+  const nvidiaOnly = !isIntelGpu()
+  const dlssAvailable = nvidiaOnly && !getFieldDimState('dlssInt8').disabled
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
   const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && settingValue('frame_generator') === 'xess')
@@ -3203,8 +3250,26 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
 }
 
 function applyBestPreset(): void {
-  const nvidia = isNvidiaGpu()
-  if (nvidia) {
+  if (isIntelGpu()) {
+    // Intel Arc: XeSS Super Resolution + XeSS Frame Generation (XeFG, paced by
+    // XeLL). Never DLSS/DLSS-FG or NVIDIA's MFG-Unlocker: those are NVIDIA's.
+    config.launch.useMfgUnlocker = false
+    config.launch.dlssInt8 = 'off'
+    void saveConfig('MFG-Unlocker: Off · DLSS INT8: Off').catch(() => undefined)
+    pendingSettingWrites.upscaler = 'xess'
+    pendingSettingWrites.upscaler_mode = 'quality'
+    pendingSettingWrites.frame_generation = '2x'
+    pendingSettingWrites.frame_generator = 'xess'
+    pendingSettingWrites.ray_reconstruction = 'off'
+    pendingSettingWrites.reflex = 'off'
+    values.upscaler = 'xess'
+    values.upscaler_mode = 'quality'
+    values.frame_generation = '2x'
+    values.frame_generator = 'xess'
+    values.ray_reconstruction = 'off'
+    values.reflex = 'off'
+    void flushSettingWrites('XeSS Quality + XeSS FG 2× + XeLL')
+  } else if (isNvidiaGpu()) {
     config.launch.useMfgUnlocker = true
     void saveConfig('MFG-Unlocker: On').catch(() => undefined)
     pendingSettingWrites.upscaler = 'dlss'

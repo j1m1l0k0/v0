@@ -780,6 +780,91 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// Creates a host PSO with the Intel compiler-crash quarantine around it
+/// (`super::make`): a blob key quarantined by an earlier crash is not
+/// compiled again, and the error lets the caller try its next translation
+/// form or leave the pipeline out; a compile in flight is written beside the
+/// blobs first, so one that crashes the process is found at the next start.
+/// `cached` is the blob being loaded, if any: loads run unguarded, as only a
+/// compile crashes IGC.
+fn guarded<T>(
+    name: &str,
+    cached: Option<&[u8]>,
+    create: impl FnOnce() -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    if cached.is_none() && super::make::quarantined(name) {
+        super::make::say_quarantined(name, "");
+        return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+    }
+    // Only a compile is written down: a load of an existing blob does not run
+    // IGC, and a crash in it is not a compiler crash.
+    let _compiling = if cached.is_none() {
+        super::make::compiling(name)
+    } else {
+        None
+    };
+    create()
+}
+
+/// Intel PSO diagnostics: when `CreatePipelineState` fails on an Intel
+/// adapter, one warn per pipeline key with the shader hashes, the stage
+/// kinds, and the sanitized host fields that differ from the title's own
+/// state: blend (integer targets turn it off), depth bounds (the device or
+/// the caps may strip it), the input streams, the mesh tier reported, and the
+/// stream form used. NVIDIA/AMD keep their existing one-line warnings:
+/// absent caps, or caps of another vendor, say nothing.
+fn intel_pso_failure(
+    error: &windows::core::Error,
+    shaders: &[Arc<Shader>],
+    g: Option<&GraphicsState>,
+    mesh: bool,
+    depth_bounds: bool,
+    stream: &'static str,
+) {
+    let Some(caps) = crate::cardvendor::host_caps().filter(|caps| caps.vendor.is_intel()) else {
+        return;
+    };
+    let key = super::make::key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), g);
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.contains(&key) {
+            return;
+        }
+        said.push(key.clone());
+    }
+    let hashes: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();
+    let stages: Vec<&str> = shaders.iter().map(|s| s.stage).collect();
+    let mut differs: Vec<String> = Vec::new();
+    let mut streams = 0;
+    if let Some(g) = g {
+        streams = g.inputs.len();
+        let host = host_blend(&g.blend, &g.targets);
+        if format!("{:?}", host) != format!("{:?}", g.blend) {
+            differs.push(format!("blend title={:?} host={:?}", g.blend, host));
+        }
+        if g.depth_bounds != depth_bounds {
+            differs.push(format!(
+                "depth bounds title={} host={}",
+                g.depth_bounds, depth_bounds
+            ));
+        }
+    }
+    if mesh {
+        differs.push(format!("mesh tier={} for a mesh stage", caps.mesh_shader_tier));
+    }
+    tracing::warn!(
+        key = %key,
+        hashes = ?hashes,
+        stages = ?stages,
+        streams,
+        differs = ?differs,
+        stream,
+        error = %error,
+        "host pipeline: Intel PSO creation failed (said once for this key)"
+    );
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
@@ -836,8 +921,17 @@ impl HostPipeline {
             stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+        if mesh.is_some() {
+            let host = host()?;
+            // Intel's caps are the pipeline's ceiling: a mesh tier below 1
+            // means no mesh pipeline, whatever the device query answers (a
+            // driver may answer the query and then refuse the stream).
+            let tier = crate::cardvendor::host_caps()
+                .filter(|caps| caps.vendor.is_intel())
+                .map(|caps| caps.mesh_shader_tier);
+            if !host.mesh_shaders() || tier.is_some_and(|tier| tier < 1) {
+                return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+            }
         }
         fn translation(s: &Shader, quad: bool, fallback: bool) -> Option<&Translated> {
             if quad {
@@ -1131,15 +1225,16 @@ impl HostPipeline {
                 "compute",
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
-                |cached| unsafe {
+                |cached| guarded(&name, cached, || unsafe {
                     host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
-                },
+                }),
             );
             let pso = match made {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
                 Err(e) if can_fallback => {
+                    intel_pso_failure(&e, shaders, g, false, false, "compute desc");
                     tracing::warn!(
                         error = %e,
                         ?shaders,
@@ -1149,6 +1244,7 @@ impl HostPipeline {
                     return Self::build(shaders, g, quad, true);
                 }
                 Err(e) => {
+                    intel_pso_failure(&e, shaders, g, false, false, "compute desc");
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
                     return None;
@@ -1188,8 +1284,15 @@ impl HostPipeline {
         let Some(g) = g else {
             return refuse("graphics state not kept (plain description)", shaders);
         };
+        // Intel's caps are the pipeline's ceiling too: a depth bounds test the
+        // adapter reports unsupported is stripped even when the device query
+        // says otherwise (the draws then pass at every depth, as when the host
+        // lacks it).
+        let caps_bounds = crate::cardvendor::host_caps()
+            .filter(|caps| caps.vendor.is_intel())
+            .is_none_or(|caps| caps.depth_bounds_supported);
         let depth_bounds = if g.depth_bounds {
-            if host.depth_bounds() {
+            if host.depth_bounds() && caps_bounds {
                 true
             } else {
                 static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1227,6 +1330,7 @@ impl HostPipeline {
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
                 Err(e) if can_fallback => {
+                    intel_pso_failure(&e, shaders, Some(g), true, depth_bounds, "mesh stream");
                     tracing::warn!(
                         error = %e,
                         ?shaders,
@@ -1236,6 +1340,7 @@ impl HostPipeline {
                     return Self::build(shaders, Some(g), quad, true);
                 }
                 Err(e) => {
+                    intel_pso_failure(&e, shaders, Some(g), true, depth_bounds, "mesh stream");
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
                     return None;
@@ -1349,9 +1454,9 @@ impl HostPipeline {
                 "graphics",
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
-                |cached| unsafe {
+                |cached| guarded(name, cached, || unsafe {
                     host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
-                },
+                }),
             )
         };
         // Before the host compiles it: a crash in the driver's compiler
@@ -1373,6 +1478,14 @@ impl HostPipeline {
         let pso = match made {
             Ok(pso) => pso,
             Err(e) if can_fallback => {
+                intel_pso_failure(
+                    &e,
+                    shaders,
+                    Some(g),
+                    false,
+                    depth_bounds,
+                    if depth_bounds { "graphics depth-bounds stream" } else { "graphics desc" },
+                );
                 tracing::warn!(
                     error = %e,
                     ?shaders,
@@ -1382,6 +1495,14 @@ impl HostPipeline {
                 return Self::build(shaders, Some(g), quad, true);
             }
             Err(e) => {
+                intel_pso_failure(
+                    &e,
+                    shaders,
+                    Some(g),
+                    false,
+                    depth_bounds,
+                    if depth_bounds { "graphics depth-bounds stream" } else { "graphics desc" },
+                );
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 host.log_messages();
                 return None;
@@ -1507,7 +1628,7 @@ fn stream_pipeline<S>(
     super::blobs::pipeline(
         name,
         kind,
-        |cached| match cached {
+        |cached| guarded(name, cached, || match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
             None => unsafe { device.CreatePipelineState(&desc) },
             Some(_) => {
@@ -1524,7 +1645,7 @@ fn stream_pipeline<S>(
                 // SAFETY: as above; the cached blob outlives the call.
                 unsafe { device.CreatePipelineState(&desc) }
             }
-        },
+        }),
     )
 }
 

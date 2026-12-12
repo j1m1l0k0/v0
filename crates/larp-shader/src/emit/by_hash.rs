@@ -242,6 +242,16 @@ pub(super) enum Rule {
 
 const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
 
+/// Programs the Intel tiled-shadow lane-pair workaround takes while it is active
+/// ([`super::host_intel_tiled_pairs`]): CS_ShadowRenderTiledCascadesCBPPPC
+/// (0x20b78ee12ecdb57d) and CS_ShadowRenderTiledCascadesAlphaCBPPPC
+/// (0xf133e35efed2a48a) stall over 300 s or crash `igc-default64.dll` on Alchemist
+/// when lowered with cross-half LDS barriers; as lane pairs each host thread
+/// carries two console lanes, so a host wave is a whole console wave and no
+/// barrier splits it. Off (NVIDIA/AMD, and Intel without the workaround) they run
+/// the translated fallback as before.
+const INTEL_TILED_PAIRS: [u64; 2] = [0x20b78ee12ecdb57d, 0xf133e35efed2a48a];
+
 /// Programs whose LDS reads stay inside the group's memory in the lanes outside EXEC
 /// (`lower::with_idle_lds_reads`). Each of them runs on a host of 32-lane waves in a form that
 /// leaves skips or early-outs out, so that every lane walks to the group barriers its LDS
@@ -481,6 +491,13 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
+    // The effective rule: the table's, or the Intel tiled-shadow workaround's
+    // lane pairs for its two programs while it is active. `rules_for` digests
+    // this answer, so the Intel cache key changes only for those two programs
+    // and only while the workaround is on.
+    if super::host_intel_tiled_pairs() && INTEL_TILED_PAIRS.contains(&h) {
+        return Some(Rule::LanePairs);
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -723,6 +740,7 @@ mod loops_open_tests {
 #[cfg(test)]
 mod tiled_shadow_tests {
     use super::stripped_gone_of;
+    use crate::emit::lower::test_intel_tiled_pairs;
 
     #[test]
     fn tiled_shadows_keep_distinct_routes_and_guarded_fallbacks() {
@@ -735,6 +753,31 @@ mod tiled_shadow_tests {
         for h in paired {
             assert_eq!(super::rule_of(h), Some(super::Rule::LanePairs), "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded fallback: {h:016x}");
+        }
+        // The two programs of the Intel IGC tiled-shadow workaround: no rule
+        // while it is off, lane pairs while it is on.
+        let workaround = [0xf133e35efed2a48a, 0x20b78ee12ecdb57d];
+        {
+            let _off = test_intel_tiled_pairs(false);
+            for h in workaround {
+                assert_eq!(super::rule_of(h), None, "workaround off: {h:016x}");
+            }
+        }
+        {
+            let _on = test_intel_tiled_pairs(true);
+            for h in workaround {
+                assert_eq!(
+                    super::rule_of(h),
+                    Some(super::Rule::LanePairs),
+                    "workaround on: {h:016x}"
+                );
+            }
+            // The other six #432 routes, and the plain Cascades fallback, keep
+            // their own policy: the workaround names exactly its two programs.
+            for h in [0xce79e9eba7ae0348, 0xfa0bd10a35bfef3c, 0x922e1d0ee1e19a85,
+                      0xbe6ce5d849d51127, 0x191ecaed66eea3b1] {
+                assert_eq!(super::rule_of(h), None, "workaround on: {h:016x}");
+            }
         }
         // The six #432 routes, plus the translated fallback for plain Cascades.
         for h in [0xf133e35efed2a48a, 0x20b78ee12ecdb57d, 0xce79e9eba7ae0348,

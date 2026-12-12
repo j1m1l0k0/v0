@@ -73,8 +73,11 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
 
 /// The entries' folder: one of its own with the GPU capture library in
 /// the process, which the host takes no other run's pipelines with
-/// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
-/// made for ([`vkd3d_host`]).
+/// (`crate::pix`), under vkd3d-proton one for each host the blobs are
+/// made for ([`vkd3d_host`]), and on Intel one for each device and driver
+/// version ([`crate::cardvendor::GpuCaps::pso_blob_folder_tag`]): an
+/// Intel driver's blob is never handed to another driver's, nor another Arc
+/// model's. Other vendors keep `blobs/`, byte for byte as before.
 fn entries() -> Option<&'static Path> {
     static ENTRIES: OnceLock<PathBuf> = OnceLock::new();
     let dir = DIR.get()?;
@@ -85,6 +88,10 @@ fn entries() -> Option<&'static Path> {
                     dir.join("blobs-pix")
                 } else if let Some(host) = vkd3d_host() {
                     dir.join(format!("blobs-{host}"))
+                } else if let Some(tag) =
+                    crate::cardvendor::host_caps().and_then(|c| c.pso_blob_folder_tag())
+                {
+                    dir.join(format!("blobs-{tag}"))
                 } else {
                     dir.join("blobs")
                 }

@@ -16,7 +16,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use crate::{config::Config, process::command};
+use crate::{config::Config, hardware::IntelGeneration, process::command};
 
 include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
 
@@ -135,11 +135,12 @@ fn elevated_powershell(script: &str) -> Result<()> {
 struct Facts {
     gpu: String,
     vendor: u32,
+    device_id: u32,
     vram_gb: f64,
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
     nvidia_driver: Option<(u32, u32)>,
-    /// Intel's Arc driver version (e.g. 101.6078), from the user-mode driver version.
-    intel_driver: Option<(u32, u32)>,
+    /// Intel's 4-part driver version (e.g. 32.0.101.9261), from the user-mode driver version.
+    intel_driver: Option<IntelDriver>,
     /// Hardware (non-software) adapters.
     adapters: usize,
     ram_gb: f64,
@@ -182,13 +183,14 @@ fn facts() -> Facts {
             if let Some((adapter, desc)) = hardware.first() {
                 facts.gpu = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
                 facts.vendor = desc.VendorId;
+                facts.device_id = desc.DeviceId;
                 facts.vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
                 if matches!(desc.VendorId, 0x10de | 0x8086) {
                     if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
                         if desc.VendorId == 0x10de {
                             facts.nvidia_driver = Some(nvidia_version(umd as u64));
                         } else {
-                            facts.intel_driver = intel_version(umd as u64);
+                            facts.intel_driver = IntelDriver::from_umd(umd as u64);
                         }
                     }
                 }
@@ -216,16 +218,54 @@ fn nvidia_version(umd: u64) -> (u32, u32) {
     (joined / 100, joined % 100)
 }
 
-/// Intel's version from the user-mode driver version `a.b.c.d` (e.g.
-/// 32.0.101.6078 → 101.6078): the two fields the Arc driver is named by.
-/// `None` when the driver reports nothing.
-fn intel_version(umd: u64) -> Option<(u32, u32)> {
-    let version = (((umd >> 16) & 0xffff) as u32, (umd & 0xffff) as u32);
-    (version != (0, 0)).then_some(version)
+/// Intel's 4-part Windows driver version `os_release.dx_baseline.branch.build`
+/// (e.g. `32.0.101.9261`), unpacked from the 64-bit user-mode driver version
+/// DXGI returns for the adapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct IntelDriver {
+    os_release: u32,
+    dx_baseline: u32,
+    branch: u32,
+    build: u32,
+}
+
+impl IntelDriver {
+    /// `None` when the driver reports nothing: the branch and build are the
+    /// parts Intel names its drivers by, and both zero means no version.
+    fn from_umd(umd: u64) -> Option<Self> {
+        let driver = Self {
+            os_release: ((umd >> 48) & 0xffff) as u32,
+            dx_baseline: ((umd >> 32) & 0xffff) as u32,
+            branch: ((umd >> 16) & 0xffff) as u32,
+            build: (umd & 0xffff) as u32,
+        };
+        (driver.branch != 0 || driver.build != 0).then_some(driver)
+    }
+
+    fn as_tuple(self) -> (u32, u32, u32, u32) {
+        (self.os_release, self.dx_baseline, self.branch, self.build)
+    }
+
+    fn display(self) -> String {
+        let (os_release, dx_baseline, branch, build) = self.as_tuple();
+        format!("{os_release}.{dx_baseline}.{branch}.{build}")
+    }
+
+    fn at_least(self, minimum: (u32, u32, u32, u32)) -> bool {
+        self.as_tuple() >= minimum
+    }
 }
 
 /// The oldest NVIDIA driver the Setup tab is happy with.
 const MIN_NVIDIA_DRIVER: (u32, u32) = (572, 16);
+
+/// The oldest Intel Arc driver the Setup tab is happy with, as Intel's 4-part
+/// Windows version `32.0.101.6000`. It is the floor for the XeSS 2 stack VODKA
+/// uses (XeSS Frame Generation's `libxess_fg.dll` + XeLL) and the Alchemist
+/// stability fixes that came with it; the Intel code in `crates/larp-gpu` is
+/// tested at `32.0.101.9261`. Integrated Intel graphics are not held to it:
+/// their driver ships with the CPU through Windows Update.
+const MIN_INTEL_DRIVER: (u32, u32, u32, u32) = (32, 0, 101, 6000);
 
 // ---------------------------------------------------------------------------
 // Checks
@@ -376,12 +416,41 @@ fn check_gpu(facts: &Facts) -> Check {
             format!("{vram}. VODKA is tuned and tested on NVIDIA only; AMD cards often crash in the shader compiler. LarpCity has a separate AMD build."),
         )
         .fix("Open LarpCity releases", false, false),
-        0x8086 => Check::new(
-            "gpu",
-            title,
-            Status::Ok,
-            format!("{vram}. Intel Arc: XeSS upscaling and XeSS Frame Generation (2x-4x) run on it. Keep Resizable BAR on in the BIOS and the driver current: Arc loses much of its speed without them."),
-        ),
+        0x8086 => {
+            let generation = IntelGeneration::from_device_id(facts.device_id);
+            if generation.is_discrete_arc() {
+                let name = generation.name();
+                if facts.vram_gb >= 8.0 {
+                    Check::new(
+                        "gpu",
+                        title,
+                        Status::Ok,
+                        format!("{vram}. Intel {name}: XeSS Super Resolution, XeSS Frame Generation (XeFG, 2×–4×) and XeLL run on it. Keep Resizable BAR on in the BIOS and the driver current: Arc loses much of its speed without them."),
+                    )
+                } else {
+                    Check::new(
+                        "gpu",
+                        title,
+                        Status::Warn,
+                        format!("{vram}. Intel {name}: 8 GB or more VRAM is recommended for XeSS Frame Generation and the Series S profile; lower Texture Detail or close other apps."),
+                    )
+                }
+            } else if generation.is_known_igpu() {
+                Check::new(
+                    "gpu",
+                    title,
+                    Status::Warn,
+                    format!("{vram}. Integrated Intel graphics ({}): it runs, but it is far slower than a discrete Arc card. XeSS Super Resolution works; XeSS Frame Generation and XeLL are made for Arc's XMX units.", generation.name()),
+                )
+            } else {
+                Check::new(
+                    "gpu",
+                    title,
+                    Status::Warn,
+                    format!("{vram}. Unrecognized Intel adapter: XeSS may run, but XeSS Frame Generation and XeLL are only verified on Arc A/B-series."),
+                )
+            }
+        }
         _ => Check::new("gpu", title, Status::Warn, format!("{vram}. VODKA is tuned and tested on NVIDIA only.")),
     }
 }
@@ -404,13 +473,29 @@ fn check_driver(facts: &Facts) -> Option<Check> {
 }
 
 fn check_intel_driver(facts: &Facts) -> Option<Check> {
-    let (major, minor) = facts.intel_driver?;
-    Some(Check::new(
-        "driver-intel",
-        "Intel Arc driver",
-        Status::Ok,
-        format!("Version {major}.{minor}. Keep it current: Arc's driver moves fast, and D3D12 fixes land in it."),
-    ))
+    let driver = facts.intel_driver?;
+    let generation = IntelGeneration::from_device_id(facts.device_id);
+    let title = "Intel Arc driver";
+    let detail = format!("Version {}.", driver.display());
+    Some(if !generation.is_discrete_arc() {
+        Check::new(
+            "driver-intel",
+            "Intel graphics driver",
+            Status::Ok,
+            format!("{detail} Integrated graphics share the CPU's driver, kept current by Windows Update."),
+        )
+    } else if driver.at_least(MIN_INTEL_DRIVER) {
+        Check::new("driver-intel", title, Status::Ok, format!("{detail} Keep it current: Arc's driver moves fast, and D3D12 fixes land in it."))
+    } else {
+        let (os_release, dx_baseline, branch, build) = MIN_INTEL_DRIVER;
+        Check::new(
+            "driver-intel",
+            title,
+            Status::Warn,
+            format!("{detail} Older than {os_release}.{dx_baseline}.{branch}.{build}: update for XeSS Frame Generation + XeLL and Alchemist stability fixes."),
+        )
+        .fix("Get the latest driver", false, false)
+    })
 }
 
 fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
@@ -954,8 +1039,18 @@ mod tests {
     #[test]
     fn intel_versions_come_from_the_umd_version() {
         // 32.0.101.6078
-        assert_eq!(intel_version((32u64 << 48) | (101 << 16) | 6078), Some((101, 6078)));
-        assert_eq!(intel_version(0), None);
+        let driver = IntelDriver::from_umd((32u64 << 48) | (101 << 16) | 6078).unwrap();
+        assert_eq!(driver.as_tuple(), (32, 0, 101, 6078));
+        assert_eq!(driver.display(), "32.0.101.6078");
+        assert!(driver.at_least(MIN_INTEL_DRIVER));
+        // Below the documented floor.
+        let old = IntelDriver::from_umd((32u64 << 48) | (101 << 16) | 5186).unwrap();
+        assert!(!old.at_least(MIN_INTEL_DRIVER));
+        // The version the Intel code is tested at.
+        let current = IntelDriver::from_umd((32u64 << 48) | (101 << 16) | 9261).unwrap();
+        assert_eq!(current.display(), "32.0.101.9261");
+        assert!(current.at_least(MIN_INTEL_DRIVER));
+        assert_eq!(IntelDriver::from_umd(0), None);
     }
 
     #[test]
@@ -969,7 +1064,7 @@ mod tests {
 
     #[test]
     fn intel_arc_is_named_as_supported() {
-        let arc = Facts { gpu: "Intel(R) Arc(TM) A770 Graphics".to_owned(), vendor: 0x8086, vram_gb: 16.0, ..Facts::default() };
+        let arc = Facts { gpu: "Intel(R) Arc(TM) A770 Graphics".to_owned(), vendor: 0x8086, device_id: 0x56A0, vram_gb: 16.0, ..Facts::default() };
         let check = check_gpu(&arc);
         assert_eq!(check.status, Status::Ok);
         assert!(check.detail.contains("16 GB VRAM"), "{}", check.detail);
@@ -979,6 +1074,32 @@ mod tests {
         assert_eq!(check_gpu(&nvidia).status, Status::Ok);
         let amd = Facts { gpu: "AMD Radeon RX 6700 XT".to_owned(), vendor: 0x1002, vram_gb: 12.0, ..Facts::default() };
         assert_eq!(check_gpu(&amd).status, Status::Warn);
+    }
+
+    #[test]
+    fn intel_igpu_and_small_arc_warn_without_blocking() {
+        let igpu = Facts { gpu: "Intel(R) Iris(R) Xe Graphics".to_owned(), vendor: 0x8086, device_id: 0x9A49, vram_gb: 0.5, ..Facts::default() };
+        let check = check_gpu(&igpu);
+        assert_eq!(check.status, Status::Warn);
+        assert!(check.detail.contains("Integrated"), "{}", check.detail);
+        let small = Facts { gpu: "Intel(R) Arc(TM) A380 Graphics".to_owned(), vendor: 0x8086, device_id: 0x56A0, vram_gb: 6.0, ..Facts::default() };
+        let check = check_gpu(&small);
+        assert_eq!(check.status, Status::Warn);
+        assert!(check.detail.contains("8 GB"), "{}", check.detail);
+    }
+
+    #[test]
+    fn intel_driver_below_the_minimum_warns() {
+        let driver = |umd: u64| Some(IntelDriver::from_umd(umd).unwrap());
+        let old = Facts { vendor: 0x8086, device_id: 0x56A0, intel_driver: driver((32u64 << 48) | (101 << 16) | 5186), ..Facts::default() };
+        let check = check_intel_driver(&old).unwrap();
+        assert_eq!(check.status, Status::Warn);
+        assert_eq!(check.fix, Some("Get the latest driver"));
+        let current = Facts { vendor: 0x8086, device_id: 0x56A0, intel_driver: driver((32u64 << 48) | (101 << 16) | 9261), ..Facts::default() };
+        assert_eq!(check_intel_driver(&current).unwrap().status, Status::Ok);
+        // An integrated GPU's driver line is not Arc's and is not warned about.
+        let igpu = Facts { vendor: 0x8086, device_id: 0x9A49, intel_driver: driver((31u64 << 48) | (101 << 16) | 5333), ..Facts::default() };
+        assert_eq!(check_intel_driver(&igpu).unwrap().status, Status::Ok);
     }
 
     #[test]

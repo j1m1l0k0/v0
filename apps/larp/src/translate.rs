@@ -850,9 +850,11 @@ fn pool<H: Sync>(threads: usize, host: Option<&H>, work: impl Fn(Option<&H>) + S
 /// processors). With `pipelines` each also has the host driver compile,
 /// which commits memory of its own: at most as many as a run's workers
 /// (three quarters of the processors, 2 to 24, `larp_gpu::pipeline`; an
-/// explicit `jobs` 1 to 24, as `LARP_PIPELINE_WORKERS` is), and of those
-/// what the commit headroom allows (`slots`,
-/// `larp_gpu::pipeline::compile_slots`). At least one.
+/// explicit `jobs` 1 to 24, as `LARP_PIPELINE_WORKERS` is), of those what
+/// the commit headroom allows (`slots`,
+/// `larp_gpu::pipeline::compile_slots`), and on Intel at most the compiles'
+/// 8 GiB memory budget pays for (`larp_gpu::pipeline::intel_compile_workers`).
+/// At least one.
 fn worker_threads(
     jobs: Option<usize>,
     logical: usize,
@@ -863,6 +865,13 @@ fn worker_threads(
         return jobs.unwrap_or(logical).max(1);
     }
     let wanted = jobs.map_or_else(|| (logical * 3 / 4).clamp(2, 24), |j| j.clamp(1, 24));
+    // On Intel the compiler's memory is the limit for this phase (8 GiB in
+    // all, about 2.5 GiB a compile): even an explicit `jobs` is capped, since
+    // oversubscribing it is what exhausts the machine, not a speed choice.
+    let wanted = match larp_gpu::pipeline::intel_compile_workers() {
+        Some(most) => wanted.min(most),
+        None => wanted,
+    };
     slots(wanted).clamp(1, wanted)
 }
 

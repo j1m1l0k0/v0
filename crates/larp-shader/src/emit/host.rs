@@ -23,6 +23,128 @@ pub struct Host {
     pub device: ID3D12Device,
 }
 
+/// What the adapter reports of itself: its vendor and device ids, and the shader
+/// capabilities D3D12 answers for it. [`AdapterProfile::WARP`] keeps the
+/// translator's defaults for the software adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AdapterProfile {
+    vendor_id: u32,
+    device_id: u32,
+    wave_lane_min: u32,
+    wave_lane_max: u32,
+    barycentrics: bool,
+    fp64: bool,
+    typed64_atomics: bool,
+}
+
+/// A boolean environment value (`1`/`on`/`true`/`yes` vs `0`/`off`/`false`/`no`),
+/// `default` for anything else (as `parse_env_bool` in `larp-gpu`'s `cardvendor`).
+fn env_bool(raw: &str, default: bool) -> bool {
+    let s = raw.trim();
+    if s == "1"
+        || s.eq_ignore_ascii_case("on")
+        || s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("yes")
+    {
+        true
+    } else if s == "0"
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("no")
+    {
+        false
+    } else {
+        default
+    }
+}
+
+impl AdapterProfile {
+    /// What a host that reports nothing keeps: the translator's defaults (no
+    /// capability limit, barycentrics/fp64/typed 64-bit atomics supported).
+    const WARP: Self = Self {
+        vendor_id: 0,
+        device_id: 0,
+        wave_lane_min: 0,
+        wave_lane_max: 0,
+        barycentrics: true,
+        fp64: true,
+        typed64_atomics: true,
+    };
+
+    /// The capabilities `device` reports, under `vendor_id`/`device_id`.
+    ///
+    /// A query the runtime does not know (an older Windows on a newer device)
+    /// keeps the translator's default for that capability.
+    unsafe fn query(device: &ID3D12Device, vendor_id: u32, device_id: u32) -> Self {
+        /// `CheckFeatureSupport` into `out`; false when the device does not
+        /// know `f` (then `out` is untouched).
+        unsafe fn feature<T>(device: &ID3D12Device, f: D3D12_FEATURE, out: &mut T) -> bool {
+            // SAFETY: `out` is a live `T`, the size D3D12 is told.
+            unsafe {
+                device
+                    .CheckFeatureSupport(f, (out as *mut T).cast(), std::mem::size_of::<T>() as u32)
+                    .is_ok()
+            }
+        }
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        let mut options1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        let mut options3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        let mut options9 = D3D12_FEATURE_DATA_D3D12_OPTIONS9::default();
+        // SAFETY: each query fills the struct of its own type above.
+        let (have, have1, have3, have9) = unsafe {
+            (
+                feature(device, D3D12_FEATURE_D3D12_OPTIONS, &mut options),
+                feature(device, D3D12_FEATURE_D3D12_OPTIONS1, &mut options1),
+                feature(device, D3D12_FEATURE_D3D12_OPTIONS3, &mut options3),
+                feature(device, D3D12_FEATURE_D3D12_OPTIONS9, &mut options9),
+            )
+        };
+        Self {
+            vendor_id,
+            device_id,
+            wave_lane_min: if have1 { options1.WaveLaneCountMin } else { 0 },
+            wave_lane_max: if have1 { options1.WaveLaneCountMax } else { 0 },
+            barycentrics: !have3 || options3.BarycentricsSupported.as_bool(),
+            fp64: !have || options.DoublePrecisionFloatShaderOps.as_bool(),
+            typed64_atomics: !have9 || options9.AtomicInt64OnTypedResourceSupported.as_bool(),
+        }
+    }
+
+    fn is_intel(&self) -> bool {
+        self.vendor_id == 0x8086
+    }
+
+    fn is_nvidia(&self) -> bool {
+        self.vendor_id == 0x10de
+    }
+
+    /// Whether the Intel tiled-shadow lane-pair workaround is on: the
+    /// environment's choice (`LARP_INTEL_IGC_TILED_SHADOW_PAIRS`) if it names
+    /// one, else on Alchemist (device ids `0x5690..=0x56CF`).
+    fn intel_tiled_pairs(&self, env: Option<&str>) -> bool {
+        if !self.is_intel() || !(0x5690..=0x56CF).contains(&self.device_id) {
+            return false;
+        }
+        env.is_none_or(|v| env_bool(v, true))
+    }
+
+    /// Publishes the profile to the translator, which the shaders of this
+    /// process lower against.
+    fn publish(&self) {
+        super::set_host_shader_caps(
+            self.wave_lane_min,
+            self.wave_lane_max,
+            self.barycentrics,
+            self.fp64,
+            self.typed64_atomics,
+        );
+        super::set_host_intel(self.is_intel());
+        super::set_host_nvidia(self.is_nvidia());
+        let env = std::env::var("LARP_INTEL_IGC_TILED_SHADOW_PAIRS").ok();
+        super::set_host_intel_tiled_pairs(self.intel_tiled_pairs(env.as_deref()));
+    }
+}
+
 /// What the stage declares that a pipeline must match.
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
     let c = Container::parse(dxil).map_err(|e| e.to_string())?;
@@ -84,6 +206,7 @@ impl Host {
                     debug.EnableDebugLayer();
                 }
             }
+            let mut adapter_ids = None;
             let mut device: Option<ID3D12Device> = None;
             if warp {
                 let factory: IDXGIFactory4 =
@@ -100,9 +223,11 @@ impl Host {
                         CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
                     if let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
                         && let Ok(desc) = adapter.GetDesc1()
-                        && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
                     {
-                        return Err("the default device is the software adapter".to_owned());
+                        if desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c) {
+                            return Err("the default device is the software adapter".to_owned());
+                        }
+                        adapter_ids = Some((desc.VendorId, desc.DeviceId));
                     }
                 }
             }
@@ -123,6 +248,17 @@ impl Host {
                     sm.HighestShaderModel.0
                 ));
             }
+            // What this adapter can run, for the translations the offline
+            // pipeline checks validate (`vodka translate --pipelines`): the
+            // same capabilities the runtime host publishes. WARP keeps the
+            // defaults.
+            let profile = if warp {
+                AdapterProfile::WARP
+            } else {
+                let (vendor_id, device_id) = adapter_ids.unwrap_or((0, 0));
+                AdapterProfile::query(&device, vendor_id, device_id)
+            };
+            profile.publish();
             Ok(Host { device })
         }
     }
@@ -597,5 +733,67 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod adapter_profile_tests {
+    use super::{AdapterProfile, env_bool};
+
+    fn profile(vendor_id: u32, device_id: u32) -> AdapterProfile {
+        AdapterProfile {
+            vendor_id,
+            device_id,
+            ..AdapterProfile::WARP
+        }
+    }
+
+    #[test]
+    fn warp_keeps_the_translator_defaults() {
+        let warp = AdapterProfile::WARP;
+        assert_eq!((warp.wave_lane_min, warp.wave_lane_max), (0, 0));
+        assert!(warp.barycentrics && warp.fp64 && warp.typed64_atomics);
+        assert!(!warp.is_intel() && !warp.is_nvidia());
+        assert!(!warp.intel_tiled_pairs(None));
+    }
+
+    #[test]
+    fn vendors_map_from_the_adapter_ids() {
+        let arc = profile(0x8086, 0x56a0);
+        let nv = profile(0x10de, 0x2684);
+        let amd = profile(0x1002, 0x73bf);
+        assert!(arc.is_intel() && !arc.is_nvidia());
+        assert!(nv.is_nvidia() && !nv.is_intel());
+        assert!(!amd.is_intel() && !amd.is_nvidia());
+    }
+
+    #[test]
+    fn intel_tiled_pairs_default_on_alchemist_and_follow_the_env() {
+        let alchemist = profile(0x8086, 0x56a0);
+        let battlemage = profile(0x8086, 0xe20b);
+        let nv = profile(0x10de, 0x2684);
+        // Default: on for the Alchemist range only.
+        assert!(alchemist.intel_tiled_pairs(None));
+        assert!(!battlemage.intel_tiled_pairs(None));
+        assert!(!nv.intel_tiled_pairs(None));
+        // The environment can turn it off, or back on where it defaults off.
+        assert!(!alchemist.intel_tiled_pairs(Some("0")));
+        assert!(!alchemist.intel_tiled_pairs(Some("off")));
+        assert!(!nv.intel_tiled_pairs(Some("1")));
+        assert!(alchemist.intel_tiled_pairs(Some("yes")));
+    }
+
+    #[test]
+    fn env_bool_reads_the_documented_spellings() {
+        for on in ["1", "on", "ON", "true", "yes", " yes "] {
+            assert!(env_bool(on, false), "{on:?}");
+        }
+        for off in ["0", "off", "Off", "false", "no"] {
+            assert!(!env_bool(off, true), "{off:?}");
+        }
+        assert!(env_bool("", true));
+        assert!(!env_bool("", false));
+        assert!(env_bool("maybe", true));
+        assert!(!env_bool("maybe", false));
     }
 }

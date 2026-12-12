@@ -128,7 +128,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_float_bits, host_intel, host_max_wave, host_uses_wave32, intel_compat, set_host_intel, set_host_max_wave, host_nvidia, set_host_nvidia};
+pub use lower::{host_float_bits, host_intel, host_max_wave, host_uses_wave32, intel_compat, set_host_intel, set_host_max_wave, host_nvidia, set_host_nvidia, set_host_shader_caps, host_wave_min, host_barycentrics_ok, host_fp64_ok, host_typed64_atomics_ok, set_host_intel_tiled_pairs, host_intel_tiled_pairs};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -1202,6 +1202,12 @@ fn emit_program(
             (0, _) => 1,
             _ => 0,
         });
+    }
+    // A host without barycentrics support has no SV_Barycentrics input to
+    // declare: left out of the signature (a program that reads it is refused
+    // by the lowering instead, `Lower::barycentric`).
+    if !lower::host_barycentrics_ok() {
+        inputs.retain(|e| e.kind != 28);
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.

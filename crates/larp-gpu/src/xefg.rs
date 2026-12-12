@@ -191,6 +191,16 @@ pub(crate) fn capped() -> Option<(u32, u32)> {
     (cap > 0 && asked() > cap).then(|| (asked(), cap))
 }
 
+/// Interpolated frames to ask the SDK for: one fewer than the multiplier asked,
+/// never more than the SDK's own query reports. `libxess_fg` reports one
+/// interpolation (2x) off Intel GPUs; on Arc with XeSS-FG 1.3.1 and newer its
+/// queried `max_supported_interpolations` reports three (4x). The cap is that
+/// query's, never a vendor constant forced here, so an Intel driver that
+/// reports two or three interpolations exposes 3x/4x only when it supports it.
+fn interpolated_for(asked: u32, max_supported_interpolations: u32) -> u32 {
+    asked.saturating_sub(1).min(max_supported_interpolations.max(1))
+}
+
 fn resolve_xess_dir() -> Result<std::path::PathBuf, String> {
     if let Ok(p) = std::env::var("LARP_XESS_PATH") {
         let trimmed = p.trim();
@@ -433,7 +443,7 @@ pub(crate) fn swap_chain(
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
     unsafe { (api.properties)(fg, &mut props) };
-    let interpolated = (asked() - 1).min(props.max_supported_interpolations.max(1));
+    let interpolated = interpolated_for(asked(), props.max_supported_interpolations);
     let most = props.max_supported_interpolations.saturating_add(1);
     let actual = interpolated.saturating_add(1);
     if asked() > most {
@@ -643,5 +653,25 @@ pub(crate) fn after_present() {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
         }
         SHOWN_EACH.store(status.frames_presented, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::interpolated_for;
+
+    /// The SDK's queried ceiling is the only cap: non-Intel reports one
+    /// interpolation (2x), Arc XeSS-FG 1.3.1+ reports up to three (4x), and a
+    /// 2x request stays 2x on either.
+    #[test]
+    fn interpolated_frames_follow_the_sdk_query() {
+        assert_eq!(interpolated_for(2, 1), 1);
+        assert_eq!(interpolated_for(3, 1), 1);
+        assert_eq!(interpolated_for(4, 1), 1);
+        assert_eq!(interpolated_for(2, 3), 1);
+        assert_eq!(interpolated_for(3, 3), 2);
+        assert_eq!(interpolated_for(4, 3), 3);
+        // A driver reporting none still allows the default 2x.
+        assert_eq!(interpolated_for(2, 0), 1);
     }
 }

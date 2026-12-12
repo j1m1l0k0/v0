@@ -843,6 +843,18 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     }
 }
 
+/// The host form of a 64-bit float wave reduction: there is none without
+/// `DOUBLES`. The wave simulation keeps the sum as its lanes (`Sym::Red64F`),
+/// not the tree order the console adds them in, and floating-point addition is
+/// not associative, so no integer-word sum can keep the console's bits.
+fn f64_wave_reduction() -> Result<(), Why> {
+    if host_fp64_ok() {
+        Ok(())
+    } else {
+        Err("a 64-bit float wave reduction on a host without 64-bit float ops")
+    }
+}
+
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
@@ -2949,8 +2961,145 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+static HOST_WAVE_MIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static HOST_BARYCENTRICS_OK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+static HOST_FP64_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static HOST_TYPED64_ATOMICS_OK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Tells the translator the shader capabilities the host reported through
+/// `CheckFeatureSupport` (`WaveLaneCountMin`, `BarycentricsSupported`,
+/// `DoublePrecisionFloatShaderOps`, `AtomicInt64OnTypedResourceSupported`).
+///
+/// The defaults are the capabilities every host VODKA supports today, so a host that does not
+/// call this (and NVIDIA/AMD, whose answers are all `true` with `min == max == 32`) keeps
+/// emitting the same code as before. Intel sets `min = 8`, `max = 32` and the three flags to
+/// what the driver reported.
+pub fn set_host_shader_caps(
+    min_wave: u32,
+    max_wave: u32,
+    barycentrics_ok: bool,
+    fp64_ok: bool,
+    typed64_atomics_ok: bool,
+) {
+    set_host_max_wave(max_wave);
+    HOST_WAVE_MIN.store(min_wave, std::sync::atomic::Ordering::Relaxed);
+    HOST_BARYCENTRICS_OK.store(barycentrics_ok, std::sync::atomic::Ordering::Relaxed);
+    HOST_FP64_OK.store(fp64_ok, std::sync::atomic::Ordering::Relaxed);
+    HOST_TYPED64_ATOMICS_OK.store(typed64_atomics_ok, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: the host capabilities as [`set_host_shader_caps`] would
+    /// report them (min wave, max wave, barycentrics, fp64, typed 64-bit atomics), without
+    /// the process-wide values other tests in the same run read. Restored by [`test_host_caps`].
+    pub(super) static TEST_HOST_CAPS: std::cell::Cell<Option<(u32, u32, bool, bool, bool)>> =
+        const { std::cell::Cell::new(None) };
+    /// For tests on this thread: [`host_intel_tiled_pairs`]. Restored by
+    /// [`test_intel_tiled_pairs`].
+    pub(super) static TEST_HOST_INTEL_TILED_PAIRS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The host capabilities for the rest of this scope on this thread ([`TEST_HOST_CAPS`]).
+#[cfg(test)]
+pub(crate) struct TestHostCaps(Option<(u32, u32, bool, bool, bool)>);
+
+#[cfg(test)]
+impl Drop for TestHostCaps {
+    fn drop(&mut self) {
+        TEST_HOST_CAPS.set(self.0);
+    }
+}
+
+/// Sets the host capabilities for this thread until the result is dropped.
+#[cfg(test)]
+pub(crate) fn test_host_caps(caps: Option<(u32, u32, bool, bool, bool)>) -> TestHostCaps {
+    TestHostCaps(TEST_HOST_CAPS.replace(caps))
+}
+
+/// The Intel tiled-shadow workaround for the rest of this scope on this thread
+/// ([`TEST_HOST_INTEL_TILED_PAIRS`]).
+#[cfg(test)]
+pub(crate) struct TestIntelTiledPairs(Option<bool>);
+
+#[cfg(test)]
+impl Drop for TestIntelTiledPairs {
+    fn drop(&mut self) {
+        TEST_HOST_INTEL_TILED_PAIRS.set(self.0);
+    }
+}
+
+/// Sets [`host_intel_tiled_pairs`] for this thread until the result is dropped.
+#[cfg(test)]
+pub(crate) fn test_intel_tiled_pairs(on: bool) -> TestIntelTiledPairs {
+    TestIntelTiledPairs(TEST_HOST_INTEL_TILED_PAIRS.replace(Some(on)))
+}
+
+/// The host GPU's `WaveLaneCountMin` (`0` when unknown).
+pub fn host_wave_min() -> u32 {
+    #[cfg(test)]
+    if let Some((min, _, _, _, _)) = TEST_HOST_CAPS.get() {
+        return min;
+    }
+    HOST_WAVE_MIN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the host supports `SV_Barycentrics` and `attributeAtVertex`.
+pub fn host_barycentrics_ok() -> bool {
+    #[cfg(test)]
+    if let Some((_, _, ok, _, _)) = TEST_HOST_CAPS.get() {
+        return ok;
+    }
+    HOST_BARYCENTRICS_OK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the host supports 64-bit float shader operations (`DOUBLES`).
+pub fn host_fp64_ok() -> bool {
+    #[cfg(test)]
+    if let Some((_, _, _, ok, _)) = TEST_HOST_CAPS.get() {
+        return ok;
+    }
+    HOST_FP64_OK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the host supports 64-bit atomics on typed resources (UAVs).
+pub fn host_typed64_atomics_ok() -> bool {
+    #[cfg(test)]
+    if let Some((_, _, _, _, ok)) = TEST_HOST_CAPS.get() {
+        return ok;
+    }
+    HOST_TYPED64_ATOMICS_OK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static HOST_INTEL_TILED_PAIRS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the Intel tiled-shadow lane-pair workaround is active
+/// (`LARP_INTEL_IGC_TILED_SHADOW_PAIRS`, from the central workaround table). Off by default so
+/// NVIDIA/AMD and tests keep the translated fallback for those programs.
+pub fn set_host_intel_tiled_pairs(on: bool) {
+    HOST_INTEL_TILED_PAIRS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the Intel tiled-shadow lane-pair workaround is active ([`set_host_intel_tiled_pairs`]).
+pub fn host_intel_tiled_pairs() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_INTEL_TILED_PAIRS.get() {
+        return on;
+    }
+    HOST_INTEL_TILED_PAIRS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+
 /// The host GPU's `WaveLaneCountMax` (`0` when unknown).
 pub fn host_max_wave() -> u32 {
+    #[cfg(test)]
+    if let Some((_, max, _, _, _)) = TEST_HOST_CAPS.get() {
+        return max;
+    }
     #[cfg(test)]
     if let Some(wave32) = TEST_HOST_WAVE32.get() {
         return if wave32 { 32 } else { 64 };
@@ -3143,11 +3292,7 @@ pub fn host_uses_wave32() -> bool {
     if LANE_PAIRS.get() {
         return false;
     }
-    #[cfg(test)]
-    if let Some(wave32) = TEST_HOST_WAVE32.get() {
-        return wave32;
-    }
-    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+    host_max_wave() == 32
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -3594,6 +3739,16 @@ impl<'a> Lower<'a> {
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
+            }
+            // The forms written for 32-lane host waves (one ballot word, the
+            // rows of v_permlane, lane n + 32 of a split console wave) are
+            // exact only when the host runs waves of 32: on a host whose
+            // minimum is narrower (Intel reports 8) declare WaveSize(32), the
+            // adapter's maximum there. A host whose widest wave is narrower
+            // cannot run them at all: its programs keep the existing refusal
+            // (`Lower::need_wave32`).
+            if wave == 32 && host_wave_min() < 32 && host_max_wave() >= 32 {
+                s.wave_size = Some(32);
             }
         }
         let mut no_barrier = HashSet::new();
@@ -4271,6 +4426,16 @@ impl<'a> Lower<'a> {
         if self.mask_data == MaskData::None {
             return Err("a wave reduction in a mesh shader");
         }
+        if !host_fp64_ok() {
+            // No f64 LLVM type may be emitted on this host. A software sum over
+            // the (lo, hi) words would have to add in binary64 itself, and the
+            // wave simulation keeps the sum as the set of its lanes
+            // (`Sym::Red64F`), not the tree order the console adds them in:
+            // floating-point addition is not associative, so any tree we chose
+            // would round differently from the console's (and from the host's
+            // waveActiveOp.f64, which this host does not have). No exact form.
+            f64_wave_reduction()?;
+        }
         let c = self.cur;
         let &m = self
             .x
@@ -4881,6 +5046,15 @@ impl<'a> Lower<'a> {
         };
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
+        }
+        if !host_barycentrics_ok() {
+            // The host has no SV_Barycentrics system value (and no
+            // attributeAtVertex): the weight of one vertex is not derivable
+            // from an interpolated value, so a program reading it has no
+            // exact form here. Interpolations that only use the weights to
+            // rebuild a constant attribute fall back to the ordinary
+            // interpolation (`interp`).
+            return Val::Missing("barycentrics on a host without barycentrics support");
         }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
@@ -7201,6 +7375,36 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
+    /// Whether this program's host waves are 32 lanes: a console wave of 32
+    /// lowered lane for lane, a console wave of 64 run as two host waves of 32
+    /// (the exchange), or a wave size the lowering already pinned to 32.
+    fn host_wave32(&self) -> bool {
+        self.wave() == 32 || self.exchange.is_some() || self.s.wave_size == Some(32)
+    }
+
+    /// Pins the host wave to 32 lanes for a form that is written for 32-lane
+    /// waves, where the host's minimum wave is narrower ([`host_wave_min`]);
+    /// `Err` on a host whose widest wave is narrower than 32.
+    fn need_wave32(&mut self) -> Result<(), Why> {
+        if host_wave_min() >= 32 || !self.host_wave32() {
+            return Ok(());
+        }
+        match host_max_wave() {
+            // Unknown: no host-specific form, as before.
+            0 => Ok(()),
+            max if max >= 32 => {
+                // WaveSize is an entry property of compute-like stages only; a
+                // pixel shader's wave width is the driver's (its quad forms
+                // need only whole quads, which every wave of 8 or more has).
+                if self.s.threads.is_some() && self.s.mesh.is_none() {
+                    self.s.wave_size = Some(32);
+                }
+                Ok(())
+            }
+            _ => Err("a 32-lane wave form on a host whose waves are narrower than 32 lanes"),
+        }
+    }
+
     /// Code that depends on the lane layout: wave operations, and in compute
     /// the console's wave size (lanes are thread ids in group order there).
     /// Pixel lanes match only within a quad.
@@ -7216,6 +7420,7 @@ impl<'a> Lower<'a> {
         }
         debug_assert!(self.s.threads.is_none() || self.console_lanes);
         self.s.flags |= flags::WAVE_OPS;
+        self.need_wave32()?;
         Ok(())
     }
 
@@ -12029,6 +12234,7 @@ impl<'a> Lower<'a> {
                     // is asked, so it does not matter which lanes the host runs together.
                     return int(self, a);
                 }
+                self.need_wave32()?;
                 let (mine, any) = self.first_lane(a, guard);
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
                 let r = if halves && !alike {
@@ -13443,19 +13649,31 @@ impl<'a> Lower<'a> {
                 let eval = if self.per_vertex(attribute.row) {
                     // The element is read per vertex elsewhere, so it is
                     // constant: weigh its vertices with SV_Barycentrics.
-                    let mut ij = [None; 2];
-                    for (index, w) in ij.iter_mut().enumerate() {
-                        let x = match self.barycentric(barycentric, index as u8) {
-                            Val::I32(x) => x,
-                            Val::Missing(w) => return Err(w),
-                            Val::Bit(_) => unreachable!(),
-                        };
-                        *w = Some(self.as_float(x));
-                    }
-                    Eval::Weights {
-                        p0: true,
-                        i: ij[0],
-                        j: ij[1],
+                    if !host_barycentrics_ok() {
+                        // No SV_Barycentrics/attributeAtVertex on this host:
+                        // the ordinary interpolation of the element at this
+                        // pixel is the same value when the element is really
+                        // constant (the case attributeAtVertex is for), and
+                        // the value at the pixel's own weights when the
+                        // program's computed weights are the pixel's
+                        // (approximate otherwise: custom weights cannot be
+                        // recovered from one interpolated value).
+                        Eval::Mode(mode)
+                    } else {
+                        let mut ij = [None; 2];
+                        for (index, w) in ij.iter_mut().enumerate() {
+                            let x = match self.barycentric(barycentric, index as u8) {
+                                Val::I32(x) => x,
+                                Val::Missing(w) => return Err(w),
+                                Val::Bit(_) => unreachable!(),
+                            };
+                            *w = Some(self.as_float(x));
+                        }
+                        Eval::Weights {
+                            p0: true,
+                            i: ij[0],
+                            j: ij[1],
+                        }
                     }
                 } else {
                     Eval::Mode(mode)
@@ -13651,12 +13869,12 @@ impl<'a> Lower<'a> {
                 _ => Err("an input"),
             };
         };
-        let v0 = self.vertex_input(id, col, 0);
+        let v0 = self.vertex_input(id, col, 0)?;
         let c = self.cur;
         let mut acc = p0.then_some(v0);
         for (k, w) in [(1, i), (2, j)] {
             let Some(w) = w else { continue };
-            let vk = self.vertex_input(id, col, k);
+            let vk = self.vertex_input(id, col, k)?;
             let d = self.s.m.bin(c, Bin::Sub, vk, v0);
             acc = Some(match acc {
                 Some(a) => self.fmad(w, d, a),
@@ -13669,7 +13887,12 @@ impl<'a> Lower<'a> {
 
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
-    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> Result<V, Why> {
+        if !host_barycentrics_ok() {
+            // attributeAtVertex is part of the barycentrics capability: no
+            // per-vertex form is declared on such a host.
+            return Err("a per-vertex attribute on a host without barycentrics support");
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;
@@ -13694,11 +13917,11 @@ impl<'a> Lower<'a> {
             137,
             &args,
         );
-        if int {
+        Ok(if int {
             self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
         } else {
             v
-        }
+        })
     }
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit
@@ -13821,6 +14044,11 @@ impl<'a> Lower<'a> {
                 (false, 3) | (true, 15) => true,
                 _ => return Err("an image atomic data mask"),
             };
+            if wide && !host_typed64_atomics_ok() {
+                // 64-bit atomics on a typed UAV (the R32G32_UINT view here):
+                // groupshared and raw-buffer 64-bit atomics are not gated.
+                return Err("a 64-bit typed image atomic on a host without typed 64-bit atomics");
+            }
             let iu = self.s.m.undef(self.s.t.i32);
             let mut cs = vec![iu; 3];
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
@@ -16580,7 +16808,18 @@ mod int_image_load_tests {
         ]
     }
 
-    fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
+    const fn image_atomic_2d(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
+        // MIMG opcode 0x11 is image_atomic_add.
+        [
+            0x3C << 26 | 0x11 << 18 | (dmask as u32 & 0xF) << 8 | 1 << 3,
+            ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
+    }
+
+    fn lower_image_load_cs_with(
+        load: [u32; 2],
+        body: &[u32],
+    ) -> Result<super::Lowered, crate::ShaderError> {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -16658,7 +16897,7 @@ mod int_image_load_tests {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))
             .expect("resource::track");
         let stage_io = io::raise(&p, &native).expect("io::raise");
-        let lowered = super::lower(&super::Parts {
+        super::lower(&super::Parts {
             native: &native,
             p: &p,
             st: &st,
@@ -16669,8 +16908,10 @@ mod int_image_load_tests {
             prims: Vec::new(),
             mesh_stride: 0,
         })
-        .expect("lower");
-        lowered.dxil
+    }
+
+    fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
+        lower_image_load_cs_with(load, body).expect("lower").dxil
     }
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
@@ -16898,6 +17139,147 @@ mod int_image_load_tests {
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
     }
+
+    #[test]
+    fn typed64_image_atomic_is_refused_without_the_host_capability() {
+        // image_atomic_add v[5:6], v[1:2], s[16:23] dmask:0x3 (one uint64_t)
+        let atomic = image_atomic_2d(5, 1, 16, 3);
+        {
+            let _caps = super::test_host_caps(Some((8, 32, true, true, false)));
+            let err = lower_image_load_cs_with(atomic, &[]).err().expect("64-bit typed atomic");
+            assert!(
+                matches!(
+                    err,
+                    crate::ShaderError::Unsupported {
+                        what: "a 64-bit typed image atomic on a host without typed 64-bit atomics",
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+        }
+        // With the capability the i64 atomic is emitted as before.
+        let names = dxil_names(&emit_image_load_cs_with(atomic, &[]));
+        assert!(names.iter().any(|n| n == "dx.op.atomicBinOp.i64"), "{names:?}");
+    }
+
+    #[test]
+    fn a_32_lane_form_pins_the_wave_size_when_the_host_minimum_is_narrower() {
+        // v_readfirstlane_b32 s2, v1; v_mov_b32 v0, s2 (the harness stores v0,
+        // so the first-lane read is needed).
+        let body = [vop1(0x002, 2, 256 + 1), vop1(0x001, 0, 2)];
+        {
+            let _caps = super::test_host_caps(Some((8, 32, true, true, true)));
+            let lowered = lower_image_load_cs_with(image_load_2d(5, 1, 16, 1), &body)
+                .expect("32-lane form on an 8..32 host");
+            assert_eq!(lowered.wave_size, Some(32));
+        }
+        {
+            // No 32-lane form is possible on a host whose widest wave is 16.
+            let _caps = super::test_host_caps(Some((8, 16, true, true, true)));
+            let err = lower_image_load_cs_with(image_load_2d(5, 1, 16, 1), &body)
+                .err().expect("32-lane form on a 16-lane host");
+            assert!(
+                matches!(
+                    err,
+                    crate::ShaderError::Unsupported {
+                        what: "a 32-lane wave form on a host whose waves are narrower than 32 lanes",
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+        }
+        {
+            // Unknown caps keep the old lowering: no pin.
+            let _caps = super::test_host_caps(None);
+            let lowered = lower_image_load_cs_with(image_load_2d(5, 1, 16, 1), &body)
+                .expect("32-lane form with unknown caps");
+            assert_eq!(lowered.wave_size, None);
+        }
+    }
+
+    /// Lowers a pixel shader whose code is `words`, with the pixel VGPRs `input_addr` enables.
+    fn lower_ps(words: &[u32], input_addr: u32) -> Result<super::Lowered, crate::ShaderError> {
+        let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        code.extend(S_ENDPGM.to_le_bytes());
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: true,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr,
+                db_shader_control: 0,
+                cb_shader_mask: 0xF,
+                patches: Vec::new(),
+            },
+            code,
+        };
+        let target = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![target],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+    }
+
+    #[test]
+    fn barycentric_read_is_refused_without_the_host_capability() {
+        // v_add_f32 v0, v2, v3 (v2/v3: the i/j barycentrics of kind 0), then
+        // exp mrt0, v0, off, off, off (so the add's value is needed).
+        let exp = [0x3E << 26 | 1 | 1 << 11, 0];
+        let mut words = vec![vop2(0x03, 0, 3, 256 + 2)];
+        words.extend_from_slice(&exp);
+        {
+            let _caps = super::test_host_caps(Some((8, 32, false, true, true)));
+            assert!(!super::host_barycentrics_ok());
+            let err = lower_ps(&words, 3).err().expect("barycentrics off");
+            assert!(
+                matches!(
+                    err,
+                    crate::ShaderError::Unsupported {
+                        what: "barycentrics on a host without barycentrics support",
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+        }
+        {
+            // Defaults: the console's SV_Barycentrics element is declared and read.
+            let _caps = super::test_host_caps(None);
+            let lowered = lower_ps(&words, 3).expect("barycentrics on");
+            let c = crate::dxbc::Container::parse(&lowered.dxil).expect("container");
+            let isg1 = c.part(crate::dxbc::FourCC::ISG1).expect("ISG1");
+            let inputs = crate::emit::signature(isg1.data).expect("signature");
+            assert!(inputs.iter().any(|e| e.kind == 28), "{inputs:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -16911,5 +17293,38 @@ mod user_zero_tests {
         assert!(user_zero_for(true, HwStage::Vs));
         assert!(!user_zero_for(true, HwStage::Cs));
         assert!(!user_zero_for(false, HwStage::Ps));
+    }
+}
+
+#[cfg(test)]
+mod host_caps_tests {
+    use super::*;
+
+    #[test]
+    fn capabilities_default_to_the_supported_host_and_read_the_thread_override() {
+        // A host that reports nothing keeps the capabilities every host had before.
+        assert_eq!(host_wave_min(), 0);
+        assert!(host_barycentrics_ok());
+        assert!(host_fp64_ok());
+        assert!(host_typed64_atomics_ok());
+        let _caps = test_host_caps(Some((8, 32, false, false, false)));
+        assert_eq!(host_wave_min(), 8);
+        assert_eq!(host_max_wave(), 32);
+        assert!(!host_barycentrics_ok());
+        assert!(!host_fp64_ok());
+        assert!(!host_typed64_atomics_ok());
+    }
+
+    #[test]
+    fn a_64_bit_float_wave_reduction_is_refused_without_host_fp64() {
+        {
+            let _caps = test_host_caps(Some((8, 32, true, false, true)));
+            assert_eq!(
+                f64_wave_reduction(),
+                Err("a 64-bit float wave reduction on a host without 64-bit float ops")
+            );
+        }
+        let _caps = test_host_caps(Some((8, 32, true, true, true)));
+        assert_eq!(f64_wave_reduction(), Ok(()));
     }
 }

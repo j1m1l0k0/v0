@@ -101,6 +101,49 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
         .as_ref()
 }
 
+/// The last byte a shader resource view of a buffer may end at when the
+/// device has no byte-offset views: Microsoft's runtime removes the device
+/// for one ending past the buffer's first 4 GiB (measured on D3D12Core
+/// 10.0.26100.9278 and the Agility SDK 1.620.2: a raw view ending at
+/// 0xFFFFFFC0 is taken, one ending at 0xFFFFFFF0 is not).
+const NO_BYTE_OFFSET_VIEW_END: u64 = 0xFFFF_FFC0;
+
+/// How many of `count` elements of `element` bytes from element `first` a
+/// view may name and still end by [`NO_BYTE_OFFSET_VIEW_END`]: `count` when
+/// it already does, else the most that does (0 when the view starts at or
+/// past the limit, where no view of it can be made).
+fn count_within_view_limit(first: u64, count: u32, element: u64) -> u32 {
+    if element == 0 {
+        return count;
+    }
+    let start = first.saturating_mul(element);
+    let room = NO_BYTE_OFFSET_VIEW_END.saturating_sub(start) / element;
+    count.min(room.min(u64::from(u32::MAX)) as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count_within_view_limit;
+
+    #[test]
+    fn views_within_the_first_4_gib_are_untouched() {
+        assert_eq!(count_within_view_limit(0, 16, 4), 16);
+        assert_eq!(count_within_view_limit(0x1000, 0x1000, 4), 0x1000);
+        // Exactly at the limit: (first + count) * element == 0xFFFFFFC0.
+        assert_eq!(count_within_view_limit(0, 0x3FFF_FFF0, 4), 0x3FFF_FFF0);
+    }
+
+    #[test]
+    fn views_past_the_first_4_gib_are_cut() {
+        // One dword past the limit is cut.
+        assert_eq!(count_within_view_limit(0, 0x4000_0000, 4), 0x3FFF_FFF0);
+        // Starting past it, no element is left.
+        assert_eq!(count_within_view_limit(0x4000_0000, 16, 4), 0);
+        // The element size counts: 4096-byte elements leave fewer of them.
+        assert_eq!(count_within_view_limit(0, 0x20_0000, 4096), 0xF_FFFF);
+    }
+}
+
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
@@ -114,8 +157,35 @@ pub(crate) fn srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
     let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
+        // By element: the runtime removes the device for a view ending past
+        // the buffer's first 4 GiB ([`NO_BYTE_OFFSET_VIEW_END`]), so the view
+        // is cut there. Reads past the cut return zero, as reads past a
+        // view's end do; the title's data is not reached less.
+        let mut cut = *desc;
+        // SAFETY: the caller's view is a buffer's (the union member read below too).
+        let b = unsafe { &mut cut.Anonymous.Buffer };
+        let count = count_within_view_limit(b.FirstElement, b.NumElements, element);
+        if count != b.NumElements {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    first = b.FirstElement,
+                    asked = b.NumElements,
+                    cut = count,
+                    element,
+                    "buffer view: cut at the first 4 GiB (no byte-offset views on this device)"
+                );
+            });
+            b.NumElements = count;
+        }
+        if count == 0 {
+            // SAFETY: a null view writes the slot; nothing of the buffer can be read there.
+            unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, None, at) };
+            crate::shows::wrote(at, None, "as a null buffer view");
+            return;
+        }
         // SAFETY: a live buffer and a slot of a heap of ours.
-        unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
+        unsafe { device.CreateShaderResourceView(buffer, Some(&cut), at) };
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
         return;
     };

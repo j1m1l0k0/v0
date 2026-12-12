@@ -122,9 +122,9 @@ fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
 /// `vodka.exe` before launching Play; prompts UAC once only when exit code 2
 /// indicates the profile needs administrator privileges to be created/updated.
 fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
-    let is_nvidia = crate::hardware::detect()
-        .gpu
-        .is_some_and(|gpu| gpu.to_ascii_lowercase().contains("nvidia"));
+    // NVIDIA's driver profile is NVIDIA's alone: an Arc (or Radeon) never
+    // gets `nvprofile` run, even when its name or a stale setting hints at it.
+    let is_nvidia = crate::hardware::detect().is_nvidia();
     if !is_nvidia || !exe.is_file() {
         return;
     }
@@ -280,6 +280,31 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
             .any(|key| key.eq_ignore_ascii_case(upper_name))
 }
 
+/// The variables of NVIDIA's frame generation stack (DLSS, Streamline,
+/// MFG-Unlocker). An Intel Arc launch drops them so a machine that switched
+/// adapters (or the launcher's own environment) never hands DLSS settings to
+/// XeSS. The `LARP_*` managed cleanup already removes inherited ones; this
+/// also covers the values `prepare_command` resolves for this launch.
+const NVIDIA_ONLY_ENV_KEYS: &[&str] = &[
+    "LARP_MFG_UNLOCKER",
+    "LARP_DLSS_PRESET",
+    "LARP_DLSS_INT8",
+    "LARP_DLSS_INT8_DIR",
+    "LARP_STREAMLINE_DIR",
+];
+
+fn drop_nvidia_env(child: &mut Command) {
+    for key in NVIDIA_ONLY_ENV_KEYS {
+        child.env_remove(key);
+    }
+}
+
+/// The DLSS INT8 accelerator value for a launch: `None` when it is off or the
+/// adapter is Intel's (DLSS is NVIDIA's; Arc runs XeSS with XeFG + XeLL).
+fn dlss_int8_env(intel: bool, dlss_int8: &str) -> Option<&str> {
+    (!intel && dlss_int8 != "off").then_some(dlss_int8)
+}
+
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let paths = &config.paths;
     ensure!(
@@ -404,8 +429,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         None
     };
     // Intel Arc: MFG-Unlocker is NVIDIA's (Streamline / DLSS-G), so it is
-    // neither resolved nor loaded there.
-    let intel = crate::hardware::detect().vendor == Some(0x8086);
+    // neither resolved nor loaded there. The vendor id, not the adapter name,
+    // decides.
+    let intel = crate::hardware::detect().is_intel();
     if let Some(mult) = xess_fg_mult {
         child.env("LARP_XESS_FG", mult);
     } else if !intel
@@ -422,18 +448,24 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             }
         }
     }
+    if intel {
+        // Switching a drive (or an eGPU) between an NVIDIA PC and an Arc must
+        // not carry the other vendor's frame generation environment over:
+        // XeSS-FG + XeLL are Intel's, and DLSS/Streamline/MFG are not.
+        drop_nvidia_env(&mut child);
+    }
     if launch.resolution != DEFAULT {
         let resolution = SETTINGS.iter().find(|def| def.key == "resolution").unwrap();
         child.env(resolution.env.unwrap(), &launch.resolution);
     }
-    if launch.dlss_preset != DEFAULT {
+    if !intel && launch.dlss_preset != DEFAULT {
         child.env("LARP_DLSS_PRESET", &launch.dlss_preset);
     }
-    if launch.dlss_int8 != "off" {
+    if let Some(int8) = dlss_int8_env(intel, &launch.dlss_int8) {
         let dir = resolve_runtime_dir(root, &paths.game_dir, "dlss-int8", "dlssg_sm86.dll")
             .unwrap_or_else(|| root.join("dlss-int8"));
         child
-            .env("LARP_DLSS_INT8", &launch.dlss_int8)
+            .env("LARP_DLSS_INT8", int8)
             .env("LARP_DLSS_INT8_DIR", dir);
     }
     let owned = [
@@ -1113,14 +1145,51 @@ mod tests {
         config.launch.dlss_int8 = "m-int8".into();
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let env: std::collections::HashMap<_, _> = child.get_envs().collect();
-        assert_eq!(
-            env[std::ffi::OsStr::new("LARP_DLSS_INT8")],
-            Some(std::ffi::OsStr::new("m-int8"))
-        );
-        assert_eq!(
-            env[std::ffi::OsStr::new("LARP_DLSS_INT8_DIR")],
-            Some(runtime.as_os_str())
-        );
+        if crate::hardware::detect().is_intel() {
+            // An Intel Arc runs XeSS: NVIDIA's DLSS INT8 accelerator is dropped.
+            assert!(env
+                .get(std::ffi::OsStr::new("LARP_DLSS_INT8"))
+                .is_none_or(|value| value.is_none()));
+            assert!(env
+                .get(std::ffi::OsStr::new("LARP_DLSS_INT8_DIR"))
+                .is_none_or(|value| value.is_none()));
+        } else {
+            assert_eq!(
+                env[std::ffi::OsStr::new("LARP_DLSS_INT8")],
+                Some(std::ffi::OsStr::new("m-int8"))
+            );
+            assert_eq!(
+                env[std::ffi::OsStr::new("LARP_DLSS_INT8_DIR")],
+                Some(runtime.as_os_str())
+            );
+        }
+    }
+
+    #[test]
+    fn dlss_int8_environment_is_nvidia_only() {
+        assert_eq!(dlss_int8_env(true, "m-int8"), None);
+        assert_eq!(dlss_int8_env(false, "m-int8"), Some("m-int8"));
+        assert_eq!(dlss_int8_env(false, "off"), None);
+    }
+
+    #[test]
+    fn intel_launches_drop_nvidia_frame_generation_environment() {
+        let mut child = command("vodka.exe");
+        child
+            .env("LARP_MFG_UNLOCKER", "mfg.dll")
+            .env("LARP_DLSS_INT8", "m-int8")
+            .env("LARP_XESS_FG", "2")
+            .env("LARP_XESS_PATH", "xess");
+        drop_nvidia_env(&mut child);
+        let env: std::collections::HashMap<_, _> = child.get_envs().collect();
+        for key in NVIDIA_ONLY_ENV_KEYS {
+            assert!(
+                env.get(std::ffi::OsStr::new(key)).is_none_or(|value| value.is_none()),
+                "{key} must be dropped"
+            );
+        }
+        assert_eq!(env[std::ffi::OsStr::new("LARP_XESS_FG")], Some(std::ffi::OsStr::new("2")));
+        assert_eq!(env[std::ffi::OsStr::new("LARP_XESS_PATH")], Some(std::ffi::OsStr::new("xess")));
     }
 
     #[test]

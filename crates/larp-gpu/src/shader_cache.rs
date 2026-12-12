@@ -198,6 +198,10 @@ fn build() -> &'static [u8; 32] {
         if larp_shader::emit::host_intel() {
             hash.update(b"intel");
             hash.update(&[u8::from(larp_shader::emit::intel_compat())]);
+            // And the adapter's own identity (device, driver, capabilities,
+            // workarounds): Intel blobs never mix with other drivers' or
+            // other Arc models'. Nothing off Intel.
+            crate::cardvendor::feed_cache_identity(&mut hash);
         }
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an

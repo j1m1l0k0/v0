@@ -1202,6 +1202,14 @@ pub fn compile_slots(max: usize) -> usize {
     make::effective_compile_slots(max, crate::host::available_commit_headroom())
 }
 
+/// The most threads an offline warm of the cache should compile host
+/// pipelines on when the adapter is Intel's (`make::intel_worker_cap`): the
+/// compiles' 8 GiB memory budget, the PC's RAM/VRAM and one free hardware
+/// thread. `None` on other vendors, whose compiles are not capped.
+pub fn intel_compile_workers() -> Option<usize> {
+    larp_shader::emit::host_intel().then(make::intel_worker_cap)
+}
+
 /// Before the host device is made (`blobs::prepare_host`).
 pub(crate) fn prepare_host() {
     blobs::prepare_host();

@@ -126,13 +126,14 @@ fn upscaler_of(taken: u64) -> u32 {
     (taken >> UPSCALER_SHIFT) as u32
 }
 
-/// The upscalers a run that asked for none tries, in order: FSR on Intel,
-/// where DLSS has no NGX core and FSR is the conservative default the
-/// launcher recommends; XeSS stays selectable right after it. Every other
-/// card keeps DLSS first, then FSR, then XeSS.
+/// The upscalers a run that asked for none tries, in order: XeSS on Intel,
+/// where XeSS-SR/XMX is the vendor's own super-resolution path and XeLL its
+/// frame generation; FSR the conservative fallback right after it, and DLSS
+/// last (an Intel host has no NGX core in practice). Every other card keeps
+/// DLSS first, then FSR, then XeSS.
 fn preference(vendor: Option<crate::cardvendor::GpuVendor>) -> [u32; 3] {
     match vendor {
-        Some(vendor) if vendor.is_intel() => [FSR, XESS, DLSS],
+        Some(vendor) if vendor.is_intel() => [XESS, FSR, DLSS],
         _ => [DLSS, FSR, XESS],
     }
 }
@@ -1928,12 +1929,13 @@ mod tests {
         }
     }
 
-    /// An Intel card tries FSR first (the conservative default); every
-    /// other card keeps DLSS's and FSR's order, with XeSS last.
+    /// An Intel card tries XeSS first (its vendor's own upscaler, with XeLL
+    /// for frame generation), then FSR; every other card keeps DLSS's and
+    /// FSR's order, with XeSS last.
     #[test]
-    fn intel_tries_fsr_first() {
+    fn intel_tries_xess_first() {
         let arc = Some(crate::cardvendor::GpuVendor::from_pci(0x8086));
-        assert_eq!(preference(arc), [FSR, XESS, DLSS]);
+        assert_eq!(preference(arc), [XESS, FSR, DLSS]);
         for vendor in [
             Some(crate::cardvendor::GpuVendor::from_pci(0x10de)),
             Some(crate::cardvendor::GpuVendor::from_pci(0x1002)),

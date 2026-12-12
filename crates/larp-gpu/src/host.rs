@@ -268,6 +268,10 @@ pub(crate) struct Host {
     presenter: Mutex<Option<Presenter>>,
     /// The card's maker, from the adapter ([`crate::cardvendor::GpuVendor`]).
     vendor: crate::cardvendor::GpuVendor,
+    /// The adapter's queried capability profile
+    /// ([`crate::cardvendor::GpuCaps`]): the strategies and translator
+    /// settings are chosen from it, never assumed from the vendor.
+    caps: crate::cardvendor::GpuCaps,
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
@@ -1721,6 +1725,56 @@ fn vkd3d_reports_faults() -> Option<String> {
 
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
+/// One adapter DXGI lists, with the summary
+/// [`crate::cardvendor::select_best_adapter_index`] reads.
+struct ListedAdapter {
+    adapter: IDXGIAdapter3,
+    candidate: crate::cardvendor::AdapterCandidate,
+}
+
+/// The adapters DXGI lists for this process in high-performance preference
+/// order (the discrete card first on a system that also has an integrated
+/// GPU), as `host::create` reads them before the device: to choose the
+/// adapter explicitly and to know the vendor for the setup that runs before
+/// the device. Empty when DXGI enumeration fails: the device is then made on
+/// the default adapter, as before.
+fn list_adapters() -> Vec<ListedAdapter> {
+    // SAFETY: plain DXGI queries into COM objects of the documented interfaces.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+            return Vec::new();
+        };
+        let Ok(factory) = factory.cast::<IDXGIFactory6>() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for index in 0.. {
+            let Ok(adapter) = factory
+                .EnumAdapterByGpuPreference::<IDXGIAdapter3>(index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+            else {
+                break;
+            };
+            let Ok(d) = adapter.GetDesc1() else {
+                continue;
+            };
+            out.push(ListedAdapter {
+                adapter,
+                candidate: crate::cardvendor::AdapterCandidate {
+                    description: String::from_utf16_lossy(&d.Description)
+                        .trim_end_matches('\0')
+                        .to_owned(),
+                    vendor_id: d.VendorId,
+                    device_id: d.DeviceId,
+                    dedicated_vram: d.DedicatedVideoMemory as u64,
+                    shared_memory: d.SharedSystemMemory as u64,
+                    is_software: d.Flags & 2 != 0, // DXGI_ADAPTER_FLAG_SOFTWARE
+                },
+            });
+        }
+        out
+    }
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
@@ -1739,12 +1793,30 @@ fn create() -> windows::core::Result<Host> {
     crate::pipeline::prepare_host();
     // And PIX's capture libraries hook its making.
     crate::pix::load();
-    // And NVIDIA's Aftermath takes no device made before it was enabled.
-    #[cfg(feature = "aftermath")]
-    crate::aftermath::enable();
-    // And NVIDIA's driver applies this program's profile to the process,
-    // which has the shader heap setting from here on.
-    crate::nvprofile::apply();
+    // The adapters DXGI lists by high-performance preference, read before the
+    // device: the NVIDIA-only setup below (Aftermath, the driver profile,
+    // hardware DRED) runs only on the card it is for, and an integrated GPU is
+    // never silently taken when a discrete one is present.
+    let listed = list_adapters();
+    let candidates: Vec<_> = listed.iter().map(|l| l.candidate.clone()).collect();
+    let selected = crate::cardvendor::select_best_adapter_index(&candidates);
+    let early_vendor_id = selected
+        .and_then(|(i, _)| listed.get(i))
+        .map_or(0, |l| l.candidate.vendor_id);
+    crate::cardvendor::set_early_vendor(early_vendor_id);
+    let early_vendor = crate::cardvendor::GpuVendor::from_pci(early_vendor_id);
+    if early_vendor.is_intel() {
+        tracing::info!(
+            "host device: Intel adapter selected, NVIDIA-only setup (Aftermath, driver profile) skipped"
+        );
+    } else {
+        // NVIDIA's Aftermath takes no device made before it was enabled.
+        #[cfg(feature = "aftermath")]
+        crate::aftermath::enable();
+        // And NVIDIA's driver applies this program's profile to the process,
+        // which has the shader heap setting from here on.
+        crate::nvprofile::apply();
+    }
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer under its switch, in every build: a fault that
@@ -1786,14 +1858,27 @@ fn create() -> windows::core::Result<Host> {
             }
         }
         let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        // With several adapters to choose between, the device is made on the
+        // selected one (never the integrated GPU while a discrete one exists);
+        // with one, the default adapter is taken exactly as before.
+        match selected.and_then(|(i, _)| listed.get(i)).filter(|_| listed.len() > 1) {
+            Some(chosen) => {
+                let chosen_unknown = chosen.adapter.cast::<windows::core::IUnknown>()?;
+                D3D12CreateDevice(&chosen_unknown, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            }
+            None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+        }
         let device = device.ok_or_else(windows::core::Error::empty)?;
         // Before any swap chain is made (skip Streamline if Intel XeSS FG is requested).
         if !crate::xefg::on() {
             crate::streamline::init(&device);
         }
         #[cfg(feature = "aftermath")]
-        crate::aftermath::initialize(&device);
+        if !early_vendor.is_intel() {
+            // (Skipped only on Intel, which has no Aftermath: an adapter that
+            // could not be identified keeps the setup it had before.)
+            crate::aftermath::initialize(&device);
+        }
         enhanced_barriers(&device)?;
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
@@ -1801,16 +1886,8 @@ fn create() -> windows::core::Result<Host> {
         // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
         // moment they stopped (one run), but whether
         // the card is slower with the shaders it then keeps is not known.
-        // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
-        // cross-lane code stays in 32-lane halves translated for waves of 32
-        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-        if device
-            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
-            .is_ok()
-        {
-            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
-            larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
-        }
+        // (The widest wave the GPU runs and every other capability come from
+        // the queried profile below: `set_host_shader_caps`.)
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -1845,6 +1922,35 @@ fn create() -> windows::core::Result<Host> {
         let nvidia = vendor.is_nvidia();
         larp_shader::emit::set_host_nvidia(nvidia);
         larp_shader::emit::set_host_intel(vendor.is_intel());
+        // The adapter's queried capability profile: every strategy and
+        // translator setting below is chosen from what the device reports,
+        // never from the vendor id alone.
+        let caps = crate::cardvendor::GpuCaps::query(&device, adapter.as_ref());
+        if let Err(e) = caps.validate_required() {
+            // Intel support is validated up front (a missing capability is
+            // never papered over); on other vendors it is a warning, so a
+            // card that ran before keeps running as it did.
+            if caps.vendor.is_intel() {
+                return Err(windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, e));
+            }
+            tracing::warn!(error = %e, "host device: a capability the layer expects is missing");
+        }
+        caps.check_rebar_notice();
+        caps.log_startup_profile(["XeSS", "FSR", "DLSS"]);
+        larp_shader::emit::set_host_shader_caps(
+            caps.wave_lane_min,
+            caps.wave_lane_max,
+            caps.barycentrics_supported,
+            caps.fp64_shader_ops,
+            caps.typed64_atomics_supported,
+        );
+        // The tiled-shadow programs that hang or crash IGC run as lane pairs
+        // only when the documented workaround is active (and only on Intel).
+        larp_shader::emit::set_host_intel_tiled_pairs(crate::cardvendor::workaround_active(
+            &caps,
+            crate::cardvendor::WorkaroundId::IntelAlchemistIgcTiledShadowPairs,
+        ));
+        crate::cardvendor::set_active_caps(caps.clone());
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = larp_shader::emit::host_float_bits(),
@@ -1877,6 +1983,7 @@ fn create() -> windows::core::Result<Host> {
             messages,
             presenter: Mutex::new(None),
             vendor,
+            caps,
             adapter,
         })
     }
@@ -2709,7 +2816,16 @@ pub(crate) fn dred_on() -> bool {
 /// enabled by either `LARP_D3D12_DRED=1` or `LARP_D3D12_DRED=hw`.
 pub(crate) fn dred_hw_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
+    *ON.get_or_init(|| {
+        // On Intel, hardware DRED is the documented default
+        // (`intel_alchemist_hardware_dred_and_recovery`): lightweight
+        // breadcrumbs and page-fault data are what make a driver reset
+        // reportable. `LARP_INTEL_DRED_HW=0` turns it off; every other vendor
+        // keeps the `LARP_D3D12_DRED` switch exactly as before.
+        std::env::var_os("LARP_D3D12_DRED").is_some()
+            || (crate::cardvendor::running_on_intel()
+                && crate::cardvendor::env_flag_enabled("LARP_INTEL_DRED_HW", true))
+    })
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -15223,6 +15339,12 @@ impl Host {
     /// ([`crate::cardvendor::GpuVendor`]).
     pub(crate) fn vendor(&self) -> crate::cardvendor::GpuVendor {
         self.vendor
+    }
+
+    /// The adapter's queried capability profile
+    /// ([`crate::cardvendor::GpuCaps`]).
+    pub(crate) fn caps(&self) -> &crate::cardvendor::GpuCaps {
+        &self.caps
     }
 
     /// Whether the host adapter is an AMD one (VendorId 0x1002): the alias

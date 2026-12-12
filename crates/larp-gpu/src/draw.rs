@@ -7876,7 +7876,19 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached on `self.last_sig`.
         let signature = &self.last_sig.2.as_ref().unwrap().0;
+        // Intel's Alchemist driver (LARP_INTEL_INDIRECT_GUARD) still enters
+        // its batching path for an ExecuteIndirect that runs no record. With
+        // MaxCommandCount 0 nothing runs (a count buffer is clamped to it),
+        // so the call is skipped. The predicate is a no-op on any vendor, but
+        // only Intel's path takes it: NVIDIA/AMD keep the call as today.
+        let no_work = intel_indirect_guard() && crate::indirect::executes_nothing(max);
         if let Some((param, dword)) = parts {
+            // The parts cannot be one ExecuteIndirect(maxCommandCount = SPLIT):
+            // the shader's group base is a root constant set between the
+            // calls, and this signature carries no root arguments at all
+            // (`host_signature_made`: pRootSignature is None and the one
+            // argument is DISPATCH), so each record would run with the same
+            // base. Intel's batching row cannot apply to this path.
             unsafe {
                 for part in 0..crate::indirect::SPLIT {
                     list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
@@ -7886,7 +7898,7 @@ impl State {
                 list.list.SetComputeRoot32BitConstant(param, 0, dword);
             }
             self.sent.forget(true, param);
-        } else {
+        } else if !no_work {
             unsafe {
                 list.list.ExecuteIndirect(
                     signature,
@@ -7911,6 +7923,21 @@ impl State {
         }
         true
     }
+}
+
+/// Whether the Intel indirect-batching workaround is on
+/// (`LARP_INTEL_INDIRECT_GUARD`, default on), asked once: indirect executions
+/// run every frame. Caps are published before the first draw.
+fn intel_indirect_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::cardvendor::host_caps().is_some_and(|caps| {
+            crate::cardvendor::workaround_active(
+                caps,
+                crate::cardvendor::WorkaroundId::IntelAlchemistIndirectBatching,
+            )
+        })
+    })
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a

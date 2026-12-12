@@ -119,6 +119,8 @@ export interface Hardware {
   gpu: string | null
   vramBytes: number | null
   vendor: number | null
+  deviceId: number | null
+  intelGeneration: 'alchemist' | 'battlemage' | 'integratedXeLpg' | 'integratedLegacy' | 'unknown' | null
   logicalCores: number
   os: string
 }

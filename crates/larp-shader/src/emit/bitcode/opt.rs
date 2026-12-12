@@ -7071,10 +7071,12 @@ impl Module {
     /// covering `tid`) into a 32-lane wave-cooperative scan.
     fn rewrite_interval_scan_loops(&mut self) -> bool {
         // The rewrite reads one ballot word and steps by 32 (`iter_k += 32`,
-        // `tid = iter_k + lane`): only a 32-lane host, or one whose width is
-        // not known, may take it. On a wider host lanes past 31 fall outside
-        // the word it scans.
-        if !matches!(crate::emit::lower::host_max_wave(), 0 | 32) {
+        // `tid = iter_k + lane`): it is only exact on a host that runs
+        // exactly 32-lane waves. A host with a narrower minimum (Intel: 8)
+        // may run 8- or 16-lane waves, where lanes past the word's 32 are
+        // not there; one with a wider wave has more lanes than the word.
+        // Both are ruled out by asking for min == max == 32.
+        if crate::emit::lower::host_max_wave() != 32 || crate::emit::lower::host_wave_min() != 32 {
             return false;
         }
         if self.blocks.len() < 5
@@ -11626,8 +11628,9 @@ mod pr3145_tests {
         );
     }
 
-    #[test]
-    fn wave32_cooperative_interval_scan_rewrites_176b_lookup() {
+    /// The 176-byte interval scan program of
+    /// [`wave32_cooperative_interval_scan_rewrites_176b_lookup`], before optimisation.
+    fn interval_scan_module() -> Module {
         let Kit {
             mut m,
             b: entry,
@@ -11723,11 +11726,30 @@ mod pr3145_tests {
         m.set_phi(res, vec![(idx, found), (kneg1, miss)]);
         m.call(join, writes, vec![res, k0]);
         m.terminate(join, Term::Ret);
+        m
+    }
 
+    #[test]
+    fn wave32_cooperative_interval_scan_rewrites_176b_lookup() {
+        let _caps = crate::emit::lower::test_host_caps(Some((32, 32, true, true, true)));
+        let mut m = interval_scan_module();
         m.optimise(ALL);
         assert!(
             m.funcs.iter().any(|f| f.name == "dx.op.waveActiveBallot"),
             "expected cooperative interval scan rewrite to introduce waveActiveBallot"
+        );
+    }
+
+    #[test]
+    fn narrow_min_wave_does_not_rewrite_interval_scan() {
+        // Intel reports WaveLaneCountMin 8: the host may run 8- or 16-lane
+        // waves, where one ballot word does not hold the wave.
+        let _caps = crate::emit::lower::test_host_caps(Some((8, 32, true, true, true)));
+        let mut m = interval_scan_module();
+        m.optimise(ALL);
+        assert!(
+            !m.funcs.iter().any(|f| f.name == "dx.op.waveActiveBallot"),
+            "the 32-lane scan must not be rewritten on a host with a narrower minimum wave"
         );
     }
 
