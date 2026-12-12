@@ -40,7 +40,9 @@ If DXGI cannot be asked, the layer assumes **T1** and logs why.
 | `LOW_VRAM` / `LARP_LOW_VRAM` | `auto`, `0`, `1` | `auto` (on for T0/T1) |
 
 An explicit `LARP_VRAM_PROFILE` wins over detection; `LOW_VRAM=1` asks for
-the low-VRAM behavior on any card, `0` turns it off.
+the low-VRAM behavior on any card, `0` turns it off. The same choice is in
+the settings file as `low_vram` (auto/on/off); the environment variable wins
+where both are given.
 
 ### Pressure
 
@@ -49,8 +51,9 @@ alone never triggers anything. The pressure state machine
 (`NORMAL -> PRESSURE -> CRITICAL`) rises only when the use stays **above the
 budget** for 2 s (CRITICAL when 5% or 256 MiB past it), and falls back only
 after 5 s under budget minus a margin. Actions are graduated and reversible:
-idle heap spares first, then retained mip levels. A warning is logged only
-after CRITICAL has lasted 3 minutes.
+idle heap spares first, then retained mip levels; the idle grace before a
+mapped sparse/tiled chunk is unmapped also drops from 2 s to 400 ms (100 ms
+at CRITICAL). A warning is logged only after CRITICAL has lasted 3 minutes.
 
 ## RAM: the AutoTrim controller
 
@@ -62,8 +65,9 @@ low one it lets caches grow, and inside it it does nothing.
 
 Caches register through one trait (`name`, current bytes, protected minimum,
 rebuild cost, last used, `trim(bytes) -> bytes freed`), so new caches plug in
-without touching the controller. Registered today: the kept mip textures and
-the fully free upload heaps.
+without touching the controller. Registered today: the kept mip textures,
+the fully free upload heaps, and the streamed arena's pages kept committed
+for reuse (`LARP_ARENA_KEEP`).
 
 The controller holds off during **critical windows**: a world load, a shader
 compile burst (compiled blobs queued for the writer), or the seconds after a
@@ -91,6 +95,10 @@ retirement (nothing the GPU may still use is freed).
 | `LARP_RAM_AUTOTRIM_RATE_MB` | most bytes trimmed per second | `total/64` (32-256) |
 | `LARP_RAM_AUTOTRIM_MS` | sampling interval (250-2000) | `500` |
 | `LARP_RAM_AUTOTRIM_LOG` | `1` logs every decision | off |
+
+The settings file offers the same choices as `low_vram` (VRAM profile),
+`ram_autotrim` and `ram_autotrim_dry_run`; an environment variable of the
+same meaning wins over the file.
 
 RAM tiers: `<= 16 GiB` strict, `16-32 GiB` balanced, `> 32 GiB` relaxed.
 The floor defaults to 2 GiB, 1.5 GiB and 1 GiB respectively; the band is

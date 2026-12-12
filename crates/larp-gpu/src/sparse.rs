@@ -79,6 +79,18 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
 
+/// The idle grace now: [`IDLE_US`], or a fifth of it under the card's memory
+/// pressure and a twentieth at critical (`crate::memprofile`). Shorter under
+/// pressure: the mapped piece of a structure nobody uses is memory the card
+/// needs now, and mapping it again later costs one queue operation.
+fn idle_us() -> u64 {
+    match crate::memprofile::pressure() {
+        crate::memprofile::Pressure::Normal => IDLE_US,
+        crate::memprofile::Pressure::Pressure => IDLE_US / 5,
+        crate::memprofile::Pressure::Critical => IDLE_US / 20,
+    }
+}
+
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -416,7 +428,9 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
             if let Some(&(front_at, _, _)) = idle.front() {
-                NEXT_IDLE_US.store(front_at.saturating_add(IDLE_US), Ordering::Release);
+                // The idle start, not its deadline: the grace is read when it
+                // is judged, so a pressure that rises meanwhile shortens it.
+                NEXT_IDLE_US.store(front_at, Ordering::Release);
             }
         } else {
             entry.chunks.remove(&c);
@@ -449,7 +463,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             return;
         }
         let now = crate::host::now_us();
-        if now < next {
+        if now < next.saturating_add(idle_us()) {
             return;
         }
         now
@@ -481,7 +495,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at.saturating_add(idle_us()) > now {
                 break;
             }
             idle.pop_front();
@@ -513,10 +527,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             ended.push(e.resource);
         }
         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
-        NEXT_IDLE_US.store(
-            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_US)),
-            Ordering::Release,
-        );
+        NEXT_IDLE_US.store(idle.front().map_or(u64::MAX, |&(at, _, _)| at), Ordering::Release);
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));

@@ -18,7 +18,7 @@
 //! what it was trimmed of is protected more (its minimum grows, its trims
 //! slow), and the protection decays after minutes without a regret.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::host;
@@ -86,6 +86,32 @@ fn paused(now: u64) -> bool {
 /// How many bytes of compiled blobs queued for the writer make a compile
 /// burst, during which the RAM controller holds off.
 const COMPILE_PAUSE_BYTES: u64 = 16 << 20;
+
+/// The player's AutoTrim choice (`settings.ini` `ram_autotrim`): 0 auto, 1 on,
+/// 2 off. Read at every cycle; the environment's value still wins where given.
+static ASKED_ENABLED: AtomicU64 = AtomicU64::new(0);
+/// The player's dry-run choice (`settings.ini`), read at every cycle.
+static ASKED_DRY_RUN: AtomicBool = AtomicBool::new(false);
+
+/// The player's AutoTrim choice: on, off, or the machine's (`None`).
+pub fn ask_enabled(on: Option<bool>) {
+    ASKED_ENABLED.store(on.map_or(0, |on| if on { 1 } else { 2 }), Relaxed);
+    tracing::info!(mode = on.map_or("auto", |on| if on { "on" } else { "off" }), "host RAM: AutoTrim asked for");
+}
+
+/// Plans without trimming (`settings.ini`): decisions are logged, nothing is freed.
+pub fn ask_dry_run(on: bool) {
+    ASKED_DRY_RUN.store(on, Relaxed);
+}
+
+/// The player's choice, if any.
+fn asked_enabled() -> Option<bool> {
+    match ASKED_ENABLED.load(Relaxed) {
+        0 => None,
+        1 => Some(true),
+        _ => Some(false),
+    }
+}
 
 /// Trims since the start that asked something of a cache.
 static ACTIONS: AtomicU64 = AtomicU64::new(0);
@@ -184,6 +210,8 @@ impl Config {
         let mut cfg = Self::defaults(total_ram);
         let o = overrides();
         if let Some(enabled) = o.autotrim {
+            cfg.enabled = enabled;
+        } else if let Some(enabled) = asked_enabled() {
             cfg.enabled = enabled;
         }
         cfg.dry_run |= o.dry_run;
@@ -463,6 +491,11 @@ impl Controller {
             last_faults: None,
             last_trimmed: None,
         }
+    }
+
+    /// Sets whether the next steps only plan (`settings.ini` dry run).
+    pub(crate) fn set_dry_run(&mut self, on: bool) {
+        self.cfg.dry_run = on;
     }
 
     /// Steps by one reading, trimming the caches as the band and what was
@@ -746,6 +779,38 @@ impl Cache for UploadSpares {
     }
 }
 
+/// The streamed arena's pages kept committed for reuse (`LARP_ARENA_KEEP`,
+/// default 256 MB) as a cache: they are free by definition, so giving them
+/// back is safe, and the pager commits them again if the title streams more.
+struct ArenaKeep;
+
+impl Cache for ArenaKeep {
+    fn name(&self) -> &'static str {
+        "arena kept pages"
+    }
+
+    fn bytes(&self) -> u64 {
+        crate::pager::kept_bytes()
+    }
+
+    fn protected_min(&self) -> u64 {
+        32 << 20
+    }
+
+    fn rebuild_cost(&self) -> u32 {
+        // A page given back is committed again on the next hand-out.
+        0
+    }
+
+    fn last_used_ms(&self) -> u64 {
+        0
+    }
+
+    fn trim(&self, bytes: u64) -> u64 {
+        crate::pager::trim_kept(bytes)
+    }
+}
+
 /// Starts the host RAM controller: reads the machine's RAM once, takes
 /// [`Config::auto`], says what it will do, registers the kept mip textures and
 /// spawns the low-priority thread that steps it every sample period.
@@ -784,6 +849,7 @@ pub(crate) fn start() {
         }
         register(Arc::new(KeptMips));
         register(Arc::new(UploadSpares));
+        register(Arc::new(ArenaKeep));
         let spawned = std::thread::Builder::new().name("larp-ram-trim".into()).spawn(move || run(cfg));
         if let Err(error) = spawned {
             tracing::warn!(%error, "host RAM: the AutoTrim thread did not start");
@@ -806,6 +872,11 @@ fn run(cfg: Config) {
     let mut last_trend = host::now_ms();
     loop {
         std::thread::sleep(std::time::Duration::from_millis(cfg.sample_ms));
+        // The menu may change it while the title runs; the environment wins.
+        if !overrides().autotrim.unwrap_or_else(|| asked_enabled().unwrap_or(cfg.enabled)) {
+            continue;
+        }
+        controller.set_dry_run(cfg.dry_run || ASKED_DRY_RUN.load(Relaxed));
         let now = host::now_ms();
         let Some(reading) = read(now) else { continue };
         let caches: Vec<Arc<dyn Cache>> =

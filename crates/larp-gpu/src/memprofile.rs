@@ -296,10 +296,26 @@ pub(crate) fn pressure() -> Pressure {
     Pressure::from_bits(PRESSURE.load(Relaxed))
 }
 
-/// Whether the run is to behave as a low-VRAM one: the `LOW_VRAM` override
-/// if set, else T1 and below.
+/// The player's low-VRAM choice (`settings.ini` `low_vram`): 0 auto, 1 on,
+/// 2 off. It wins over the environment and the tier, and is read at once.
+static ASKED_LOW: AtomicU64 = AtomicU64::new(0);
+
+/// The player's low-VRAM choice: on, off, or whatever the card's tier says
+/// (`None`). The menu calls it while the title runs; what is sized once
+/// (heaps, the alias pool) keeps its first answer.
+pub fn ask_low_vram(on: Option<bool>) {
+    ASKED_LOW.store(on.map_or(0, |on| if on { 1 } else { 2 }), Relaxed);
+    tracing::info!(mode = on.map_or("auto", |on| if on { "on" } else { "off" }), "vram profile: low-VRAM mode asked for");
+}
+
+/// Whether the run is to behave as a low-VRAM one: the player's choice, else
+/// the `LOW_VRAM` override, else T1 and below.
 pub(crate) fn low_vram() -> bool {
-    config().low.unwrap_or_else(|| tier() <= Tier::T1)
+    match ASKED_LOW.load(Relaxed) {
+        1 => true,
+        2 => false,
+        _ => config().low.unwrap_or_else(|| tier() <= Tier::T1),
+    }
 }
 
 /// Whether `bytes` more may be placed on the card: the use with it stays

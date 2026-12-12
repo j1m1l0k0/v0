@@ -235,6 +235,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
+        // The low-VRAM and AutoTrim switches, by their text: auto, on, off.
+        Target::LowVram | Target::RamAutoTrim | Target::RamAutoTrimDryRun => s
+            .choices
+            .iter()
+            .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
+            .map(|c| c.value),
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -286,6 +292,18 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
+        // 0 auto, 1 on, 2 off.
+        Target::LowVram => larp_gpu::memprofile::ask_low_vram(match value {
+            Some(1.0) => Some(true),
+            Some(2.0) => Some(false),
+            _ => None,
+        }),
+        Target::RamAutoTrim => larp_gpu::ramtrim::ask_enabled(match value {
+            Some(1.0) => Some(true),
+            Some(2.0) => Some(false),
+            _ => None,
+        }),
+        Target::RamAutoTrimDryRun => larp_gpu::ramtrim::ask_dry_run(value.is_some_and(|v| v >= 0.5)),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -309,6 +327,9 @@ fn ours_status(target: Target) -> String {
         Target::FirstPerson
         | Target::ScreenEffect(_)
         | Target::DrawScale
+        | Target::LowVram
+        | Target::RamAutoTrim
+        | Target::RamAutoTrimDryRun
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -639,7 +660,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Hdr
             | Target::DrawScale
             | Target::CrowdDensity
-            | Target::TrafficDensity => None,
+            | Target::TrafficDensity
+            | Target::LowVram
+            | Target::RamAutoTrim
+            | Target::RamAutoTrimDryRun => None,
         }
     }
 }
@@ -675,7 +699,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Hdr
             | Target::DrawScale
             | Target::CrowdDensity
-            | Target::TrafficDensity => {}
+            | Target::TrafficDensity
+            | Target::LowVram
+            | Target::RamAutoTrim
+            | Target::RamAutoTrimDryRun => {}
         }
     }
 }

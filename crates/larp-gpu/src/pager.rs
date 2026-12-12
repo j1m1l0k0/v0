@@ -532,6 +532,35 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The bytes kept committed for reuse (`LARP_ARENA_KEEP`, [`keep_pages`]):
+/// the RAM controller's cache (`crate::ramtrim`).
+pub(crate) fn kept_bytes() -> u64 {
+    state().as_ref().map_or(0, |s| u64::from(s.kept) * PAGE as u64)
+}
+
+/// Gives back up to `bytes` of the arena pages kept committed for reuse, and
+/// returns the bytes given back. A kept page is free by definition (a hand-out
+/// takes it out of the kept set first), so no title or GPU work names it.
+/// Called from the RAM controller's thread, never from a draw.
+pub(crate) fn trim_kept(bytes: u64) -> u64 {
+    let mut held = state();
+    let Some(s) = held.as_mut() else { return 0 };
+    let mut freed = 0;
+    let mut page = 0u32;
+    while freed < bytes && s.kept > 0 && page < s.pages {
+        let (w, b) = ((page / 64) as usize, page % 64);
+        if s.kept_bits.get(w).is_some_and(|word| *word & (1 << b) != 0)
+            && State::decommit_at(s.base, page, 1)
+        {
+            s.kept_bits[w] &= !(1 << b);
+            s.kept -= 1;
+            freed += PAGE as u64;
+        }
+        page += 1;
+    }
+    freed
+}
+
 impl State {
     fn new(base: usize, pages: u32) -> State {
         State {
@@ -568,7 +597,7 @@ impl State {
             }
             return;
         }
-        Self::decommit_at(base, page, pages);
+        let _ = Self::decommit_at(base, page, pages);
     }
 
     fn all_kept(&self, page: u32, pages: u32) -> bool {
@@ -686,7 +715,9 @@ impl State {
         true
     }
 
-    fn decommit_at(base: usize, page: u32, pages: u32) {
+    /// Decommits `pages` pages at `page`; false if the host refused (they
+    /// stay committed, and their bookkeeping stays as it was).
+    fn decommit_at(base: usize, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
@@ -702,10 +733,11 @@ impl State {
                 error = std::io::Error::last_os_error().to_string(),
                 "streamed memory: the host refused to decommit pages of the arena; they stay committed"
             );
-            return;
+            return false;
         }
         add(DECOMMITS, 1);
         COMMITTED.fetch_sub(len as u64, Relaxed);
+        true
     }
 
     /// A block that holds `bytes`, handed out as `kind`: it counts `bytes`
