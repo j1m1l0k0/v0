@@ -43,6 +43,14 @@ fn main() {
     println!("cargo:rerun-if-env-changed=VODKA_BUILD_ID");
     let id = env::var("VODKA_BUILD_ID").ok().filter(|v| !v.is_empty());
     println!("cargo:rustc-env=VODKA_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
+    // CI releases tag every push with its own patch, so the release version can
+    // differ from the manifest: embed whichever was chosen for this build.
+    println!("cargo:rerun-if-env-changed=VODKA_LAUNCHER_VERSION");
+    let version = env::var("VODKA_LAUNCHER_VERSION")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").expect("cargo sets the package version"));
+    println!("cargo:rustc-env=VODKA_LAUNCHER_VERSION={version}");
     emit_shipped_shaders();
     tauri_build::build();
 }
