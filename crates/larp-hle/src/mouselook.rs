@@ -236,13 +236,14 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     let was_locked = LOOK_LOCKED_BY_BLOCK.swap(block_locked, Ordering::Relaxed);
     if block_locked != was_locked {
+        larp_gpu::framewarp::set_look_locked(block_locked);
         tracing::info!(
             locked = block_locked,
             "mouse aiming: LookInputBlock camera-look lock state changed"
         );
     }
     if block_locked {
-        RAW_DELTA.clear();
+        discard_raw();
         return;
     }
 
@@ -253,24 +254,26 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     } else {
         0
     };
-    let (dx, dy) = take_delta(block as usize, now_ms);
+    let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
+    // SAFETY: these are the two look scales in the live LookInputBlock.
+    let zoom = |at: usize| {
+        let z = unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() };
+        if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
+    };
+    let (sx, sy) = (zoom(0x30), zoom(0x34));
+    let inv_y = INVERT_Y.load(Ordering::Relaxed);
+    let scale = [sens * sx, if inv_y { sens * sy } else { -sens * sy }];
+    let (dx, dy) = take_delta(block as usize, now_ms, scale);
     if dx == 0 && dy == 0 {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
-        let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
-        // SAFETY: `block` is the live `LookInputBlock` the look just filled;
-        // the engine clock lies in the image's data.
+        // SAFETY: `block` is the live `LookInputBlock` the look just filled.
         unsafe {
-            let zoom = |at: usize| {
-                let z = (block as *const u8).add(at).cast::<f32>().read_unaligned();
-                if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
-            };
-            let (sx, sy) = (zoom(0x30), zoom(0x34));
             // RAGE axes: mouse right turns clockwise (heading down), mouse
             // up (dy < 0) raises the pitch.
             let dh = -(dx as f32) * sens * sx;
-            let dp = if INVERT_Y.load(Ordering::Relaxed) { dy as f32 } else { -(dy as f32) } * sens * sy;
+            let dp = if inv_y { dy as f32 } else { -(dy as f32) } * sens * sy;
             let heading = (block as *mut u8).cast::<f32>();
             let pitch = (block as *mut u8).add(0x04).cast::<f32>();
             let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
@@ -303,7 +306,7 @@ fn share_latched(
 }
 
 /// The counts for one run of the look on `block`.
-fn take_delta(block: usize, engine_ms: u32) -> (i32, i32) {
+fn take_delta(block: usize, engine_ms: u32, scale: [f32; 2]) -> (i32, i32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
     if !CAPTURED.load(Ordering::Relaxed)
@@ -312,7 +315,7 @@ fn take_delta(block: usize, engine_ms: u32) -> (i32, i32) {
         || radial_wheel_active()
         || now.saturating_sub(last) > STALE_US
     {
-        RAW_DELTA.clear();
+        discard_raw();
         return (0, 0);
     }
     let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -321,6 +324,9 @@ fn take_delta(block: usize, engine_ms: u32) -> (i32, i32) {
         return (last_dx, last_dy);
     }
     let (dx, dy) = RAW_DELTA.take();
+    // Only a fresh drain advances the watermark. A second camera can reuse
+    // this latch while new raw packets are already queued for the next tick.
+    larp_gpu::framewarp::mark_input_consumed(scale);
     *latch = (block, now, engine_ms, dx, dy);
     (dx, dy)
 }
@@ -361,9 +367,16 @@ pub(crate) fn camera_locked_for_minigame() -> bool {
     last != 0 && now_us().saturating_sub(last) >= MINIGAME_LOCK_US
 }
 
+fn discard_raw() {
+    let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
+    *latch = (0, 0, 0, 0, 0);
+    RAW_DELTA.clear();
+    larp_gpu::framewarp::discard_mouse();
+}
+
 /// Discards accumulated raw mouse counts so camera transitions do not jump.
 pub(crate) fn clear_motion() {
-    RAW_DELTA.clear();
+    discard_raw();
     STICK_DELTA.clear();
 }
 
@@ -418,7 +431,7 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect};
     let was = CAPTURED.swap(on, Ordering::Relaxed);
     if !on {
-        RAW_DELTA.clear();
+        discard_raw();
         STICK_DELTA.clear();
         if was {
             // SAFETY: releases the clip.
@@ -657,7 +670,11 @@ fn raw_input(lparam: isize) {
         if STICK_ROUTED.load(Ordering::Relaxed) {
             STICK_DELTA.add(mouse.lLastX, mouse.lLastY);
         } else {
+            // Serialize the pair of writes with the drain in take_delta.
+            let _guard = larp_gpu::framewarp::active()
+                .then(|| LATCH.lock().unwrap_or_else(|e| e.into_inner()));
             RAW_DELTA.add(mouse.lLastX, mouse.lLastY);
+            larp_gpu::framewarp::record_mouse_counts(mouse.lLastX, mouse.lLastY);
         }
     }
 }
