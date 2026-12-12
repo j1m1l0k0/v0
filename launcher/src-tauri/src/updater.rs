@@ -16,42 +16,18 @@ use zip::ZipArchive;
 
 use crate::{config::Config, process};
 
-pub const REPO: &str = "skuza-oss/vodka";
+pub const REPO: &str = "j1m1l0k0/v0";
 
-/// Where releases are published. GitHub is asked first; the mirror on
-/// git.gtahub.st (Forgejo, same release JSON shape) is used when GitHub
-/// cannot be reached or its download fails.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source {
-    GitHub,
-    Mirror,
+fn latest_api() -> String {
+    format!("https://api.github.com/repos/{REPO}/releases/latest")
 }
 
-impl Source {
-    fn name(self) -> &'static str {
-        match self {
-            Source::GitHub => "GitHub",
-            Source::Mirror => "git.gtahub.st",
-        }
-    }
-
-    fn latest_api(self) -> String {
-        match self {
-            Source::GitHub => format!("https://api.github.com/repos/{REPO}/releases/latest"),
-            Source::Mirror => "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases/latest".to_owned(),
-        }
-    }
-
-    fn latest_page(self) -> String {
-        match self {
-            Source::GitHub => format!("https://github.com/{REPO}/releases/latest"),
-            Source::Mirror => "https://git.gtahub.st/skuza/vodka/releases/latest".to_owned(),
-        }
-    }
+fn latest_page() -> String {
+    format!("https://github.com/{REPO}/releases/latest")
 }
 pub const ASSET_NAME: &str = "vodka-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT_VERSION: &str = env!("VODKA_LAUNCHER_VERSION");
 
 const MAX_RELEASE_ZIP: u64 = 256 * 1024 * 1024;
 const MAX_RELEASE_MEMBER: u64 = 128 * 1024 * 1024;
@@ -68,7 +44,7 @@ pub struct UpdateInfo {
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
     pub checksums_url: Option<String>,
-    /// Which release host this came from ("GitHub" or "git.gtahub.st").
+    /// Which release host this came from ("GitHub").
     pub source: String,
 }
 
@@ -118,8 +94,53 @@ impl Ord for SemVer {
                 (true, true) => Ordering::Equal,
                 (true, false) => Ordering::Greater,
                 (false, true) => Ordering::Less,
-                (false, false) => self.pre.cmp(&other.pre),
+                (false, false) => compare_prerelease(&self.pre, &other.pre),
             })
+    }
+}
+
+/// Orders two non-empty pre-release strings by SemVer 2.0.0 rule 11.4:
+/// dot-separated identifiers are compared left to right, numeric identifiers
+/// compare by value (so `beta.2 < beta.10`), numeric identifiers sort below
+/// alphanumeric ones, alphanumeric identifiers compare in ASCII order, and
+/// when one list is a prefix of the other the shorter list sorts first
+/// (`alpha < alpha.1`).
+fn compare_prerelease(a: &str, b: &str) -> Ordering {
+    let mut left = a.split('.');
+    let mut right = b.split('.');
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let ord = compare_identifier(x, y);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+fn compare_identifier(a: &str, b: &str) -> Ordering {
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    match (numeric(a), numeric(b)) {
+        (true, true) => {
+            // Compare by value without parsing, so arbitrarily long numbers
+            // cannot overflow. Leading zeros are not valid SemVer, but if a
+            // tag has them they are ignored for the value and only break ties,
+            // which keeps `Ord` consistent with the derived `Eq`.
+            let x = a.trim_start_matches('0');
+            let y = b.trim_start_matches('0');
+            x.len()
+                .cmp(&y.len())
+                .then_with(|| x.cmp(y))
+                .then_with(|| a.cmp(b))
+        }
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => a.cmp(b),
     }
 }
 
@@ -135,6 +156,8 @@ fn parse_semver(raw: &str) -> Option<SemVer> {
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
         .unwrap_or(trimmed);
+    // Build metadata (`+...`) carries no precedence in SemVer, so drop it.
+    let stripped = stripped.split_once('+').map_or(stripped, |(v, _)| v);
     let (core, pre) = match stripped.split_once('-') {
         Some((c, p)) => (c, p.to_owned()),
         None => (stripped, String::new()),
@@ -196,7 +219,6 @@ fn allowed_update_url(url: &str) -> bool {
             | "objects.githubusercontent.com"
             | "release-assets.githubusercontent.com"
             | "uploads.github.com"
-            | "git.gtahub.st"
     )
 }
 
@@ -230,39 +252,26 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// The latest release, from GitHub or, when GitHub fails, from the mirror.
+/// The latest release from GitHub.
 pub fn check() -> Result<UpdateInfo> {
-    match check_source(Source::GitHub) {
-        Ok(info) => Ok(info),
-        Err(github) => check_source(Source::Mirror).map_err(|mirror| {
-            anyhow!("Could not check for updates. GitHub: {github:#}. git.gtahub.st: {mirror:#}")
-        }),
-    }
-}
-
-fn check_source(source: Source) -> Result<UpdateInfo> {
-    let url = source.latest_api();
+    let url = latest_api();
     let client = http_client(Duration::from_secs(20))?;
-    let mut request = client.get(&url).header("Accept", "application/json");
-    if source == Source::GitHub {
-        request = request
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
-    }
-    let name = source.name();
-    let response = request
+    let response = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
-        .with_context(|| format!("Checking {name} for VODKA updates"))?;
+        .context("Checking GitHub for VODKA updates")?;
     ensure!(
         response.status().is_success(),
-        "{name} returned HTTP {}",
+        "GitHub returned HTTP {}",
         response.status()
     );
     let body = response
         .text()
-        .with_context(|| format!("Reading the {name} release response"))?;
-    let release: GitHubRelease = serde_json::from_str(&body)
-        .with_context(|| format!("Parsing the {name} release metadata"))?;
+        .context("Reading the GitHub release response")?;
+    let release: GitHubRelease =
+        serde_json::from_str(&body).context("Parsing the GitHub release metadata")?;
     let latest_version = release
         .tag_name
         .trim()
@@ -288,7 +297,7 @@ fn check_source(source: Source) -> Result<UpdateInfo> {
             release.name
         },
         release_url: if release.html_url.is_empty() {
-            source.latest_page()
+            latest_page()
         } else {
             release.html_url
         },
@@ -296,7 +305,7 @@ fn check_source(source: Source) -> Result<UpdateInfo> {
         asset_url: asset.map(|a| a.browser_download_url.clone()),
         asset_size: asset.map(|a| a.size),
         checksums_url: checksums.map(|a| a.browser_download_url.clone()),
-        source: name.to_owned(),
+        source: "GitHub".to_owned(),
     })
 }
 
@@ -641,23 +650,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
     };
 
     let client = http_client(Duration::from_secs(300))?;
-    let temp = match download_verified_zip(app, &client, &info, &install_dir) {
-        Ok(temp) => temp,
-        // GitHub answered the check but the download failed: take the same
-        // version from the mirror, verified against the mirror's checksums.
-        Err(github) if info.source == Source::GitHub.name() => {
-            let mirror = check_source(Source::Mirror).map_err(|e| {
-                anyhow!("Download from GitHub failed ({github:#}); the mirror could not be reached either ({e:#})")
-            })?;
-            ensure!(
-                mirror.latest_version == info.latest_version,
-                "Download from GitHub failed ({github:#}); the mirror does not have v{} yet",
-                info.latest_version
-            );
-            download_verified_zip(app, &client, &mirror, &install_dir)?
-        }
-        Err(error) => return Err(error),
-    };
+    let temp = download_verified_zip(app, &client, &info, &install_dir)?;
 
     emit_progress(
         app,
@@ -724,6 +717,56 @@ mod tests {
         assert!(!is_newer("0.2.0", "0.1.9"));
         assert!(!is_newer("0.2.0", "0.2.0-rc.1"));
         assert!(!is_newer("0.2.0", "not-a-version"));
+    }
+
+    #[test]
+    fn prerelease_numbers_compare_by_value() {
+        assert!(is_newer("0.6.0-beta.2", "0.6.0-beta.10"));
+        assert!(!is_newer("0.6.0-beta.10", "0.6.0-beta.2"));
+        assert!(is_newer("0.6.0-rc.9", "0.6.0-rc.11"));
+        assert!(is_newer("1.0.0-1", "1.0.0-2"));
+        assert!(is_newer("1.0.0-9", "1.0.0-10"));
+        assert!(!is_newer("0.6.0-beta.10", "0.6.0-beta.10"));
+        // Longer than u64 can hold: still compared by value, no overflow.
+        assert!(is_newer(
+            "1.0.0-alpha.99999999999999999999998",
+            "1.0.0-alpha.99999999999999999999999"
+        ));
+    }
+
+    #[test]
+    fn prerelease_ordering_follows_semver_spec_example() {
+        // The precedence chain from SemVer 2.0.0, section 11.4.
+        let chain = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        ];
+        for (i, older) in chain.iter().enumerate() {
+            for newer in &chain[i + 1..] {
+                assert!(
+                    is_newer(older, newer),
+                    "{newer} should be newer than {older}"
+                );
+                assert!(
+                    !is_newer(newer, older),
+                    "{older} should not be newer than {newer}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn build_metadata_is_ignored_for_ordering() {
+        assert!(!is_newer("0.6.0", "0.6.0+build.5"));
+        assert!(!is_newer("0.6.0+build.5", "0.6.0"));
+        assert!(is_newer("0.6.0-beta.2+abc", "0.6.0-beta.10+abc"));
+        assert!(is_newer("0.5.5+win64", "v0.6.0"));
     }
 
     #[test]
@@ -837,27 +880,16 @@ mod tests {
     #[test]
     fn allowed_github_hosts_rejects_untrusted_urls() {
         assert!(allowed_update_url(
-            "https://github.com/skuza-oss/vodka/releases/download/v0.2.0/vodka-win64.zip"
+            "https://github.com/j1m1l0k0/v0/releases/download/v0.6.2/vodka-win64.zip"
         ));
         assert!(allowed_update_url(
             "https://objects.githubusercontent.com/abc/vodka-win64.zip"
         ));
-        assert!(!allowed_update_url("http://github.com/skuza-oss/vodka"));
-        assert!(allowed_update_url(
+        assert!(!allowed_update_url("http://github.com/j1m1l0k0/v0"));
+        assert!(!allowed_update_url(
             "https://git.gtahub.st/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"
         ));
         assert!(!allowed_update_url("https://git.gtahub.st.evil.example/x.zip"));
         assert!(!allowed_update_url("https://evil.example.com/vodka-win64.zip"));
-    }
-
-    /// Network: `cargo test -- --ignored mirror_release_is_usable`.
-    #[test]
-    #[ignore]
-    fn mirror_release_is_usable() {
-        let info = check_source(Source::Mirror).expect("mirror answers");
-        assert_eq!(info.source, "git.gtahub.st");
-        assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
-        assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
-        println!("mirror latest v{} {:?}", info.latest_version, info.asset_url);
     }
 }
