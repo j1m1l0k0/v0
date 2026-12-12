@@ -248,6 +248,15 @@ pub(crate) fn mode() -> Mode {
     MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
 }
 
+/// The blob names of the loaded manifest: what a prune keeps. Empty when
+/// the manifest is off, or of another build (its entries are not read).
+pub(crate) fn names() -> Vec<[u8; 16]> {
+    MANIFEST
+        .get()
+        .map(|loaded| state(loaded).entries.values().copied().collect())
+        .unwrap_or_default()
+}
+
 /// The blob's name the manifest has for the title pipeline with `key`.
 pub(crate) fn expected(key: &str) -> Option<String> {
     let loaded = MANIFEST.get()?;

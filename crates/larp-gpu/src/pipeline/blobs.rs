@@ -47,7 +47,7 @@
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
     AtomicU64, AtomicUsize,
@@ -195,6 +195,48 @@ fn vkd3d_host() -> Option<&'static str> {
         Some(host)
     })
     .as_deref()
+}
+
+/// Whether the caches are pruned at the end of a run
+/// (`LARP_PIPELINE_PRUNE`: `1`, `on` or `true` asks; unset or anything else
+/// keeps every entry). Off unless asked: a prune drops blobs a later run of
+/// another setting would reuse.
+pub(crate) fn prune_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_PIPELINE_PRUNE") {
+        Ok(value) => {
+            let value = value.trim();
+            value == "1" || value.eq_ignore_ascii_case("on") || value.eq_ignore_ascii_case("true")
+        }
+        Err(_) => false,
+    })
+}
+
+/// Drops the entries no warm manifest names: a pipeline whose translated
+/// shaders changed gets a new name and the old blob is never read again.
+/// The manifest is the `.pak`'s only liveness oracle - its records hold the
+/// names, and a pak key is their hash ([`key_word`]).
+pub(crate) fn prune_orphans() {
+    if !prune_wanted() {
+        return;
+    }
+    let Some(dir) = entries() else { return };
+    let Some(pak) = pak(dir) else { return };
+    let names = super::manifest::names();
+    if names.is_empty() {
+        tracing::debug!("pipeline blobs: no warm manifest entries, nothing pruned");
+        return;
+    }
+    let keep: BTreeSet<u64> = names.iter().map(|name| key_word(name)).collect();
+    match pak.prune(&keep) {
+        Ok(outcome) => tracing::info!(
+            kept = outcome.entries_kept,
+            before = outcome.bytes_before,
+            after = outcome.bytes_after,
+            "pipeline blobs: pruned the entries the warm manifest does not name"
+        ),
+        Err(e) => tracing::warn!(error = %e, "pipeline blobs: cannot prune the .pak"),
+    }
 }
 
 /// Appends the title's creations the list on disk lacks

@@ -1144,7 +1144,7 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-mod blobs;
+pub(crate) mod blobs;
 mod created;
 pub(crate) mod host;
 pub(crate) mod samplers;
@@ -1213,6 +1213,7 @@ pub(crate) fn prepare_host() {
 pub fn save_pipeline_cache() {
     blobs::end();
     blobs::save_created();
+    blobs::prune_orphans();
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).
