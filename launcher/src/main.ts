@@ -250,6 +250,8 @@ function isNvidiaGpu(): boolean {
 }
 
 function isIntelGpu(): boolean {
+  // The adapter's vendor id when the backend knows it; else the name.
+  if (hardware?.vendor != null) return hardware.vendor === 0x8086
   return Boolean(hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu))
 }
 
@@ -2216,7 +2218,7 @@ function drawSettingsTabContent(): void {
         <h3 class="adv-section-title">${esc(t('Paths & Driver Profile'))}</h3>
         <div class="flat-rows">
           ${gameTabPathKeys.map(renderPathSettingRow).join('')}
-          <div class="setting-row">
+          ${isNvidiaGpu() ? `<div class="setting-row">
             <div class="setting-info">
               <div class="setting-label-row">
                 <span class="setting-label">NVIDIA Driver Shader Profile</span>
@@ -2226,7 +2228,7 @@ function drawSettingsTabContent(): void {
             <div class="setting-control-cell">
               <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>Apply NV Profile</span></button>
             </div>
-          </div>
+          </div>` : ''}
         </div>
       </div>`
     updateChrome()

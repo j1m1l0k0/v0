@@ -1144,7 +1144,7 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-mod blobs;
+pub(crate) mod blobs;
 mod created;
 pub(crate) mod host;
 pub(crate) mod samplers;
@@ -1213,12 +1213,20 @@ pub(crate) fn prepare_host() {
 pub fn save_pipeline_cache() {
     blobs::end();
     blobs::save_created();
+    blobs::prune_orphans();
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn blobs_report() {
     blobs::report();
+}
+
+/// The bytes of compiled pipeline blobs queued for the writer now: a shader
+/// compile burst, during which the RAM controller holds off
+/// (`crate::ramtrim`).
+pub(crate) fn compile_queue_bytes() -> u64 {
+    blobs::queued_bytes()
 }
 
 /// Pixel programs translated (or taken from the cache) whose killed lanes go on with their

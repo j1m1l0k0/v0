@@ -266,6 +266,8 @@ pub(crate) struct Host {
     /// With `LARP_D3D12_DEBUG` set: the debug layer's messages.
     messages: Option<ID3D12InfoQueue>,
     presenter: Mutex<Option<Presenter>>,
+    /// The card's maker, from the adapter ([`crate::cardvendor::GpuVendor`]).
+    vendor: crate::cardvendor::GpuVendor,
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
@@ -1834,20 +1836,33 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let nvidia = adapter
+        let vendor = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
+            .map_or(crate::cardvendor::GpuVendor::Other(0), |d| {
+                crate::cardvendor::GpuVendor::from_pci(d.VendorId)
+            });
+        let nvidia = vendor.is_nvidia();
         larp_shader::emit::set_host_nvidia(nvidia);
+        larp_shader::emit::set_host_intel(vendor.is_intel());
+        // The card's memory profile: one synchronous look at the budget, then
+        // its own monitor thread, woken by the system when the budget moves.
+        match &adapter {
+            Some(adapter) => crate::memprofile::start(adapter.clone()),
+            None => crate::memprofile::no_adapter(),
+        }
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = larp_shader::emit::host_float_bits(),
                 "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
             );
         }
-        tracing::info!("host device: D3D12 device made");
+        tracing::info!(vendor = vendor.name(), "host device: D3D12 device made");
+        // The host RAM controller: its own low-priority thread, started once
+        // with the device, never on the render path.
+        crate::ramtrim::start();
         // Before anything else has a static sampler (larpcity/larp #1858 + #3431).
-        crate::pipeline::samplers::prime(&device);
+        crate::pipeline::samplers::prime(&device, vendor);
         Ok(Host {
             device,
             queues: [queue, compute],
@@ -1870,6 +1885,7 @@ fn create() -> windows::core::Result<Host> {
             dsv_size,
             messages,
             presenter: Mutex::new(None),
+            vendor,
             adapter,
         })
     }
@@ -15212,14 +15228,17 @@ impl Host {
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
+    /// The card's maker, read from the adapter when the device was made
+    /// ([`crate::cardvendor::GpuVendor`]).
+    pub(crate) fn vendor(&self) -> crate::cardvendor::GpuVendor {
+        self.vendor
+    }
+
     /// Whether the host adapter is an AMD one (VendorId 0x1002): the alias
     /// pool's tiled copies are measured on other cards so far
     /// (larpcity/larp#5693).
     pub(crate) fn is_amd(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x1002)
+        self.vendor.is_amd()
     }
 
     /// The host adapter's dedicated video memory in bytes (its physical

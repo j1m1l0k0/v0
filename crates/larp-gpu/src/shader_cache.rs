@@ -103,10 +103,20 @@ pub(crate) fn counts() -> (u64, u64) {
 /// never dropped: a process that exits right after a burst (a
 /// `prepare-shaders` run) would leave the last batch behind without this.
 pub fn flush_shader_cache() {
-    if let Some(vfs) = VFS.get()
-        && let Err(e) = vfs.flush()
-    {
-        tracing::debug!(error = %e, "shader cache: cannot flush the VFS cache");
+    if let Some(vfs) = VFS.get() {
+        if let Err(e) = vfs.flush() {
+            tracing::debug!(error = %e, "shader cache: cannot flush the VFS cache");
+        }
+        if crate::pipeline::blobs::prune_wanted()
+            && let Ok(Some(outcome)) = vfs.prune_stale()
+        {
+            tracing::info!(
+                kept = outcome.entries_kept,
+                before = outcome.bytes_before,
+                after = outcome.bytes_after,
+                "shader cache: pruned the entries this build cannot serve"
+            );
+        }
     }
 }
 
@@ -258,6 +268,14 @@ fn build() -> &'static [u8; 32] {
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        // And whether it is Intel's, whose profile changes the translated
+        // code (exact half narrowing, finite output guards): a suffix only
+        // when it is on, so every other card's key is byte for byte what it
+        // was before the profile existed.
+        if larp_shader::emit::host_intel() {
+            hash.update(b"intel");
+            hash.update(&[u8::from(larp_shader::emit::intel_compat())]);
+        }
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

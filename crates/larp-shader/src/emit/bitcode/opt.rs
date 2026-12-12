@@ -7070,6 +7070,13 @@ impl Module {
     /// Rewrites linear 176-byte interval scan loops (`[start, start + len)`
     /// covering `tid`) into a 32-lane wave-cooperative scan.
     fn rewrite_interval_scan_loops(&mut self) -> bool {
+        // The rewrite reads one ballot word and steps by 32 (`iter_k += 32`,
+        // `tid = iter_k + lane`): only a 32-lane host, or one whose width is
+        // not known, may take it. On a wider host lanes past 31 fall outside
+        // the word it scans.
+        if !matches!(crate::emit::lower::host_max_wave(), 0 | 32) {
+            return false;
+        }
         if self.blocks.len() < 5
             || !self
                 .funcs

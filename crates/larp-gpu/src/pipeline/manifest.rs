@@ -248,6 +248,15 @@ pub(crate) fn mode() -> Mode {
     MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
 }
 
+/// The blob names of the loaded manifest: what a prune keeps. Empty when
+/// the manifest is off, or of another build (its entries are not read).
+pub(crate) fn names() -> Vec<[u8; 16]> {
+    MANIFEST
+        .get()
+        .map(|loaded| state(loaded).entries.values().copied().collect())
+        .unwrap_or_default()
+}
+
 /// The blob's name the manifest has for the title pipeline with `key`.
 pub(crate) fn expected(key: &str) -> Option<String> {
     let loaded = MANIFEST.get()?;
@@ -506,6 +515,12 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
     hash.update(&float_bits.to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+    // As in `crate::shader_cache::build`: the Intel profile is a suffix only
+    // when it is on.
+    if larp_shader::emit::host_intel() {
+        hash.update(b"intel");
+        hash.update(&[u8::from(larp_shader::emit::intel_compat())]);
+    }
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {

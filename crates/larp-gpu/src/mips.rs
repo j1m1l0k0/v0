@@ -1969,7 +1969,9 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
+        // The pressure is a second, faster signal than the target: over the
+        // card's budget, what is kept is the cheapest thing to give back.
+        self.limit = kept_limit(f.target(), kept_cap(), crate::cardmem::large_card()) / kept_pressure_divisor();
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -2035,8 +2037,23 @@ impl Store {
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
-fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+/// A large card (`large`: 15 GiB or more of its own memory, [`crate::cardmem::large_card`])
+/// keeps up to twice the ceiling: its target is large, and half a GiB of kept
+/// mips would be a small part of it.
+fn kept_limit(target: u64, cap: Option<u64>, large: bool) -> u64 {
+    let most = if large { 1024 << 20 } else { 512 << 20 };
+    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, most))
+}
+
+/// What the card's pressure takes off the kept textures' limit
+/// (`crate::memprofile`): nothing at NORMAL, half at PRESSURE, a quarter at
+/// CRITICAL. Reversible: the limit is recomputed at every look.
+fn kept_pressure_divisor() -> u64 {
+    match crate::memprofile::pressure() {
+        crate::memprofile::Pressure::Normal => 1,
+        crate::memprofile::Pressure::Pressure => 2,
+        crate::memprofile::Pressure::Critical => 4,
+    }
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -2054,6 +2071,25 @@ fn kept_cap() -> Option<u64> {
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
+}
+
+/// Drops kept textures, least recently kept first, until `limit` bytes are
+/// kept or nothing is left: the RAM controller's trim ([`crate::ramtrim`]),
+/// which asks by bytes rather than by the card's budget. The bytes dropped
+/// whose textures may not have gone yet count as dropped. Under the
+/// handles' lock; called from the controller's own thread, never from a
+/// draw.
+pub(crate) fn trim_kept_to(limit: u64) -> u64 {
+    with_mips(|m| {
+        let before = m.store.kept_bytes;
+        let frame = crate::frame::current();
+        while m.store.kept_bytes > limit {
+            if m.store.drop_oldest(frame).is_none() {
+                break;
+            }
+        }
+        before - m.store.kept_bytes
+    })
 }
 
 /// The store's look at the card's memory once per frame (`Host::mips_send`,
@@ -3459,11 +3495,14 @@ mod kept_limit_tests {
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(0, None), 128 << 20);
-        assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
-        assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
-        assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
-        assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+        assert_eq!(kept_limit(0, None, false), 128 << 20);
+        assert_eq!(kept_limit(7680 << 20, None, false), 320 << 20);
+        assert_eq!(kept_limit(u64::MAX, None, false), 512 << 20);
+        // A 16 GB card: the same formula, with twice the ceiling.
+        assert_eq!(kept_limit(u64::MAX, None, true), 1024 << 20);
+        assert_eq!(kept_limit(15 << 30, None, true), (15u64 << 30) / 24);
+        assert_eq!(kept_limit(7680 << 20, Some(0), true), 0);
+        assert_eq!(kept_limit(7680 << 20, Some(2048 << 20), true), 2048 << 20);
     }
 }
 

@@ -22,7 +22,6 @@ use std::sync::{Mutex, OnceLock};
 use larp_shader::emit::StaticSampler;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
 
 /// Filter, the three address modes, LOD bias (bits), anisotropy, comparison,
 /// border, least and greatest LOD (bits).
@@ -82,9 +81,10 @@ unsafe impl Send for Made {}
 static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
 
 /// Makes the title's samplers in their order. Called right after the device
-/// is made, before anything else has a static sampler.
-pub(crate) fn prime(device: &ID3D12Device) {
-    if crate::host::on_wine() || !nvidia(device) {
+/// is made, before anything else has a static sampler. The order is NVIDIA's
+/// driver's to depend on; on every other card nothing is made.
+pub(crate) fn prime(device: &ID3D12Device, vendor: crate::cardvendor::GpuVendor) {
+    if crate::host::on_wine() || !vendor.is_nvidia() {
         return;
     }
     let mut roots = Vec::with_capacity(TITLE.len());
@@ -194,16 +194,6 @@ fn encode(places: &[(u32, Option<u128>)]) -> Vec<u8> {
 fn run() -> u128 {
     static RUN: OnceLock<u128> = OnceLock::new();
     *RUN.get_or_init(|| std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos()) ^ u128::from(std::process::id()) << 96)
-}
-
-fn nvidia(device: &ID3D12Device) -> bool {
-    // SAFETY: plain calls on live objects.
-    unsafe {
-        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
-            .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.VendorId == 0x10de)
-    }
 }
 
 fn words(s: &StaticSampler) -> Words {

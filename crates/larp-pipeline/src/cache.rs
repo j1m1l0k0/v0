@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use std::collections::BTreeSet;
+
 use anyhow::{Context, Result};
 use dashmap::DashMap;
 use larp_shader::{ShaderFeatures, compute_compiler_stamp, compute_compiler_stamp_with_override};
@@ -393,6 +395,14 @@ impl VfsStore {
         Ok(outcome)
     }
 
+    /// Keeps only `keep`'s entries, compacts the `.pak` and remaps it.
+    pub fn prune(&self, keep: &BTreeSet<u64>) -> std::result::Result<VacuumOutcome, VfsError> {
+        let outcome = self.writer.prune(keep)?;
+        self.refresh()?;
+        self.settle_pending();
+        Ok(outcome)
+    }
+
     /// Stops the writer thread (flushing what is queued).
     pub fn shutdown(self) -> std::result::Result<(), VfsError> {
         self.writer.shutdown()
@@ -728,6 +738,28 @@ impl VfsShaderCache {
         self.store.vacuum()
     }
 
+    /// Compacts the `.pak` keeping only the entries this build can still
+    /// serve ([`entry_is_valid`]); nothing is dropped when none would
+    /// survive, so a version bump never wipes the cache whole.
+    pub fn prune_stale(&self) -> std::result::Result<Option<VacuumOutcome>, VfsError> {
+        let keep: BTreeSet<u64> = self
+            .store
+            .entries
+            .iter()
+            .filter(|entry| entry_is_valid(entry.value(), ShaderFeatures::all()))
+            .map(|entry| *entry.key())
+            .collect();
+        if keep.is_empty() {
+            return Ok(None);
+        }
+        self.store.prune(&keep).map(Some)
+    }
+
+    /// Keeps only `keep`'s entries, compacts the `.pak` and remaps it.
+    pub fn prune(&self, keep: &BTreeSet<u64>) -> std::result::Result<VacuumOutcome, VfsError> {
+        self.store.prune(keep)
+    }
+
     /// Stops the writer thread (flushing what is queued).
     pub fn shutdown(self) -> std::result::Result<(), VfsError> {
         self.store.shutdown()
@@ -845,6 +877,31 @@ mod vfs_cache_tests {
         assert_eq!(cache.get(20, without_bvh).unwrap(), None);
         // ...while the plain graphics one stays a hit.
         assert_eq!(cache.get(10, without_bvh).unwrap(), Some(b"gfx".to_vec()));
+    }
+
+    #[test]
+    fn prune_stale_drops_only_entries_this_build_cannot_serve() {
+        let dir = TempDir::new();
+        let cache = VfsShaderCache::open(dir.pak()).unwrap();
+        let gfx = features();
+        let bvh = gfx | ShaderFeatures::BVH_RAYTRACING;
+        cache
+            .insert_with_stamp(10, gfx, compute_compiler_stamp(gfx), b"gfx".to_vec())
+            .unwrap();
+        // A stamp no module version produces: a translation of another build.
+        cache
+            .insert_with_stamp(20, bvh, compute_compiler_stamp(bvh) ^ 1, b"old".to_vec())
+            .unwrap();
+        cache.flush().unwrap();
+
+        let outcome = cache.prune_stale().unwrap().expect("a prune");
+        assert_eq!(outcome.entries_kept, 1);
+        assert_eq!(
+            cache.get(10, ShaderFeatures::all()).unwrap(),
+            Some(b"gfx".to_vec())
+        );
+        assert_eq!(cache.get(20, ShaderFeatures::all()).unwrap(), None);
+        cache.shutdown().unwrap();
     }
 
     #[test]

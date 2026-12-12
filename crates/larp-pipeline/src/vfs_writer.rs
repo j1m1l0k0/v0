@@ -17,10 +17,10 @@
 //! [`VfsError::Busy`] instead of interleaving appends. Readers do not take
 //! the lock: they only map and validate the footer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::collections::btree_map::Entry;
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,6 +43,8 @@ pub enum WriterCommand {
     Flush(Sender<Result<(), VfsError>>),
     /// Flush, then compact the file, then acknowledge.
     Vacuum(Sender<Result<VacuumOutcome, VfsError>>),
+    /// Flush, keep only these keys, compact the file, then acknowledge.
+    Prune(BTreeSet<u64>, Sender<Result<VacuumOutcome, VfsError>>),
     /// Flush, close the file and end the thread.
     Shutdown(Sender<Result<(), VfsError>>),
 }
@@ -267,6 +269,15 @@ impl VfsWriter {
         ack_rx.recv().unwrap_or_else(|_| Err(self.worker_gone()))
     }
 
+    /// Flushes, keeps only `keep`'s entries, compacts and reports the result.
+    pub fn prune(&self, keep: &BTreeSet<u64>) -> Result<VacuumOutcome, VfsError> {
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+        self.tx
+            .send(WriterCommand::Prune(keep.clone(), ack_tx))
+            .map_err(|_| self.worker_gone())?;
+        ack_rx.recv().unwrap_or_else(|_| Err(self.worker_gone()))
+    }
+
     /// Flushes pending writes, stops the writer thread and joins it.
     pub fn shutdown(mut self) -> Result<(), VfsError> {
         let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
@@ -359,6 +370,22 @@ impl Worker {
                         }
                     }
                 }
+                Ok(WriterCommand::Prune(keep, ack)) => {
+                    // Writes queued before the prune are kept: they were asked
+                    // for after the caller built its set.
+                    let mut keep = keep;
+                    keep.extend(self.pending.iter().map(|write| write.key));
+                    match self.flush_batch() {
+                        Err(e) => {
+                            let _ = ack.send(Err(e));
+                            break;
+                        }
+                        Ok(()) => {
+                            self.toc.retain(|key, _| keep.contains(key));
+                            let _ = ack.send(self.compact());
+                        }
+                    }
+                }
                 Ok(WriterCommand::Shutdown(ack)) => {
                     let result = self.flush();
                     let _ = ack.send(result);
@@ -398,6 +425,16 @@ impl Worker {
 
     fn flush_impl(&mut self, durable: bool) -> Result<(), VfsError> {
         if self.pending.is_empty() {
+            // Nothing to append, but a durable commit point is still the
+            // moment to compact a file that earlier replacements made holey:
+            // the exit flush often finds every write already batched out.
+            if durable
+                && let Some(footer) = self.footer
+                && footer.vacuum_needed(self.file_len)
+                && let Err(e) = self.compact()
+            {
+                tracing::warn!(error = %e, "shader cache: compaction failed, keeping the current file");
+            }
             return Ok(());
         }
         let pending = std::mem::take(&mut self.pending);
@@ -478,17 +515,17 @@ impl Worker {
 
     /// Rewrites the file with only live payloads and renames it into place.
     fn compact(&mut self) -> Result<VacuumOutcome, VfsError> {
-        let data = std::fs::read(&self.path)?;
-        let bytes_before = data.len() as u64;
-        let (toc, _) = read_index(&data)?;
+        let bytes_before = self.file_len;
+        let toc = self.toc.clone();
         let tmp_path = tmp_path(&self.path);
-        let (entries, footer, file_len) = match write_compacted(&tmp_path, &data, &toc) {
-            Ok(compacted) => compacted,
-            Err(err) => {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(err);
-            }
-        };
+        let (entries, footer, file_len) =
+            match write_compacted(&tmp_path, &mut self.file, self.file_len, &toc) {
+                Ok(compacted) => compacted,
+                Err(err) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+            };
         if let Err(err) = replace_file(&tmp_path, &self.path) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(err.into());
@@ -545,12 +582,17 @@ fn insert_latest(toc: &mut BTreeMap<u64, PakEntry>, entry: PakEntry) {
     }
 }
 
-/// Writes a compacted copy of `data` (only `toc`'s live entries) to
+/// Writes a compacted copy of `src` (only `toc`'s live entries) to
 /// `tmp_path`, with a zero dead-byte footer. Returns the new entries, footer
 /// and file length.
+///
+/// The payloads are copied in bounded chunks: the file can be many
+/// gigabytes, and reading it whole into memory is what this used to do
+/// (9.1 GiB for one measured pipeline cache).
 fn write_compacted(
     tmp_path: &Path,
-    data: &[u8],
+    src: &mut File,
+    src_len: u64,
     toc: &BTreeMap<u64, PakEntry>,
 ) -> Result<(Vec<PakEntry>, PakFooter, u64), VfsError> {
     let mut file = OpenOptions::new()
@@ -562,28 +604,36 @@ fn write_compacted(
     ordered.sort_unstable_by_key(|entry| entry.data_offset);
     let mut entries = Vec::with_capacity(ordered.len());
     let mut offset = 0u64;
+    let mut chunk = vec![0u8; 1 << 20];
     for entry in ordered {
         let range = entry.data_range();
         let bad_range = || VfsError::CorruptEntry {
             key: entry.key,
-            reason: format!(
-                "payload range {range:?} is outside the {}-byte file",
-                data.len()
-            ),
+            reason: format!("payload range {range:?} is outside the {src_len}-byte file"),
         };
-        let start = usize::try_from(range.start).map_err(|_| bad_range())?;
-        let end = usize::try_from(range.end).map_err(|_| bad_range())?;
-        let payload = data.get(start..end).ok_or_else(bad_range)?;
+        if range.end > src_len {
+            return Err(bad_range());
+        }
         let aligned = align_up_64(offset);
         if aligned > offset {
             write_zeros(&mut file, offset, aligned - offset)?;
         }
-        write_at(&mut file, aligned, payload)?;
+        src.seek(SeekFrom::Start(range.start))?;
+        let payload_len = range.end - range.start;
+        let mut at = aligned;
+        let mut left = payload_len;
+        while left > 0 {
+            let want = left.min(chunk.len() as u64) as usize;
+            src.read_exact(&mut chunk[..want])?;
+            write_at(&mut file, at, &chunk[..want])?;
+            at += want as u64;
+            left -= want as u64;
+        }
         entries.push(PakEntry {
             data_offset: aligned,
             ..entry
         });
-        offset = aligned + payload.len() as u64;
+        offset = aligned + payload_len;
     }
     let index_offset = offset;
     let toc_bytes = serialize_toc(&entries);
@@ -781,6 +831,60 @@ mod tests {
         let stored = entry_payload(&data, &entry).unwrap();
         let plain = lz4_flex::decompress_size_prepended(stored).unwrap();
         assert_eq!(plain, b"first payload v2");
+    }
+
+    #[test]
+    fn a_durable_flush_with_nothing_pending_still_vacuums() {
+        let path = temp_pak("late-vacuum");
+        // A file left by earlier replacements: one live entry, a kilobyte of
+        // dead space, and a footer that says so - but nothing pending to
+        // write. The exit flush is the last chance to compact it.
+        let payload = b"live payload";
+        let entry = PakEntry {
+            key: 1,
+            compiler_stamp: 1,
+            data_offset: 0,
+            compressed_size: payload.len() as u32,
+            uncompressed_size: payload.len() as u32,
+            ..Default::default()
+        };
+        let toc = serialize_toc(&[entry]);
+        let dead = 1024u64;
+        let index_offset = payload.len() as u64 + dead;
+        let footer = PakFooter::new(1, index_offset, toc.len() as u64, dead);
+        let mut bytes = payload.to_vec();
+        bytes.resize(payload.len() + dead as usize, 0);
+        bytes.extend_from_slice(&toc);
+        bytes.extend_from_slice(&footer.to_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+
+        let writer = VfsWriter::open(&path).unwrap();
+        writer.flush().unwrap();
+        assert_eq!(writer.stats().vacuums, 1, "the durable flush must compact the dead space");
+        assert!(std::fs::metadata(&path).unwrap().len() < bytes.len() as u64);
+        writer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn prune_keeps_only_the_given_keys() {
+        let path = temp_pak("prune");
+        let writer = VfsWriter::open(&path).unwrap();
+        for key in 1..=4 {
+            write_entry(&writer, key, &[key as u8; 4096]);
+        }
+        writer.flush().unwrap();
+        let before = std::fs::metadata(&path).unwrap().len();
+        let keep: BTreeSet<u64> = [1, 3].into_iter().collect();
+        let outcome = writer.prune(&keep).unwrap();
+        assert_eq!(outcome.entries_kept, 2);
+        assert!(outcome.bytes_after < before);
+        writer.shutdown().unwrap();
+
+        let data = std::fs::read(&path).unwrap();
+        let (_, entries) = open_toc(&data).unwrap();
+        let mut keys: Vec<u64> = entries.iter().map(|entry| entry.key).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec![1, 3]);
     }
 
     #[test]

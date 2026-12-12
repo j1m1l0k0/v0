@@ -1,4 +1,13 @@
 // 08e50a381bf0a55d, compute: RaytraceVBuffer_RayBinning_ShaderBinning_Shared, the V-buffer of traced
+
+// Intel profile (`INTEL_ARC_COMPAT`, the second DXIL built beside this one):
+// Intel's RT units take no infinite ray data, so an infinite origin,
+// direction or tmax is refused where the generic form lets it through.
+#ifdef INTEL_ARC_COMPAT
+#define LARP_RQ_GUARD(o, d, t) ((0.0f < (t)) && ((t) < 3.402823466e+38f) && !any(isnan(o)) && !any(isnan(d)) && !any(isinf(o)) && !any(isinf(d)))
+#else
+#define LARP_RQ_GUARD(o, d, t) ((0.0f < (t)) && !any(isnan(o)) && !any(isnan(d)))
+#endif
 // hits (32-bit node-test form, no far structure).
 //
 // The layer's translation of the console program, turned into HLSL with its walks of the console's
@@ -775,7 +784,7 @@ void comp_main()
                                         float3 rq_o = float3(_6698, _6699, _6700);
                                         float3 rq_d = float3(_830, _826, _834);
                                         float rq_tmax = asfloat(1176256512u);
-                                        if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                        if (LARP_RQ_GUARD(rq_o, rq_d, rq_tmax))
                                         {
                                             RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                             RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -2483,7 +2492,7 @@ void comp_main()
                                         float3 rq_o = float3(_1243, _1244, _1245);
                                         float3 rq_d = float3(_830, _826, _834);
                                         float rq_tmax = asfloat(1176256512u);
-                                        if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                        if (LARP_RQ_GUARD(rq_o, rq_d, rq_tmax))
                                         {
                                             RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                             RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -5265,7 +5274,7 @@ void comp_main()
                                             float3 rq_o = float3(_848, _851, _854);
                                             float3 rq_d = float3(_830, _826, _834);
                                             float rq_tmax = asfloat(_14404);
-                                            if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                            if (LARP_RQ_GUARD(rq_o, rq_d, rq_tmax))
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                 RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
