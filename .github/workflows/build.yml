@@ -1,0 +1,86 @@
+name: Build
+
+# Builds the runtime and the launcher on every push to main (and on demand),
+# and uploads the portable folder as a workflow artifact.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/assets/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install pnpm
+        run: npm install --global pnpm@11.21.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+      - name: Locate DXC
+        run: |
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $dxc = Get-ChildItem -LiteralPath $kits -Recurse -Filter dxc.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $dxc) { throw "dxc.exe was not found under '$kits'." }
+          Add-Content -Path $env:GITHUB_ENV -Value "DXC=$($dxc.FullName)" -Encoding ascii
+          Write-Host "DXC=$($dxc.FullName)"
+      - name: Build ID
+        run: |
+          $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
+          Add-Content -Path $env:GITHUB_ENV -Value "VODKA_BUILD_ID=$($env:GITHUB_SHA.Substring(0, 12))-$stamp" -Encoding ascii
+      - name: Build runtime
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
+        run: cargo build --release --locked -p larp
+      - name: Install launcher dependencies
+        working-directory: launcher
+        env:
+          COREPACK_ENABLE_AUTO_PIN: 0
+        run: pnpm install --frozen-lockfile
+      - name: Build launcher web UI
+        working-directory: launcher
+        run: pnpm run build
+      - name: Build launcher
+        working-directory: launcher/src-tauri
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}\target\launcher
+        run: cargo build --release --locked
+      - name: Stage portable folder
+        run: |
+          $out = Join-Path $env:GITHUB_WORKSPACE 'artifact\vodka-win64'
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'target\release\vodka.exe') $out
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'target\launcher\release\larp-launcher.exe') (Join-Path $out 'vodka-launcher.exe')
+          Copy-Item -Recurse (Join-Path $env:GITHUB_WORKSPACE 'target\shader-replace') (Join-Path $out 'shader-replace')
+      - name: Summary
+        run: 'Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Build ID: ``$env:VODKA_BUILD_ID`` - artifact ``vodka-win64`` (vodka.exe, vodka-launcher.exe, shader-replace)."'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-win64
+          path: artifact/vodka-win64
+          retention-days: 14
