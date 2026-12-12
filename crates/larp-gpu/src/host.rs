@@ -1839,6 +1839,12 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|a| a.GetDesc1().ok())
             .is_some_and(|d| d.VendorId == 0x10de);
         larp_shader::emit::set_host_nvidia(nvidia);
+        // The card's memory profile: one synchronous look at the budget, then
+        // its own monitor thread, woken by the system when the budget moves.
+        match &adapter {
+            Some(adapter) => crate::memprofile::start(adapter.clone()),
+            None => crate::memprofile::no_adapter(),
+        }
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = larp_shader::emit::host_float_bits(),
@@ -1846,6 +1852,9 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         tracing::info!("host device: D3D12 device made");
+        // The host RAM controller: its own low-priority thread, started once
+        // with the device, never on the render path.
+        crate::ramtrim::start();
         // Before anything else has a static sampler (larpcity/larp #1858 + #3431).
         crate::pipeline::samplers::prime(&device);
         Ok(Host {
