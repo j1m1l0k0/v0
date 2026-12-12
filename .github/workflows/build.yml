@@ -100,8 +100,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "v$env:RELEASE_VERSION"
+          # Windows PowerShell turns a native command's stderr into a terminating
+          # error under $ErrorActionPreference = 'Stop': probe with it relaxed.
+          $ErrorActionPreference = 'Continue'
           gh release view $tag 2>$null | Out-Null
-          if ($LASTEXITCODE -eq 0) { gh release delete $tag --yes --cleanup-tag }
+          $exists = $LASTEXITCODE -eq 0
+          $ErrorActionPreference = 'Stop'
+          if ($exists) { gh release delete $tag --yes --cleanup-tag }
           gh release create $tag `
             (Join-Path $env:GITHUB_WORKSPACE 'dist\vodka-win64.zip') `
             (Join-Path $env:GITHUB_WORKSPACE 'dist\SHA256SUMS.txt') `
