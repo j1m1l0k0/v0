@@ -491,7 +491,7 @@ impl Map {
         unsafe { f(self.params, name.as_ptr().cast(), value) };
     }
 
-    fn set_pointer(&self, name: &std::ffi::CStr, value: *const c_void) {
+    pub(crate) fn set_pointer(&self, name: &std::ffi::CStr, value: *const c_void) {
         // SAFETY: this is the void-pointer setter, with a live map and a terminated name.
         let f: unsafe extern "C" fn(*mut Params, *const u8, *const c_void) =
             unsafe { std::mem::transmute(self.slot(self.layout.set_pointer)) };
@@ -538,6 +538,10 @@ unsafe impl Send for Ngx {}
 unsafe impl Sync for Ngx {}
 
 static NGX: OnceLock<Ngx> = OnceLock::new();
+
+pub(crate) fn ngx() -> Option<&'static Ngx> {
+    NGX.get()
+}
 
 pub fn rr_available() -> bool {
     NGX.get().is_some_and(|ngx| ngx.rr_available)
@@ -738,11 +742,32 @@ pub fn prepare() -> Result<String, String> {
             std::mem::transmute::<usize, ReleaseFeature>(release),
         )
     };
-    // The model's folder, searched after the program's own.
+    // The model's folder (plus any Reflex 2 latewarp folder), searched after the program's own.
     let model = std::env::var("LARP_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
-    // Kept for the run: NGX may look in the folder after init returns.
+    let mut search_dirs: Vec<String> = Vec::new();
+    if let Some(ref p) = model {
+        search_dirs.push(p.clone());
+    }
+    for extra in [
+        std::env::var("LARP_LATEWARP_PATH").ok(),
+        std::env::var("LARP_STREAMLINE_DIR").ok(),
+        crate::framewarp::latewarp_search_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let t = extra.trim();
+        if !t.is_empty() && !search_dirs.iter().any(|d| d.eq_ignore_ascii_case(t)) {
+            search_dirs.push(t.to_owned());
+        }
+    }
+    // Kept for the run: NGX may look in these folders after init returns.
     let paths: &'static [*const u16] = Box::leak(
-        model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
+        search_dirs
+            .iter()
+            .map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr())
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
     );
     let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
@@ -1349,6 +1374,28 @@ fn release_idle(slot: &Mutex<FeatureSlot>) -> bool {
     feature.is_some()
 }
 
+/// Keep the DLSS Super Resolution feature resident in VRAM while DLSS Ray
+/// Reconstruction is active (`LARP_DLSS_KEEP_SR`: default on; set `0`/`off`
+/// to free SR when RR runs). Prevents synchronous NGX feature re-creation
+/// freezes on cutscenes and black fades that briefly drop back from RR to SR
+/// (credit: Xmarc / @recompdev).
+fn keep_sr_with_rr() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| crate::enabled_by_default("LARP_DLSS_KEEP_SR"))
+}
+
+// A first frame rendered with RR can leave the SR slot empty until a
+// cutscene. Create that fallback once alongside the first RR feature when
+// the adapter has room. Never extend G-buffer lifetimes across scene cuts.
+fn prewarm_room(budget: u64, used: u64) -> bool {
+    budget >= 10 << 30 && budget.saturating_sub(used) >= 2 << 30
+}
+
+fn prewarm_sr() -> bool {
+    keep_sr_with_rr() && crate::enabled_by_default("LARP_RR_PREWARM_SR")
+        && crate::cardmem::figures().is_some_and(|m| prewarm_room(m.budget, m.used))
+}
+
 impl Feature {
     fn needs_reset(&self, dispatch: u64, reset: bool) -> bool {
         reset || self.last_evaluated.load(Relaxed).checked_add(1) != Some(dispatch)
@@ -1675,7 +1722,24 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 state.after_foreign(list);
                 list.hold(Box::new(feature));
                 if succeeded(result) {
-                    release_idle(&ctx.feature);
+                    if !keep_sr_with_rr() {
+                        release_idle(&ctx.feature);
+                    } else if made && dispatch == 1 && prewarm_sr() {
+                        let sr = FeatureRequest { packed: None, ..request };
+                        let (standby, created) = ensure_feature(ngx, ctx, &ctx.feature, raw, render, sr);
+                        if created {
+                            state.after_foreign(list);
+                        }
+                        if let Some(standby) = standby {
+                            list.hold(Box::new(standby));
+                        } else if created {
+                            // A speculative failure must not prevent a later real SR request.
+                            let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+                            if slot.refused == Some(sr) {
+                                slot.refused = None;
+                            }
+                        }
+                    }
                     crate::rr::took(true);
                     crate::rr::eval_succeeded();
                     EVALUATED.fetch_add(1, Relaxed);
@@ -1814,6 +1878,14 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{perf_quality, sanitize_pre_exposure};
+
+    #[test]
+    fn sr_prewarm_respects_budget_and_available_room() {
+        assert!(!super::prewarm_room(8 << 30, 1 << 30));
+        assert!(!super::prewarm_room(11 << 30, 10 << 30));
+        assert!(!super::prewarm_room(11 << 30, 12 << 30));
+        assert!(super::prewarm_room(11 << 30, 9 << 30));
+    }
 
     #[test]
     fn sanitize_pre_exposure_guards_non_finite_and_non_positive() {
