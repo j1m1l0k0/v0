@@ -1,6 +1,6 @@
 //! Read-only fallback for native Linux. List every DRM card because its index
 //! cannot tell us which one Wine selected. Kernel versions are not Mesa versions.
-use super::Hardware;
+use crate::hardware::Hardware;
 use std::{fs, path::Path};
 
 pub(super) fn describe(hardware: &mut Hardware, root: &Path) {
@@ -90,4 +90,18 @@ fn linux_facts_skip_connectors_and_exclude_unrelated_device_fields() {
         hw.driver.unwrap(),
         "card0 kernel test 1.2.3, card1 kernel test 1.2.3"
     );
+}
+
+#[cfg(target_os="linux")]
+pub fn detect() -> Hardware {
+    let mut hardware=Hardware {
+        driver: None,
+        gpu: None,
+        vendor_id: None,
+        vram_bytes: None,
+        logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
+        os: std::env::consts::OS.to_owned(),
+    };
+    describe(&mut hardware,Path::new("/"));
+    hardware
 }

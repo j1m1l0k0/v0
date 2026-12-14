@@ -172,21 +172,7 @@ impl Default for Theme {
     }
 }
 
-/// Use the Windows display language, which may differ from the regional format.
-pub fn system_language() -> Option<String> {
-    #[cfg(windows)]
-    {
-        use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
-        let mut name = [0u16; 85];
-        // SAFETY: the default sort ID is zero. The binding supplies the buffer length.
-        let n = unsafe { LCIDToLocaleName(u32::from(GetUserDefaultUILanguage()), Some(&mut name), 0) };
-        if n > 1 {
-            return String::from_utf16(&name[..n as usize - 1]).ok();
-        }
-    }
-    None
-}
-
+pub(crate) use crate::platform::system_language;
 fn default_language() -> String {
     "auto".into()
 }
@@ -222,67 +208,7 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn initial(base: &Path) -> Self {
-        let from_env = |key| {
-            env::var_os(key)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        };
-        let cwd = env::current_dir().ok();
-        let launcher = env::current_exe().ok();
-        let beside = launcher.as_deref().and_then(Path::parent);
-        let game_dir = from_env("LARP_GAME_DIR")
-            .or_else(|| {
-                [cwd.as_deref(), beside, beside.and_then(Path::parent)]
-                    .into_iter()
-                    .flatten()
-                    .find(|dir| dir.join(GAME_EXE).is_file())
-                    .map(Path::to_owned)
-            })
-            .unwrap_or_default();
-        let larp_exe = [beside, cwd.as_deref(), Some(game_dir.as_path())]
-            .into_iter()
-            .flatten()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .flat_map(|dir| {
-                [
-                    dir.join("vodka.exe"),
-                    dir.join("bin").join("vodka.exe"),
-                    dir.join("larp.exe"),
-                    dir.join("bin").join("larp.exe"),
-                ]
-            })
-            .find(|file| file.is_file())
-            .unwrap_or_default();
-        let bindings = from_env("LARP_MNK_BINDINGS").unwrap_or_else(|| {
-            let file = game_dir.join("bindings.ini");
-            if file.is_absolute() && file.is_file() {
-                file
-            } else {
-                PathBuf::new()
-            }
-        });
-        let data_dir = from_env("LARP_DATA_DIR")
-            .or_else(|| existing_subdir(&game_dir, "data"))
-            .or_else(|| beside.and_then(|dir| existing_subdir(dir, "data")))
-            .unwrap_or_else(|| base.join("data"));
-        // A portable install keeps its cache beside the launcher (#709).
-        let cache_dir = from_env("LARP_CACHE_DIR")
-            .or_else(|| beside.and_then(|dir| existing_subdir(dir, "cache")))
-            .unwrap_or_else(|| base.join("cache"));
-        Self {
-            paths: Paths {
-                game_dir,
-                larp_exe,
-                data_dir,
-                bindings,
-                cache_dir,
-                shader_replace: from_env("LARP_SHADER_REPLACE").unwrap_or_default(),
-                mods_dir: PathBuf::new(),
-            },
-            ..Self::default()
-        }
-    }
+    pub fn initial(base:&Path)->Self { crate::platform::initial(base) }
 
     /// Read the selected paths without migrating anything while an update owns settings.
     pub(crate) fn read_saved(base: &Path) -> Result<Option<Self>> {
@@ -458,13 +384,6 @@ pub fn writable_dir(path: &Path) -> Result<PathBuf> {
         "Choose a folder outside the LARP source tree"
     );
     Ok(path)
-}
-
-/// `<dir>/<name>` when `dir` is absolute and already holds that folder:
-/// the `data` and `cache` folders of a packaged or portable install.
-fn existing_subdir(dir: &Path, name: &str) -> Option<PathBuf> {
-    let sub = dir.join(name);
-    (sub.is_absolute() && sub.is_dir()).then_some(sub)
 }
 
 pub fn data_dir(path: &Path) -> Result<PathBuf> {
@@ -752,6 +671,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn existing_subdir_finds_portable_folders_only_when_present() {
         let install = tempfile::tempdir().unwrap();
@@ -759,17 +679,17 @@ mod tests {
         fs::write(install.path().join("data"), b"").unwrap();
 
         assert_eq!(
-            existing_subdir(install.path(), "cache"),
+            crate::platform::existing_subdir(install.path(), "cache"),
             Some(install.path().join("cache"))
         );
         assert_eq!(
-            existing_subdir(install.path(), "data"),
+            crate::platform::existing_subdir(install.path(), "data"),
             None,
             "a file is not a folder"
         );
-        assert_eq!(existing_subdir(install.path(), "missing"), None);
+        assert_eq!(crate::platform::existing_subdir(install.path(), "missing"), None);
         assert_eq!(
-            existing_subdir(Path::new(""), "src"),
+            crate::platform::existing_subdir(Path::new(""), "src"),
             None,
             "an unset directory never resolves against the working directory"
         );

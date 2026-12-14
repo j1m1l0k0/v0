@@ -26,7 +26,7 @@ pub(super) fn read_lines(stream: impl Read, source: &'static str, output: mpsc::
     }
 }
 
-pub(super) struct Output {
+pub(crate) struct Output {
     pub(super) app: AppHandle,
     pub(super) log: File,
     pub(super) status: Status,
@@ -34,7 +34,7 @@ pub(super) struct Output {
 }
 
 impl Output {
-    pub(super) fn message(&mut self, message: impl Into<String>) {
+    pub(crate) fn message(&mut self, message: impl Into<String>) {
         self.status.message = message.into();
         let _ = self.app.emit("process-status", &self.status);
     }
@@ -50,7 +50,7 @@ impl Output {
         let _ = self.app.emit("process-log", &events);
     }
 
-    pub(super) fn note(&mut self, text: impl Into<String>) {
+    pub(crate) fn note(&mut self, text: impl Into<String>) {
         self.lines(&[Line {
             source: "launcher",
             text: text.into(),

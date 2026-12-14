@@ -78,6 +78,7 @@ fn empty_config_has_the_windows_wire_defaults() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn initial_paths_distinguish_working_directory_portable_and_base() {
     isolated(
@@ -127,6 +128,7 @@ fn initial_paths_distinguish_working_directory_portable_and_base() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn initial_environment_beats_discovery_but_saved_paths_win_on_reload() {
     isolated(

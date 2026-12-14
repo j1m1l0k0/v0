@@ -7,6 +7,7 @@ mod diagnostics;
 mod hardware;
 mod mods;
 mod pcsetup;
+mod platform;
 mod process;
 mod runtimes;
 mod save_import;
