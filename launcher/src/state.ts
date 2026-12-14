@@ -78,7 +78,7 @@ class LauncherState {
   autoScroll = true
   search = ''
   settingsTab: SettingsTab = 'graphics'
-  untestedOpen = false
+  changedOnly = false
   paletteOpen = false
   tokensOpen = false
   colorSaveTimer: number | undefined

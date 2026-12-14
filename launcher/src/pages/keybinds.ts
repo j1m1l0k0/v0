@@ -1,8 +1,8 @@
+import { bindingConflicts } from './settings/bindings'
 import { backendText } from '../backend-text'
 import {
   autoCenterOptions,
   autoPadLayoutControl,
-  dualsenseFields,
   icons,
   keybindGroups,
   promptStyleOptions,
@@ -11,7 +11,7 @@ import {
 import { flashSaved, setNotice, updateSyncPill } from '../feedback'
 import { t } from '../i18n'
 import { reportSaveFailure, saveConfig } from '../persistence'
-import { el, renderFieldByKey, tx } from '../render'
+import { el, tx } from '../render'
 import { state } from '../state'
 import {
   type AutoCenterMode,
@@ -185,7 +185,9 @@ async function refreshBindings(notify = false): Promise<void> {
   } finally {
     if (revision === state.bindingsRevision) {
       state.bindingsLoading = false
-      if (state.tab === 'Settings' && state.settingsTab === 'keybinds') views.drawSettingsTabContent()
+      if (state.tab === 'Settings' && (state.settingsTab === 'keybinds' || state.search || state.changedOnly)) {
+        views.drawSettingsTabContent()
+      } else if (state.tab === 'Settings') views.syncSettingsCounts()
     }
   }
 }
@@ -224,6 +226,8 @@ function persistBindings(label = t('Saved'), reset = false): Promise<void> {
     if (state.config.paths.bindings !== payload.source.path) {
       state.config.paths.bindings = payload.source.path
       await saveConfig()
+      if (state.tab === 'Settings' && state.changedOnly) views.drawSettingsTabContent()
+      else if (state.tab === 'Settings') views.syncSettingsCounts()
     }
     if (revision === state.bindingsRevision) flashSaved(label)
   }).catch(error => {
@@ -234,7 +238,7 @@ function persistBindings(label = t('Saved'), reset = false): Promise<void> {
       state.capturingBind = null
       state.bindingsError = t('Bindings changed on disk. Your edit was not saved. Reload and try again.')
       reportSaveFailure(state.bindingsError)
-      if (!reset && state.tab === 'Settings' && state.settingsTab === 'keybinds') views.drawSettingsTabContent()
+      if (!reset && state.tab === 'Settings') views.drawSettingsTabContent()
       return
     }
     state.bindingsError = error instanceof Error ? error.message : String(error)
@@ -244,7 +248,7 @@ function persistBindings(label = t('Saved'), reset = false): Promise<void> {
     updateSyncPill()
     if (reset && revision === state.bindingsRevision) {
       state.bindingsLoading = false
-      if (state.tab === 'Settings' && state.settingsTab === 'keybinds') views.drawSettingsTabContent()
+      if (state.tab === 'Settings') views.drawSettingsTabContent()
     }
   })
   return state.bindingsQueue
@@ -267,6 +271,10 @@ function commitCapturedKey(token: string): void {
   const existingIdx = current.findIndex(k => k.toLowerCase() === token.toLowerCase())
   // Replacing a slot with a key that already belongs to the same action
   // removes only the old slot. Never overwrite an unrelated third key.
+  if (index === null && current.length && state.boot.singleKeyActions.includes(action)) {
+    views.drawSettingsTabContent()
+    return
+  }
   if (index === null) {
     if (existingIdx === -1) current.push(token)
   } else if (existingIdx !== -1 && existingIdx !== index) {
@@ -281,12 +289,12 @@ function commitCapturedKey(token: string): void {
   void persistBindings(t('Keybind saved'))
 }
 
-function renderBindingSwitch(key: keyof Bindings, label: string, description: string): string {
+function renderBindingSwitch(key: keyof Bindings, label: string, description = ''): string {
   return `
-    <div class="setting-row">
+    <div class="setting-row" data-row-key="${key}">
       <div class="setting-info">
         <div class="setting-label-row"><label class="setting-label" for="kb-bool-${key}">${tx(label)}</label></div>
-        <p class="setting-desc">${tx(description)}</p>
+        ${description ? `<p class="setting-desc">${tx(description)}</p>` : ''}
       </div>
       <div class="setting-control-cell">${renderSwitch('kb-bool', key, label, Boolean(state.bindingsState?.[key]))}</div>
     </div>`
@@ -305,6 +313,8 @@ function renderKeybindsTab(): string {
   const aimSliderPct = Math.max(0, Math.min(100, ((b.aimSensitivity - 0.0001) / (0.01 - 0.0001)) * 100))
   const stickSliderPct = Math.max(0, Math.min(100, ((b.sensitivity - 0.01) / (0.5 - 0.01)) * 100))
 
+  const conflicts = bindingConflicts(b.keys, state.boot.singleKeyActions)
+  const labels = new Map(keybindGroups.flatMap(g => g.actions.map(a => [a.key, t(a.label)] as const)))
   const groupsHtml = keybindGroups
     .map(group => {
       const rowsHtml = group.actions
@@ -312,6 +322,15 @@ function renderKeybindsTab(): string {
           const bound = b.keys[action.key] ?? []
           const single = state.boot.singleKeyActions.includes(action.key)
           const isCapturingHere = state.capturingBind?.action === action.key
+          const warnings = (conflicts.get(action.key) ?? []).map(({ index, others }) => {
+            const names = others.map(key => labels.get(key) ?? key).join(', ')
+            const token = bound[index]
+            return `<div class="kb-conflict">
+              ${bound.length > 1 ? `<bdi>${esc(formatKeyLabel(token))}</bdi> · ` : ''}${tx('Also {0}', names)} ·
+              <button type="button" class="link-btn" data-kb-remove="${esc(action.key)}" data-kb-index="${index}"
+                aria-label="${tx('Remove {0} from {1}', token, t(action.label))}">${tx('Clear')}</button>
+            </div>`
+          }).join('')
           const pillsHtml = bound
             .map((token, idx) => {
               if (isCapturingHere && state.capturingBind?.index === idx) {
@@ -338,13 +357,14 @@ function renderKeybindsTab(): string {
               : `<button type="button" class="kb-add-btn" id="bind-${esc(action.key)}-add" data-kb-capture="${esc(action.key)}">${bound.length ? t('+ Add') : t('+ Bind')}</button>`
 
           return `
-            <div class="setting-row">
+            <div class="setting-row" data-row-key="${esc(action.key)}">
               <div class="setting-info">
                 <div class="setting-label-row">
                   <span class="setting-label">${tx(action.label)}</span>
                   <span class="kb-pad-tag">${tx(action.pad)}</span>
                 </div>
-                <p class="setting-desc">${tx(action.description)}</p>
+                ${action.description ? `<p class="setting-desc">${tx(action.description)}</p>` : ''}
+                ${warnings}
               </div>
               <div class="setting-control-cell">
                 <div class="kb-pills" role="group" aria-label="${tx(action.label)}">${pillsHtml}${single && bound.length ? '' : addCaptureHtml}</div>
@@ -388,17 +408,12 @@ function renderKeybindsTab(): string {
     </div>
 
     <div class="adv-section">
-      <h3 class="adv-section-title">${tx('DualSense Controller')}</h3>
-      <div class="flat-rows">${dualsenseFields.map(renderFieldByKey).join('')}</div>
-    </div>
-
-    <div class="adv-section">
       <h3 class="adv-section-title">${tx('Mouse, Aim & Sprint')}</h3>
       <div class="flat-rows">
         ${renderBindingSwitch('nativeAim', 'Native 1:1 Mouse Aim',
           'Hooks the game camera for raw 1:1 mouse input without stick acceleration.')}
 
-        <div class="setting-row">
+        <div class="setting-row" data-row-key="aimSensitivity">
           <div class="setting-info">
             <div class="setting-label-row"><label class="setting-label" id="kb-label-aimSensitivity" for="kb-range-aimSensitivity">${tx('1:1 Aim Sensitivity')}</label></div>
             <p class="setting-desc">${tx('Radians per mouse count when Native 1:1 Aim is enabled (default 0.0015).')}</p>
@@ -413,7 +428,7 @@ function renderKeybindsTab(): string {
           </div>
         </div>
 
-        <div class="setting-row">
+        <div class="setting-row" data-row-key="sensitivity">
           <div class="setting-info">
             <div class="setting-label-row"><label class="setting-label" id="kb-label-sensitivity" for="kb-range-sensitivity">${tx('Stick Look Sensitivity')}</label></div>
             <p class="setting-desc">${tx('Fallback right-stick deflection per pixel when Native Aim is off or in weapon wheel (default 0.135).')}</p>
@@ -428,16 +443,14 @@ function renderKeybindsTab(): string {
           </div>
         </div>
 
-        ${renderBindingSwitch('invertY', 'Invert Y-Axis',
-          'Swaps vertical up and down look direction for 1:1 mouse aim.')}
+        ${renderBindingSwitch('invertY', 'Invert Y-Axis')}
 
         ${renderBindingSwitch('menuMouse', 'Menu & Map Mouse Cursor',
           'Enables hover selection, left/right click, wheel scroll, and map dragging with the mouse.')}
 
-        <div class="setting-row">
+        <div class="setting-row" data-row-key="prompts">
           <div class="setting-info">
             <div class="setting-label-row"><span class="setting-label">${tx('On-Screen Button Prompts')}</span></div>
-            <p class="setting-desc">${tx('Shows PC keyboard key caps matching your bindings.ini, PlayStation symbols, or Xbox icons (applies on next launch).')}</p>
           </div>
           <div class="setting-control-cell">
             ${renderChoices('kb-prompts', 'prompts', 'On-Screen Button Prompts', b.prompts, promptStyleOptions)}
@@ -455,20 +468,19 @@ function renderKeybindsTab(): string {
         ${renderBindingSwitch('keyboardDriving', 'Per-Seat Keyboard Driving & Aircraft',
           'W/S gas and brake, Space for handbrake, boat jump or cinematic Auto Drive. In flight, W/S control throttle, Shift/Ctrl pitch, Q/E yaw and G landing gear. F5 toggles keyboard driving.')}
 
-        <div class="setting-row">
+        <div class="setting-row" data-row-key="vehicleAutoCenter">
           <div class="setting-info">
             <div class="setting-label-row"><span class="setting-label">${tx('Vehicle Camera Auto-Center')}</span></div>
-            <p class="setting-desc">${tx('Auto holds the camera free for 1.5s after mouse motion (GTA V PC feel). F8 cycles live in-game.')}</p>
+            <p class="setting-desc">${tx('Auto keeps the camera free for 1.5 seconds after mouse movement. Press F8 to switch modes.')}</p>
           </div>
           <div class="setting-control-cell">
             ${renderChoices('kb-autocenter', 'vehicleAutoCenter', 'Vehicle Camera Auto-Center', b.vehicleAutoCenter, autoCenterOptions)}
           </div>
         </div>
 
-        <div class="setting-row">
+        <div class="setting-row" data-row-key="sprintMode">
           <div class="setting-info">
             <div class="setting-label-row"><span class="setting-label">${tx('Sprint Mode')}</span></div>
-            <p class="setting-desc">${tx('Only used with an extra sprint key.')}</p>
           </div>
           <div class="setting-control-cell">
             ${renderChoices('kb-sprint', 'sprintMode', 'Sprint Mode', b.sprintMode, sprintModeOptions)}
@@ -499,7 +511,8 @@ function handleBindingClick(button: HTMLButtonElement): boolean {
       list.splice(idx, 1)
       state.bindingsState.keys[action] = list
       views.drawSettingsTabContent()
-      el(`bind-${action}-add`)?.focus({ preventScroll: true })
+      const next = el(`bind-${action}-add`) ?? el('setting-search')
+      next?.focus({ preventScroll: true })
       void persistBindings(t('Keybind removed'))
     }
   } else if (button.dataset.kbSprint && state.bindingsState) {

@@ -13,6 +13,8 @@ import {
   flushPendingWrites,
   refreshSettingsViewPreservingFocus,
   resetActiveSettingsTab,
+  resetSetting,
+  syncSettingsCounts,
   settingsPage,
 } from './pages/settings'
 import {
@@ -88,7 +90,7 @@ function getTopbarSubtitle(): string {
     case 'System':
       return t('Check your PC for common problems.')
     case 'Settings':
-      return t('Saves automatically. Restart the game to apply changes.')
+      return ''
     case 'Mods':
       return t('Changes apply the next time you play.')
     case 'Saves':
@@ -134,6 +136,7 @@ function updatePaletteTrigger(): void {
   const preset = getPreset(active)
   const resolved = resolveEffectiveTokens(state.config.theme)
   const nameEl = el('palette-trigger-name')
+  if (nameEl || document.querySelector('.theme-chip[data-preset]')) syncSettingsCounts()
   const swatchesEl = el('palette-trigger-swatches')
   if (nameEl) nameEl.textContent = custom ? t('{0} (Custom)', t(preset.name)) : t(preset.name)
   if (swatchesEl) {
@@ -531,6 +534,8 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'notice-open-graphics':
       state.capturingBind = null
+      state.search = ''
+      state.changedOnly = false
       state.settingsTab = 'graphics'
       if (state.tab === 'Settings') drawSettingsTabContent()
       else selectTab('Settings')
@@ -610,7 +615,15 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await refreshBindings(true)
       break
     case 'reset-tab':
-      await resetActiveSettingsTab()
+      await resetActiveSettingsTab({ changeLanguage, changePath })
+      break
+    case 'reset-setting':
+      if (triggerBtn?.dataset.revertKey) await resetSetting(triggerBtn.dataset.revertKey, { changeLanguage, changePath })
+      break
+    case 'changed-filter':
+      state.changedOnly = !state.changedOnly
+      drawSettingsTabContent()
+      el('canvas')?.scrollTo(0, 0)
       break
     case 'refresh-runtimes':
       await refreshRuntimes()
@@ -661,8 +674,11 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'show-saves':
       if (state.pathStates.dataDir.state !== 'ok') {
-        state.settingsTab = 'game'
+        state.search = ''
+        state.changedOnly = false
+        state.settingsTab = 'folders'
         if (state.tab !== 'Settings') selectTab('Settings')
+        else drawSettingsTabContent()
         focusPath('dataDir')
       } else {
         selectTab('Saves')
@@ -1040,6 +1056,7 @@ connectViews({
   updateQuickGraphics,
   updateFactsBar,
   drawSettingsTabContent,
+  syncSettingsCounts,
   refreshSettingsViewPreservingFocus,
 })
 

@@ -59,7 +59,7 @@ function detecting(tab, saved) {
       return key === 'frame_generator' ? (disabled ? 'generator-disabled' : 'generator-enabled') : ''
     },
     icons: {}, friendlyDescriptions: {}, esc: String, tx: String, isTitleModified: () => true,
-    displayChoice: app.settingValue, renderResolutionSelectHtml: () => '', renderUpscalerModeSelectHtml: () => '',
+    percentageKeys: new Set(), displayChoice: app.settingValue, renderResolutionSelectHtml: () => '', renderUpscalerModeSelectHtml: () => '',
     renderXessBannerOnPlay: () => '', renderMfgBannerOnPlay: () => '',
   })
   if (tab === 'Play') app.updateQuickGraphics()

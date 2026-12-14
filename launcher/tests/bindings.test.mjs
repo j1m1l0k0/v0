@@ -30,7 +30,7 @@ function fixture() {
     tab: 'Settings', settingsTab: 'keybinds', savingCount: 0, structuredClone, t: String,
     process: { active: true }, stopping: false, telemetry: {}, setNotice() {}, updateChrome() {}, refreshSettings() {},
     el: id => id === 'kb-toolbar-path' ? toolbar : null,
-    window: { clearTimeout() {} }, updateSyncPill() {}, flashSaved() {}, drawSettingsTabContent() {},
+    window: { clearTimeout() {} }, updateSyncPill() {}, flashSaved() {}, drawSettingsTabContent() {}, syncSettingsCounts() {},
     saveConfig() { saved.push(paths.bindings) }, reportSaveFailure(error) { state.failure = error },
     invoke(command, { bindingsPath, gameDir, dataDir, expected }) {
       calls.push([command, bindingsPath, gameDir, dataDir, structuredClone(expected)])
