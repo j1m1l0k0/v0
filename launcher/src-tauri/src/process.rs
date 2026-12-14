@@ -1264,6 +1264,8 @@ impl Runner {
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
+        let launcher = crate::shortcut::launcher_path(&app)?;
+        let installation = crate::instance::lock_install_pair(&root, &launcher)?;
         let mut config = config;
         let vendor = crate::hardware::detect().vendor_id;
         let nvidia = configure_for_vendor(&mut config, kind, vendor)?;
@@ -1302,6 +1304,8 @@ impl Runner {
         let runner = self.clone();
         output.message(format!("Starting {}", kind.label()));
         thread::spawn(move || {
+            // Keep both installation locks through child exit and diagnostics.
+            let _installation = installation;
             output.note(format!(
                 "{} • {}",
                 kind.label(),

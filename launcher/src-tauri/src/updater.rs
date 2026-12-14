@@ -585,6 +585,9 @@ impl UpdateTarget<'_> {
             self.root()? == original_root,
             "Could not determine VODKA install directory"
         );
+        // A different user's portable launcher can share either directory.
+        // Hold both locks through replacement, restart and any rollback.
+        let _installation = crate::instance::lock_install_pair(original_root, self.current)?;
         install::apply(package, original_root, Some(self.current), |_| {
             // The journal replaces this exact executable too. Relaunch it so
             // portable paths and renamed launchers retain their .old cleanup.
@@ -793,6 +796,33 @@ mod tests {
         assert!(target.root().is_err());
         assert_eq!(fs::read(&current).unwrap(), b"launcher");
         assert!(!base.join("vodka-launcher.exe").exists());
+    }
+
+    #[test]
+    fn shared_install_cannot_be_replaced_while_either_directory_is_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let current = base.join("launcher.exe");
+        let runtime = base.join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        let core = runtime.join("vodka.exe");
+        fs::write(&current, b"launcher").unwrap();
+        fs::write(&core, b"core").unwrap();
+        let target = UpdateTarget { base, current: &current, selected: &core, rollback: false };
+        let root = target.root().unwrap();
+        for busy in [base, runtime.as_path()] {
+            let _playing = crate::instance::lock_install(busy).unwrap();
+            let error = target.apply(&root, update_package(), |_| panic!("restarted")).unwrap_err();
+            assert!(error.to_string().contains("already in use"));
+            assert_eq!(fs::read(&current).unwrap(), b"launcher");
+            assert_eq!(fs::read(&core).unwrap(), b"core");
+        }
+        target.apply(&root, update_package(), |_| {
+            assert!(crate::instance::lock_install(base).is_err());
+            assert!(crate::instance::lock_install(&runtime).is_err());
+            Ok(())
+        }).unwrap();
+        assert!(crate::instance::lock_install(&runtime).is_ok());
     }
 
     #[test]

@@ -21,6 +21,7 @@ enum Phase {
 pub struct Session {
     phase: Phase,
     pending: Option<Value>,
+    in_flight: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -29,6 +30,7 @@ enum Action {
     Focus,
     Play,
     Busy,
+    WrongInstallation,
     Exit,
     None,
 }
@@ -52,10 +54,11 @@ impl Session {
     }
 
     fn observe(&mut self, status: Value) -> Action {
+        let finished = status["active"] == false;
+        self.in_flight = !finished;
         if !matches!(self.phase, Phase::Hidden | Phase::Opening) {
             return Action::None;
         }
-        let finished = status["active"] == false;
         let failed = status["failed"] == true;
         // Keep the complete process-status, including startupError and any
         // future diagnostics, for exactly one bootstrap of the normal UI.
@@ -71,12 +74,24 @@ impl Session {
             Action::Exit
         }
     }
+
+    // Serialize the decision with observe(): a terminal event during a failed
+    // open must neither strand the owner nor release it before the child exits.
+    fn keep_hidden_after_error(&mut self) -> bool {
+        if self.in_flight {
+            self.phase = Phase::Hidden;
+            true
+        } else {
+            self.phase = Phase::Exiting;
+            false
+        }
+    }
 }
 
 fn preflight_error(message: String) -> Value {
     json!({
         "kind": "play", "active": false, "message": message,
-        "failed": true, "cancelled": false, "startupError": null, "done": null, "total": null
+        "failed": true, "cancelled": false, "startupError": null, "crash": null, "done": null, "total": null
     })
 }
 
@@ -105,9 +120,23 @@ fn act(app: &AppHandle, action: Action) {
         }
         Action::Open => {
             if let Err(error) = crate::window_state::open(app) {
-                crate::startup_failure(app, error);
+                let keep_hidden = app
+                    .state::<Launcher>()
+                    .session
+                    .lock()
+                    .unwrap()
+                    .keep_hidden_after_error();
+                if keep_hidden {
+                    Some(format!(
+                        "VODKA could not open the launcher window. The game is still running.\n\n{error:#}"
+                    ))
+                } else {
+                    crate::startup_failure(app, error);
+                    None
+                }
+            } else {
+                None
             }
-            None
         }
         Action::Focus => {
             focus(app);
@@ -117,6 +146,10 @@ fn act(app: &AppHandle, action: Action) {
         Action::Busy => {
             Some("VODKA is already running or starting. Wait for it to finish.".to_owned())
         }
+        Action::WrongInstallation => Some(
+            "Another VODKA installation is already open. Close it before using this shortcut."
+                .into(),
+        ),
         Action::None => None,
     };
     if let Some(message) = refusal {
@@ -130,7 +163,11 @@ fn act(app: &AppHandle, action: Action) {
     }
 }
 
-pub fn forward(app: &AppHandle, play: bool) {
+pub fn forward(app: &AppHandle, play: bool, same_installation: bool) {
+    if play && !same_installation {
+        act(app, Action::WrongInstallation);
+        return;
+    }
     let state = app.state::<Launcher>();
     let action = state.session.lock().unwrap().request(play);
     act(app, action);
@@ -144,7 +181,11 @@ pub fn start(app: &AppHandle, play: bool) -> anyhow::Result<()> {
     }
 
     let session = state.session.clone();
-    session.lock().unwrap().phase = Phase::Hidden;
+    {
+        let mut session = session.lock().unwrap();
+        session.phase = Phase::Hidden;
+        session.in_flight = true;
+    }
     let handle = app.clone();
     // Register before preflight. Child spawn and diagnostics run asynchronously.
     let listener = app.listen("process-status", move |event| {
@@ -223,7 +264,7 @@ mod tests {
     fn double_play_is_refused_and_plain_open_keeps_owner_alive() {
         let mut session = Session {
             phase: Phase::Hidden,
-            pending: None,
+            ..Session::default()
         };
         assert_eq!(session.request(true), Action::Busy);
         let running = json!({"active": true, "message": "Game running"});
@@ -243,6 +284,29 @@ mod tests {
             Action::Exit
         );
         assert_eq!(session.request(true), Action::Busy);
+    }
+
+    #[test]
+    fn failed_forwarded_open_keeps_the_owner_until_the_terminal_event() {
+        let mut session = Session {
+            phase: Phase::Hidden,
+            ..Session::default()
+        };
+        let running = json!({"active":true, "message":"Game running"});
+        session.observe(running.clone());
+        assert_eq!(session.request(false), Action::Open);
+        assert!(session.keep_hidden_after_error());
+        assert_eq!(session.pending, Some(running));
+        assert_eq!(session.request(true), Action::Busy);
+        assert_eq!(
+            session.observe(json!({"active":false,"failed":false})),
+            Action::Exit
+        );
+        // The opposite ordering: terminal status arrived while opening.
+        session.phase = Phase::Opening;
+        session.observe(json!({"active":false,"failed":true}));
+        assert!(!session.keep_hidden_after_error());
+        assert_eq!(session.phase, Phase::Exiting);
     }
 
     #[test]

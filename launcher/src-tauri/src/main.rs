@@ -410,6 +410,7 @@ fn runtime_operation(
         "Stop the current LARP operation before installing runtimes"
     );
     let root = process::runtime_dir(exe)?;
+    let _installation = instance::lock_install(&root)?;
     action(&root)?;
     Ok(runtimes::list(Some(&root)))
 }

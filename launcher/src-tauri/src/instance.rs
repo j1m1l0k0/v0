@@ -21,6 +21,52 @@ struct Owner {
     dir: PathBuf,
 }
 
+/// A stable file beside the core coordinates different users and sessions,
+/// even across executable replacement. Never unlink this file on release:
+/// another process may already have the old file open. A read-only install
+/// can use a pre-created readable lock. Without one we refuse the operation
+/// instead of silently reducing protection to the per-user instance lock.
+pub fn lock_install(root: &Path) -> Result<File> {
+    let path = root.join(".vodka-install.lock");
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        options.share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0);
+    }
+    let lock = options.open(&path).or_else(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            options.write(true).create(true).truncate(false).open(&path)
+        } else {
+            Err(error)
+        }
+    }).with_context(|| format!(
+        "Cannot open the installation lock at {}. Use a writable folder or have its owner create a readable .vodka-install.lock file.", path.display()
+    ))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => bail!(
+            "This VODKA installation is already in use. Close the other game or wait for the update to finish."
+        ),
+        Err(TryLockError::Error(error)) => Err(error).context("Locking the VODKA installation"),
+    }
+}
+
+// The updater can also replace a separate launcher. Never wait on the second
+// lock: a competing operation with the roots reversed must be able to fail.
+pub fn lock_install_pair(root: &Path, launcher: &Path) -> Result<(File, Option<File>)> {
+    let runtime = lock_install(root)?;
+    let folder = launcher.parent().context("Missing launcher folder")?;
+    let separate = if same_file::is_same_file(root, folder)? {
+        None
+    } else {
+        Some(lock_install(folder)?)
+    };
+    Ok((runtime, separate))
+}
+
 fn lock_file(path: &Path) -> Result<File> {
     Ok(File::options()
         .read(true)
@@ -53,7 +99,7 @@ fn reservation(dir: &Path) -> Result<Option<String>> {
         Err(e) => Err(e.into()),
         // Older rollback targets do not know about reservations. Also recover
         // automatically if a replacement crashes before entering setup.
-        Ok(meta) if meta.modified()?.elapsed().unwrap_or_default() < TIMEOUT => {
+        Ok(meta) if meta.modified()?.elapsed().is_ok_and(|age| age < TIMEOUT) => {
             Ok(Some(fs::read_to_string(path)?))
         }
         Ok(_) => Ok(None),
@@ -74,9 +120,23 @@ fn register(
     let gate = lock_file(&dir.join("registration.lock"))?;
     wait_for(&gate)?;
     let pending = reservation(dir)?;
-    ensure!(pending.as_deref() == restart, "{RESERVED}");
+    // A clock correction can move the marker into the future. An expired
+    // reservation has no priority, but its matching child can still take an
+    // otherwise vacant lock. Never forward a stale restart to another owner.
+    let delayed = restart.is_some() && pending.is_none();
+    if delayed {
+        ensure!(
+            fs::read_to_string(dir.join("restart")).ok().as_deref() == restart,
+            "{RESERVED}"
+        );
+    } else {
+        ensure!(pending.as_deref() == restart, "{RESERVED}");
+    }
     let lock = lock_file(&dir.join("owner.lock"))?;
-    let owner = if restart.is_some() {
+    let owner = if delayed {
+        lock.try_lock().context(RESERVED)?;
+        true
+    } else if restart.is_some() {
         // The old process still owns the plugin until Tauri's exit cleanup.
         // Registering before that would forward the restart back to itself.
         wait_for(&lock)?;
@@ -95,13 +155,24 @@ fn register(
         owner,
         "VODKA is already running. Open its existing window to continue."
     );
-    if pending.is_some() {
+    if restart.is_some() {
         fs::remove_file(dir.join("restart"))?;
     }
     Ok(Owner {
         _lock: lock,
         dir: dir.to_owned(),
     })
+}
+
+fn same_installation(owner: &Path, executable: &str, cwd: &str) -> bool {
+    let invoked = Path::new(cwd).join(executable);
+    // A hard-linked executable can live beside different portable configs.
+    // Compare both the executable and its containing directory.
+    invoked.is_absolute()
+        && owner.parent().zip(invoked.parent()).is_some_and(|(a, b)| {
+            same_file::is_same_file(a, b).unwrap_or(false)
+                && same_file::is_same_file(owner, &invoked).unwrap_or(false)
+        })
 }
 
 pub fn enter(app: &AppHandle) -> Result<()> {
@@ -114,11 +185,18 @@ pub fn enter(app: &AppHandle) -> Result<()> {
         .and_then(|s| s.to_str())
         .and_then(|s| s.strip_prefix(RESTART));
     let owner = register(&dir, restart, || {
-        app.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+        app.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             let app = app.clone();
             let play = args.get(1).is_some_and(|a| a == quick_play::ARG);
             // Return promptly from WM_COPYDATA, even when a webview is needed.
-            async_runtime::spawn_blocking(move || quick_play::forward(&app, play));
+            async_runtime::spawn_blocking(move || {
+                let same = !play
+                    || args.first().is_some_and(|exe| {
+                        crate::shortcut::launcher_path(&app)
+                            .is_ok_and(|owner| same_installation(&owner, exe, &cwd))
+                    });
+                quick_play::forward(&app, play, same);
+            });
         }))?;
         Ok(())
     })?;
@@ -159,6 +237,70 @@ pub fn restart(app: &AppHandle, exe: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn shared_installation_is_exclusive_across_distinct_user_directories() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let _owner_a = register(a.path(), None, || Ok(())).unwrap();
+        let _owner_b = register(b.path(), None, || Ok(())).unwrap();
+        let install = tempfile::tempdir().unwrap();
+        let exe = install.path().join("launcher.exe");
+        let playing = lock_install_pair(install.path(), &exe).unwrap();
+        assert!(lock_install(install.path()).is_err());
+        assert!(lock_install_pair(b.path(), &exe).is_err());
+        assert!(lock_install(b.path()).is_ok());
+        drop(playing);
+        assert!(lock_install_pair(install.path(), &exe).is_ok());
+        assert!(lock_install(&install.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn forwarded_identity_resolves_the_callers_directory_and_rejects_other_installs() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let file = "vodka-launcher.exe";
+        let owner = a.path().join(file);
+        let other = b.path().join(file);
+        fs::write(&owner, b"launcher").unwrap();
+        fs::hard_link(&owner, &other).unwrap();
+        let here = a.path().to_str().unwrap();
+        let there = b.path().to_str().unwrap();
+        assert!(same_installation(&owner, file, here));
+        assert!(same_installation(&owner, owner.to_str().unwrap(), there));
+        assert!(!same_installation(&owner, file, there));
+        assert!(!same_installation(&owner, other.to_str().unwrap(), here));
+        assert!(!same_installation(&owner, file, ""));
+    }
+
+    #[test]
+    fn future_and_stale_tickets_never_block_an_ordinary_start_or_steal_a_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let now = SystemTime::now();
+        for stamp in [
+            now + Duration::from_secs(3600),
+            now - Duration::from_secs(3600),
+        ] {
+            let marker = path.join("restart");
+            fs::write(&marker, "matching").unwrap();
+            File::options()
+                .write(true)
+                .open(&marker)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+            assert_eq!(reservation(path).unwrap(), None);
+            let ordinary = register(path, None, || Ok(())).unwrap();
+            assert!(
+                register(path, Some("matching"), || panic!("forwarded stale restart")).is_err()
+            );
+            drop(ordinary);
+            assert!(register(path, Some("wrong"), || panic!("invalid ticket")).is_err());
+            let _replacement = register(path, Some("matching"), || Ok(())).unwrap();
+            assert!(!marker.exists());
+        }
+    }
 
     #[test]
     fn simultaneous_invocations_elect_one_owner_even_without_a_bus() {
