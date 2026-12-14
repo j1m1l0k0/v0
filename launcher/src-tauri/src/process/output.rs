@@ -35,6 +35,7 @@ pub(super) fn read_lines(stream: impl Read, source: &'static str, output: mpsc::
 }
 
 pub(crate) struct Output {
+    pub(super) installation: crate::instance::Installation,
     pub(super) app: AppHandle,
     pub(super) log: File,
     pub(super) status: Status,

@@ -58,10 +58,13 @@ pub(crate) struct RunningChild {
     pub(crate) child: std::process::Child,
 }
 impl RunningChild {
-    pub(crate) fn spawn(cmd: &mut Command) -> Result<Self> {
+    pub(crate) fn spawn(
+        cmd: Command,
+        installation: &mut crate::instance::Installation,
+    ) -> Result<Self> {
         use anyhow::Context;
         Ok(Self {
-            child: cmd.spawn().context("Starting vodka.exe")?,
+            child: installation.spawn(cmd).context("Starting vodka.exe")?,
         })
     }
     pub(crate) fn poll(&mut self, cancel: bool) -> Result<Option<std::process::ExitStatus>> {

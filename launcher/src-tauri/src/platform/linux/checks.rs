@@ -106,5 +106,6 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
     ensure!(i.core.parent() == Some(root), "Invalid runtime folder");
     let mut resolved = config.clone();
     resolved.paths.shader_replace = i.shaders;
+    let _installation = crate::instance::lock_setup(id, root, &resolved)?;
     shaders::clean_shaders(&resolved, root)
 }

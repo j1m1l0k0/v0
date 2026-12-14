@@ -288,3 +288,37 @@ fn host_signal_and_exit_do_not_claim_guest_crashes() {
         assert!(crash.is_none());
     }
 }
+
+#[test]
+fn setup_guards_both_installations_and_rejects_untrusted_fixes() {
+    isolated(fake_package, |base| {
+        let root = base.join("install");
+        let other = base.join("other");
+        let mut c = Config::initial(base);
+        let pack = other.join("shader-replace");
+        fs::create_dir_all(&pack).unwrap();
+        let marker = pack.join(".shader-pack-version");
+        fs::write(&marker, b"keep").unwrap();
+        c.paths.shader_replace = pack;
+        let clean = || crate::pcsetup::apply("shaders", &c, &root);
+        for target in [&root, &other] {
+            let _other = crate::instance::lock_install(target).unwrap();
+            assert!(clean().unwrap_err().to_string().contains("already in use"));
+            assert_eq!(fs::read(&marker).unwrap(), b"keep");
+        }
+        clean().unwrap();
+        assert!(!marker.exists());
+        fs::write(&marker, b"keep").unwrap();
+        fs::remove_file(&c.paths.larp_exe).unwrap();
+        assert!(clean().is_err());
+        assert_eq!(fs::read(&marker).unwrap(), b"keep");
+        for id in ["nvprofile", "gpupref"] {
+            assert!(
+                crate::pcsetup::apply(id, &c, &root)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Unsupported")
+            );
+        }
+    });
+}

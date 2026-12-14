@@ -248,6 +248,7 @@ pub(crate) fn install_compiler(consent: bool) -> Result<String> {
     );
     let env = Environment::capture();
     let install = Install::resolve(&env, Path::new(""))?;
+    let _installation = crate::instance::lock_install(install.core.parent().context("Missing installation")?)?;
     checked(install.script(&env, "setup.sh").arg("--install-compiler"))
 }
 

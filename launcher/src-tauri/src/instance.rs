@@ -21,11 +21,22 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 // so a new operation never mistakes an unrelated fork for a running owner.
 // A process crash still relies on the kernel closing the last descriptor.
 #[derive(Debug)]
-pub(crate) struct Held(File);
+pub(crate) struct Held {
+    file: File,
+    unlock_on_drop: bool,
+}
+
+impl Held {
+    fn new(file: File) -> Self {
+        Self { file, unlock_on_drop: true }
+    }
+}
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        if self.unlock_on_drop {
+            let _ = self.file.unlock();
+        }
     }
 }
 
@@ -34,43 +45,44 @@ struct Owner {
     dir: PathBuf,
 }
 
-/// A stable file beside the core coordinates different users and sessions,
-/// even across executable replacement. Never unlink this file on release:
-/// another process may already have the old file open. A read-only install
-/// can use a pre-created readable lock. Without one we refuse the operation
-/// instead of silently reducing protection to the per-user instance lock.
-pub fn lock_install(root: &Path) -> Result<Held> {
-    let path = root.join(".vodka-install.lock");
-    let mut options = crate::platform::instance::install_options();
-    let lock = options.open(&path).or_else(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            options.write(true).create(true).truncate(false).open(&path)
-        } else {
-            Err(error)
-        }
-    }).with_context(|| format!(
-        "Cannot open the installation lock at {}. Use a writable folder or have its owner create a readable .vodka-install.lock file.", path.display()
-    ))?;
-    match lock.try_lock() {
-        Ok(()) => Ok(Held(lock)),
-        Err(TryLockError::WouldBlock) => bail!(
-            "This VODKA installation is already in use. Close the other game or wait for the update to finish."
-        ),
-        Err(TryLockError::Error(error)) => Err(error).context("Locking the VODKA installation"),
-    }
+mod forward;
+mod lease;
+pub use lease::{Installation, lock_install, lock_install_pair};
+
+pub fn lock_runner(app: &AppHandle, root: &Path, launcher: &Path) -> Result<Installation> {
+    lock_install_pair(root, launcher)?.for_runner(&app.state::<Owner>().dir)
 }
 
-// The updater can also replace a separate launcher. Never wait on the second
-// lock: a competing operation with the roots reversed must be able to fail.
-pub fn lock_install_pair(root: &Path, launcher: &Path) -> Result<(Held, Option<Held>)> {
-    let runtime = lock_install(root)?;
-    let folder = launcher.parent().context("Missing launcher folder")?;
-    let separate = if same_file::is_same_file(root, folder)? {
-        None
-    } else {
-        Some(lock_install(folder)?)
-    };
-    Ok((runtime, separate))
+// A background driver check is optional. It must never queue behind a game
+// or an update, or run the executable while another user is replacing it.
+#[cfg(any(windows, test))]
+pub fn probe<T>(root: &Path, check: impl FnOnce() -> Option<T>) -> Option<T> {
+    let _guard = lock_install(root).ok()?;
+    check()
+}
+
+pub fn lock_setup(id: &str, root: &Path, config: &crate::Config) -> Result<Option<Installation>> {
+    if !matches!(id, "nvprofile" | "gpupref" | "shaders") {
+        return Ok(None);
+    }
+    // An update can temporarily remove the executable. In that case the
+    // ordinary runtime lookup falls back to the settings folder.
+    let exe = &config.paths.larp_exe;
+    let selected = exe
+        .parent()
+        .filter(|p| p.is_absolute() && p.join(lease::LOCK).is_file())
+        .unwrap_or(root);
+    let shaders = &config.paths.shader_replace;
+    // An explicit override may point at another installation's bundled pack.
+    let target = shaders.parent().filter(|p| {
+        id == "shaders"
+            && p.is_absolute()
+            && p.is_dir()
+            && shaders
+                .file_name()
+                .is_some_and(|s| s.eq_ignore_ascii_case("shader-replace"))
+    });
+    lease::lock_roots(selected, target.unwrap_or(root)).map(Some)
 }
 
 fn lock_file(path: &Path) -> Result<File> {
@@ -115,7 +127,7 @@ fn reservation(dir: &Path) -> Result<Option<String>> {
 fn register(
     dir: &Path,
     restart: Option<&str>,
-    plugin: impl FnOnce() -> Result<()>,
+    plugin: impl FnOnce(bool) -> Result<()>,
 ) -> Result<Owner> {
     fs::create_dir_all(dir)?;
     // Serialize registration, including simultaneous first launches. The
@@ -154,9 +166,14 @@ fn register(
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
     };
+    // An orphaned child can still own this user's session after the launcher
+    // has crashed. Check only on election so a live owner can still receive IPC.
+    if owner {
+        drop(lease::user_session(dir)?);
+    }
     // A secondary exits inside the plugin after forwarding. If transport is
     // unavailable it can return instead, but may never become a second owner.
-    plugin()?;
+    plugin(owner)?;
     ensure!(
         owner,
         "VODKA is already running. Open its existing window to continue."
@@ -165,20 +182,9 @@ fn register(
         fs::remove_file(dir.join("restart"))?;
     }
     Ok(Owner {
-        _lock: Held(lock),
+        _lock: Held::new(lock),
         dir: dir.to_owned(),
     })
-}
-
-fn same_installation(owner: &Path, executable: &str, cwd: &str) -> bool {
-    let invoked = Path::new(cwd).join(executable);
-    // A hard-linked executable can live beside different portable configs.
-    // Compare both the executable and its containing directory.
-    invoked.is_absolute()
-        && owner.parent().zip(invoked.parent()).is_some_and(|(a, b)| {
-            same_file::is_same_file(a, b).unwrap_or(false)
-                && same_file::is_same_file(owner, &invoked).unwrap_or(false)
-        })
 }
 
 pub fn enter(app: &AppHandle) -> Result<()> {
@@ -190,20 +196,24 @@ pub fn enter(app: &AppHandle) -> Result<()> {
         .as_deref()
         .and_then(|s| s.to_str())
         .and_then(|s| s.strip_prefix(RESTART));
-    let owner = register(&dir, restart, || {
-        app.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
-            let app = app.clone();
-            let play = args.get(1).is_some_and(|a| a == quick_play::ARG);
-            // Return promptly from WM_COPYDATA, even when a webview is needed.
-            async_runtime::spawn_blocking(move || {
-                let same = !play
-                    || args.first().is_some_and(|exe| {
-                        crate::shortcut::launcher_path(&app)
-                            .is_ok_and(|owner| same_installation(&owner, exe, &cwd))
-                    });
-                quick_play::forward(&app, play, same);
-            });
-        }))?;
+    let identity = forward::Identity::current(&crate::shortcut::launcher_path(app)?)?;
+    let owner = register(&dir, restart, |primary| {
+        // Keep the sender's payload live until the plugin finishes forwarding.
+        let _payload = if !primary && arg.as_deref() == Some(quick_play::ARG.as_ref()) {
+            Some(identity.publish(&dir)?)
+        } else {
+            None
+        };
+        let ipc = dir.clone();
+        app.plugin(tauri_plugin_single_instance::init(
+            move |app, args, _cwd| {
+                let app = app.clone();
+                let play = args.get(1).is_some_and(|a| a == quick_play::ARG);
+                // Capture the request synchronously, before the sender exits.
+                let same = !play || identity.accepts(&ipc);
+                async_runtime::spawn_blocking(move || quick_play::forward(&app, play, same));
+            },
+        ))?;
         Ok(())
     })?;
     app.manage(owner);
@@ -244,17 +254,101 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
 
+    #[test]
+    fn automatic_probe_skips_busy_install_and_holds_lock_for_the_whole_command() {
+        let install = tempfile::tempdir().unwrap();
+        let root = install.path();
+        let updating = lock_install(root).unwrap();
+        assert_eq!(
+            probe(root, || panic!("ran probe during replacement")),
+            None::<()>
+        );
+        drop(updating);
+        assert_eq!(
+            probe(root, || {
+                assert!(lock_install(root).is_err());
+                Some(2)
+            }),
+            Some(2)
+        );
+        assert!(lock_install(root).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_fixes_refuse_replacement_even_with_a_missing_runner_or_external_pack() {
+        let install = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let root = install.path();
+        let mut config = crate::Config::default();
+        // The updater has already moved the old executable aside. A missing
+        // fixture also makes it impossible for this test to invoke elevation.
+        config.paths.larp_exe = root.join("vodka.exe");
+        let pack = other.path().join("shader-replace");
+        fs::create_dir(&pack).unwrap();
+        let marker = pack.join(".shader-pack-version");
+        fs::write(&marker, b"keep").unwrap();
+        config.paths.shader_replace = pack;
+        let updating = lock_install(root).unwrap();
+        for id in ["nvprofile", "gpupref", "shaders"] {
+            let error = crate::pcsetup::apply(id, &config, other.path()).unwrap_err();
+            assert!(error.to_string().contains("already in use"), "{error:#}");
+        }
+        assert_eq!(fs::read(&marker).unwrap(), b"keep");
+        drop(updating);
+        let other_update = lock_install(other.path()).unwrap();
+        let error = crate::pcsetup::apply("shaders", &config, root).unwrap_err();
+        assert!(error.to_string().contains("already in use"), "{error:#}");
+        assert_eq!(fs::read(&marker).unwrap(), b"keep");
+        drop(other_update);
+        crate::pcsetup::apply("shaders", &config, root).unwrap();
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn orphaned_session_prevents_election_but_a_live_launcher_can_still_be_contacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let primary = register(root, None, |owner| {
+            assert!(owner);
+            Ok(())
+        })
+        .unwrap();
+        let game = lease::user_session(root).unwrap();
+        let mut forwarded = false;
+        assert!(
+            register(root, None, |owner| {
+                assert!(!owner);
+                forwarded = true;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(forwarded);
+        drop(primary);
+        let result = register(root, None, |_| panic!("re-elected before child exit"));
+        assert!(result.err().unwrap().to_string().contains("already in use"));
+        drop(game);
+        assert!(
+            register(root, None, |owner| {
+                assert!(owner);
+                Ok(())
+            })
+            .is_ok()
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn unrelated_fork_cannot_extend_owner_or_installation_locks() {
         let dir = tempfile::tempdir().unwrap();
-        let owner = register(dir.path(), None, || Ok(())).unwrap();
+        let owner = register(dir.path(), None, |_| Ok(())).unwrap();
         let installation = lock_install(dir.path()).unwrap();
         // Duplicate the open file descriptions just as a concurrent fork does.
-        let _owner_copy = owner._lock.0.try_clone().unwrap();
-        let _install_copy = installation.0.try_clone().unwrap();
+        let _owner_copy = owner._lock.file.try_clone().unwrap();
+        let _install_copy = installation.file.try_clone().unwrap();
         drop((owner, installation));
-        let _next = register(dir.path(), None, || Ok(())).unwrap();
+        let _next = register(dir.path(), None, |_| Ok(())).unwrap();
         let _next_install = lock_install(dir.path()).unwrap();
     }
 
@@ -262,8 +356,8 @@ mod tests {
     fn shared_installation_is_exclusive_across_distinct_user_directories() {
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();
-        let _owner_a = register(a.path(), None, || Ok(())).unwrap();
-        let _owner_b = register(b.path(), None, || Ok(())).unwrap();
+        let _owner_a = register(a.path(), None, |_| Ok(())).unwrap();
+        let _owner_b = register(b.path(), None, |_| Ok(())).unwrap();
         let install = tempfile::tempdir().unwrap();
         let exe = install.path().join("launcher.exe");
         let playing = lock_install_pair(install.path(), &exe).unwrap();
@@ -279,7 +373,7 @@ mod tests {
     fn a_second_process_with_its_own_owner_cannot_enter_a_shared_read_only_install() {
         const SHARED: &str = "VODKA_TEST_SHARED_INSTALL";
         let user = tempfile::tempdir().unwrap();
-        let _owner = register(user.path(), None, || Ok(())).unwrap();
+        let _owner = register(user.path(), None, |_| Ok(())).unwrap();
         if let Some(path) = std::env::var_os(SHARED) {
             let error = lock_install(Path::new(&path)).unwrap_err();
             assert!(error.to_string().contains("already in use"));
@@ -304,24 +398,6 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_identity_resolves_the_callers_directory_and_rejects_other_installs() {
-        let a = tempfile::tempdir().unwrap();
-        let b = tempfile::tempdir().unwrap();
-        let file = "vodka-launcher.exe";
-        let owner = a.path().join(file);
-        let other = b.path().join(file);
-        fs::write(&owner, b"launcher").unwrap();
-        fs::hard_link(&owner, &other).unwrap();
-        let here = a.path().to_str().unwrap();
-        let there = b.path().to_str().unwrap();
-        assert!(same_installation(&owner, file, here));
-        assert!(same_installation(&owner, owner.to_str().unwrap(), there));
-        assert!(!same_installation(&owner, file, there));
-        assert!(!same_installation(&owner, other.to_str().unwrap(), here));
-        assert!(!same_installation(&owner, file, ""));
-    }
-
-    #[test]
     fn future_and_stale_tickets_never_block_an_ordinary_start_or_steal_a_lock() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
@@ -339,13 +415,16 @@ mod tests {
                 .set_modified(stamp)
                 .unwrap();
             assert_eq!(reservation(path).unwrap(), None);
-            let ordinary = register(path, None, || Ok(())).unwrap();
+            let ordinary = register(path, None, |_| Ok(())).unwrap();
             assert!(
-                register(path, Some("matching"), || panic!("forwarded stale restart")).is_err()
+                register(path, Some("matching"), |_| panic!(
+                    "forwarded stale restart"
+                ))
+                .is_err()
             );
             drop(ordinary);
-            assert!(register(path, Some("wrong"), || panic!("invalid ticket")).is_err());
-            let _replacement = register(path, Some("matching"), || Ok(())).unwrap();
+            assert!(register(path, Some("wrong"), |_| panic!("invalid ticket")).is_err());
+            let _replacement = register(path, Some("matching"), |_| Ok(())).unwrap();
             assert!(!marker.exists());
         }
     }
@@ -361,7 +440,7 @@ mod tests {
                     let path = dir.path();
                     scope.spawn(move || {
                         barrier.wait();
-                        register(path, None, || Ok(()))
+                        register(path, None, |_| Ok(()))
                     })
                 })
                 .collect();
@@ -372,7 +451,7 @@ mod tests {
         });
         assert_eq!(owners.len(), 1);
         drop(owners);
-        assert!(register(dir.path(), None, || Ok(())).is_ok());
+        assert!(register(dir.path(), None, |_| Ok(())).is_ok());
     }
 
     #[test]
@@ -382,7 +461,7 @@ mod tests {
         const CHILD_DIR: &str = "VODKA_TEST_INSTANCE_DIRECTORY";
         if let Some(path) = std::env::var_os(CHILD_DIR) {
             let mut forwarded = false;
-            let result = register(Path::new(&path), None, || {
+            let result = register(Path::new(&path), None, |_| {
                 forwarded = true;
                 Ok(())
             });
@@ -390,7 +469,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let _owner = register(dir.path(), None, || Ok(())).unwrap();
+        let _owner = register(dir.path(), None, |_| Ok(())).unwrap();
         let mut workers: Vec<_> = (0..3)
             .map(|_| {
                 process::command(std::env::current_exe().unwrap())
@@ -413,7 +492,7 @@ mod tests {
     fn restart_has_priority_across_the_exit_gap_and_failed_spawn_releases_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
-        let old = register(path, None, || Ok(())).unwrap();
+        let old = register(path, None, |_| Ok(())).unwrap();
         assert!(reserve(path, |_| bail!("spawn failed")).is_err());
         assert_eq!(reservation(path).unwrap(), None);
         let mut ticket = String::new();
@@ -422,15 +501,15 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(register(path, None, || panic!("forwarded during restart")).is_err());
+        assert!(register(path, None, |_| panic!("forwarded during restart")).is_err());
         drop(old);
-        assert!(register(path, None, || panic!("stole restart")).is_err());
-        assert!(register(path, Some("wrong"), || panic!("wrong ticket")).is_err());
-        let _new = register(path, Some(&ticket), || Ok(())).unwrap();
+        assert!(register(path, None, |_| panic!("stole restart")).is_err());
+        assert!(register(path, Some("wrong"), |_| panic!("wrong ticket")).is_err());
+        let _new = register(path, Some(&ticket), |_| Ok(())).unwrap();
         assert_eq!(reservation(path).unwrap(), None);
         let mut forwarded = false;
         assert!(
-            register(path, None, || {
+            register(path, None, |_| {
                 forwarded = true;
                 Ok(())
             })

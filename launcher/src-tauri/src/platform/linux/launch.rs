@@ -6,7 +6,6 @@ use rustix::process::{
 };
 use std::{
     fs,
-    os::unix::process::CommandExt,
     process::{Child, Command, ExitStatus},
     time::{Duration, Instant},
 };
@@ -18,10 +17,12 @@ pub(crate) struct RunningChild {
     killed: bool,
 }
 impl RunningChild {
-    pub(crate) fn spawn(cmd: &mut Command) -> Result<Self> {
-        let mut child = cmd
-            .process_group(0)
-            .spawn()
+    pub(crate) fn spawn(
+        cmd: Command,
+        installation: &mut crate::instance::Installation,
+    ) -> Result<Self> {
+        let mut child = installation
+            .spawn(cmd)
             .context("Starting the Linux runner")?;
         let group = Pid::from_child(&child);
         if child.id() <= 1 || group == getpgrp() || getpgid(Some(group)) != Ok(group) {
@@ -44,51 +45,6 @@ impl RunningChild {
         }
     }
 
-    fn live_descendant(&self) -> Result<bool> {
-        // A signal-0 check would also include our zombie leader. Do not treat
-        // zombies waiting for an external reaper as running processes.
-        for entry in fs::read_dir("/proc")? {
-            let entry = entry?;
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|s| s.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            if pid == self.child.id() {
-                continue;
-            }
-            // A process name may include ')' or arbitrary non-UTF8 bytes.
-            let stat = match fs::read(entry.path().join("stat")) {
-                Ok(bytes) => bytes,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    // Restricted procfs. A group member we cannot inspect is not proof of completion.
-                    if pid > 1
-                        && Pid::from_raw(pid as i32)
-                            .is_some_and(|p| getpgid(Some(p)) == Ok(self.group))
-                    {
-                        return Err(e.into());
-                    }
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-            };
-            let fields = stat
-                .rsplit(|b| *b == b')')
-                .next()
-                .context("Invalid process status")?;
-            let mut fields = std::str::from_utf8(fields)?.split_whitespace();
-            let state = fields.next();
-            let group = fields.nth(1).and_then(|s| s.parse::<u32>().ok());
-            if group == Some(self.child.id()) && !matches!(state, Some("Z" | "X")) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     pub(crate) fn poll(&mut self, cancel: bool) -> Result<Option<ExitStatus>> {
         if cancel && self.stopping.is_none() {
             self.signal(Signal::TERM)?;
@@ -105,11 +61,58 @@ impl RunningChild {
             );
         }
         let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-        if waitid(WaitId::Pid(self.group), options)?.is_none() || self.live_descendant()? {
+        if waitid(WaitId::Pid(self.group), options)?.is_none() || live_group(self.child.id(), true)?
+        {
             return Ok(None);
         }
         Ok(Some(self.child.wait()?))
     }
+}
+
+pub(super) fn live_group(group_id: u32, skip_leader: bool) -> Result<bool> {
+    // A signal-0 check would also include our zombie leader. Do not treat
+    // zombies waiting for an external reaper as running processes.
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if skip_leader && pid == group_id {
+            continue;
+        }
+        // A process name may include ')' or arbitrary non-UTF8 bytes.
+        let stat = match fs::read(entry.path().join("stat")) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Restricted procfs. A group member we cannot inspect is not proof of completion.
+                if pid > 1
+                    && Pid::from_raw(pid as i32).is_some_and(|p| {
+                        getpgid(Some(p)).is_ok_and(|g| g.as_raw_pid() as u32 == group_id)
+                    })
+                {
+                    return Err(e.into());
+                }
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let fields = stat
+            .rsplit(|b| *b == b')')
+            .next()
+            .context("Invalid process status")?;
+        let mut fields = std::str::from_utf8(fields)?.split_whitespace();
+        let state = fields.next();
+        let group = fields.nth(1).and_then(|s| s.parse::<u32>().ok());
+        if group == Some(group_id) && !matches!(state, Some("Z" | "X")) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[test]
@@ -118,7 +121,9 @@ fn stop_after_leader_exit_escalates_without_touching_another_group() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cmd = Command::new("/bin/bash");
     cmd.current_dir(tmp.path()).args(["-c",r#"(trap '' TERM; echo ready > alive; exec /bin/sleep 30) & while ! test -f alive; do :; done"#]).stdout(Stdio::null());
-    let mut running = RunningChild::spawn(&mut cmd).unwrap();
+    let mut installation =
+        crate::instance::lock_install_pair(tmp.path(), &tmp.path().join("app")).unwrap();
+    let mut running = RunningChild::spawn(cmd, &mut installation).unwrap();
     let mut other = Command::new("/bin/sleep").arg("5").spawn().unwrap();
     let start = Instant::now();
     while !tmp.path().join("alive").exists() {

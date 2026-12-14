@@ -1,3 +1,4 @@
+pub(crate) mod lease;
 pub(crate) mod instance;
 pub(crate) mod shortcut;
 mod desktop;

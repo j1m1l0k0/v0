@@ -119,7 +119,7 @@ impl Runner {
         let ctx = LaunchContext::new(&mut config, kind)?;
         let root = runtime_dir(&config.paths.larp_exe)?;
         let launcher = crate::shortcut::launcher_path(&app)?;
-        let installation = crate::instance::lock_install_pair(&root, &launcher)?;
+        let installation = crate::instance::lock_runner(&app, &root, &launcher)?;
         let vendor = crate::hardware::detect().vendor_id;
         let nvidia = configure_for_vendor(&mut config, kind, vendor)?;
         self.check_cancelled()?;
@@ -136,6 +136,7 @@ impl Runner {
             .append(true)
             .open(logs.join("launcher.log"))?;
         let mut output = Output {
+            installation,
             app,
             log,
             history: self.history.clone(),
@@ -144,7 +145,6 @@ impl Runner {
         let runner = self.clone();
         output.message(format!("Starting {}", kind.label()));
         thread::spawn(move || {
-            let _installation = installation;
             output.note(format!(
                 "{} • {}",
                 kind.label(),
@@ -334,7 +334,7 @@ impl Runner {
 
     fn execute(
         &self,
-        mut command: Command,
+        command: Command,
         output: &mut Output,
         minimize_window: bool,
     ) -> Result<RunReport> {
@@ -343,7 +343,7 @@ impl Runner {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let mut running = crate::platform::RunningChild::spawn(&mut command)?;
+        let mut running = crate::platform::RunningChild::spawn(command, &mut output.installation)?;
         // The Unix wrapper's PID cannot identify a guest crash record.
         let pid = if !crate::platform::WRAPPED {
             running.child.id()
@@ -446,6 +446,7 @@ impl Runner {
                     }
                 };
                 if exit.is_some() {
+                    output.installation.reaped();
                     exited_at = Some(Instant::now());
                 }
             }

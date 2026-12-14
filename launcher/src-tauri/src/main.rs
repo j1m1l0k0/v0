@@ -660,6 +660,11 @@ fn setup_launcher(app: &AppHandle) -> Result<()> {
 }
 
 fn main() {
+    #[cfg(all(target_os = "linux", not(test)))]
+    if platform::lease::monitor_requested() {
+        platform::lease::monitor().expect("Monitoring the runner lease");
+        return;
+    }
     // Keep the release identity in stripped ELF binaries under linker GC.
     #[cfg(target_os = "linux")]
     std::hint::black_box(concat!(

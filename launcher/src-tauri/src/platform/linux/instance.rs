@@ -1,4 +1,4 @@
-use std::{fs::OpenOptions, path::PathBuf};
+use std::path::PathBuf;
 use tauri::Manager;
 
 pub(crate) fn launcher_path(app: &tauri::AppHandle) -> std::io::Result<PathBuf> {
@@ -7,10 +7,4 @@ pub(crate) fn launcher_path(app: &tauri::AppHandle) -> std::io::Result<PathBuf> 
         Some(file) => Ok(PathBuf::from(file)),
         None => std::env::current_exe(),
     }
-}
-
-pub(crate) fn install_options() -> OpenOptions {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    options
 }
