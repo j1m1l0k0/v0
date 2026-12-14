@@ -151,14 +151,14 @@ html[dir="rtl"] :is(
   .kb-pad-tag, .kb-pill-key, [data-kb-bind-esc], .kb-toolbar-path,
   .runtime-folder-tag, .runtimes-dir-text:has(+ [data-action="copy-runtime-dir"]),
   .setup-step.done .step-copy small, .rail-update-ver, .console-output,
-  .live-stat-val, .shader-pct, .shader-counter dd, [id^="progress-pct-"],
+  .shader-pct, .shader-counter dd, [id^="progress-pct-"],
   [data-ui-scale]:not([data-ui-scale="auto"]), [data-seg-key="frame_generation"]:not([data-seg-value="default"])
 ) {
   direction: ltr;
   unicode-bidi: isolate;
 }
 
-html[dir="rtl"] :is(.live-stat-val, .shader-counter dd, .setup-step.done .step-copy small, .kb-toolbar-path) {
+html[dir="rtl"] :is(.shader-counter dd, .setup-step.done .step-copy small, .kb-toolbar-path) {
   text-align: end;
 }
 
@@ -1144,13 +1144,6 @@ html[dir="rtl"] .console-empty {
   text-overflow: ellipsis;
 }
 
-.shader-drawer-right {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex: none;
-}
-
 .shader-pct {
   font-family: var(--font-mono);
   font-size: 13px;
@@ -2051,7 +2044,7 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 }
 
 /* ============================================================================
- * CONSOLE VIEW
+ * LOGS VIEW
  * ============================================================================ */
 
 .console-shell {
@@ -2106,7 +2099,7 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 
 .log-row {
   display: grid;
-  grid-template-columns: 62px 44px minmax(0, 1fr);
+  grid-template-columns: 62px 10ch minmax(0, 1fr);
   gap: 10px;
   padding: 1px 16px;
   white-space: pre-wrap;
@@ -2118,31 +2111,34 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 }
 
 .log-time {
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   user-select: none;
 }
 
 .log-src {
   font-size: 10.5px;
   letter-spacing: 0.05em;
-  text-transform: uppercase;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   user-select: none;
 }
 
-.log-row[data-source="stderr"] .log-src,
-.log-row[data-source="stderr"] .log-msg {
+.log-row[data-level="warn"] .log-msg {
   color: var(--warn);
 }
 
-.log-row[data-source="launcher"] .log-msg {
-  color: var(--fg-muted);
+.log-row[data-level="error"] .log-msg {
+  color: var(--danger);
+}
+
+.log-msg mark {
+  background: var(--accent);
+  color: var(--accent-fg);
 }
 
 .console-empty {
   padding: 36px 20px;
   text-align: center;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   font-family: var(--font-mono);
   font-size: 12px;
 }
@@ -2604,6 +2600,7 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 }
 
 .update-banner-track {
+  position: relative;
   height: 5px;
   width: 100%;
   border-radius: 999px;

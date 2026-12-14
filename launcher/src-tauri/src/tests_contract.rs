@@ -54,6 +54,7 @@ pub(crate) fn isolated(setup: impl FnOnce(&mut Command, &Path), check: impl FnOn
 fn empty_config_has_the_windows_wire_defaults() {
     let defaults = json!({
         "language": "auto",
+        "rememberWindowState": true,
         "theme": {"preset": "ember", "colors": {}},
         "paths": {
             "gameDir": "", "larpExe": "", "dataDir": "", "cacheDir": "",

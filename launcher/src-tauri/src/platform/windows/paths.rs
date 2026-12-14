@@ -115,13 +115,12 @@ pub(crate) fn save_candidates() -> Vec<(PathBuf, String)> {
 }
 
 pub(crate) fn base_dir(
+    launcher: &Path,
     fallback: impl FnOnce() -> anyhow::Result<PathBuf>,
 ) -> anyhow::Result<PathBuf> {
     use crate::{portable_directory, use_legacy_directory};
     let legacy = Path::new("F:/UserData/larp-launcher");
-    let portable = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_owned))
+    let portable = launcher.parent().map(Path::to_owned)
         .filter(|dir| portable_directory(dir));
     let base = if let Some(dir) = portable {
         dir

@@ -1,7 +1,11 @@
-import { fovSetting, titleSwitchOff } from './controls'
+import type { DiagnosticLogLine, DiagnosticStatus } from './api/diagnostics'
+import { listenForProcessStatus } from './api/launcherShell'
+import { fovSetting, percentageKeys, titleSwitchOff } from './controls'
 import { setNotice } from './feedback'
 import { setLanguage, t } from './i18n'
 import { type ModChange } from './mods'
+import { firstRunProcessChanged, runFirstRunAction } from './pages/first-run'
+import { editShortcut, setWindowPreference } from './pages/settings-launcher-rows'
 import {
   commitCapturedKey,
   domKeyToToken,
@@ -11,25 +15,22 @@ import {
   mouseButtonToToken,
   refreshBindings,
 } from './pages/keybinds'
-import {
-  MAX_LOG_LINES,
-  appendConsoleLines,
-  refineFailureNotice,
-  setAutoScroll,
-  updateConsoleFilterCounts,
-} from './pages/logs'
+import { appendLogs, refreshLogs, setAutoScroll, showProcessResult } from './pages/logs'
 import { changeMods, refreshMods, setMod } from './pages/mods'
 import {
   ingestLogMetrics,
   resetLiveMetrics,
   updateFactsBar,
-  updateHeroLiveReadout,
   updateQuickGraphics,
   updateShaderDrawer,
 } from './pages/play'
 import { refreshSaveSources } from './pages/saves'
 import {
+  clearSettingsFilters,
   drawSettingsTabContent,
+  flushPendingWrites,
+  handleSettingsShortcut,
+  syncSettingsCounts,
   handleLaunchInput,
   refreshSettingsViewPreservingFocus,
   setLaunchOptionValue,
@@ -51,7 +52,8 @@ import {
 } from './palette'
 import { changePath, pickPath, refreshReady } from './paths'
 import { refreshSettings, saveConfig, saveTitleSetting } from './persistence'
-import { el, focusPath, formatDuration, formatTimestamp } from './render'
+import { el, focusPath, formatTimestamp } from './render'
+import { beginPreparation, finishPreparation } from './preparation'
 import { applyUiScale, writeUiScale } from './scale'
 import {
   app,
@@ -78,14 +80,11 @@ import {
   type Hardware,
   type LaunchOptions,
   type LogFilter,
-  type LogLine,
   type Paths,
   type PresetId,
   type ProcessKind,
-  type ProcessStatus,
   type RuntimeProgress,
   type SettingsTab,
-  type StoredLogLine,
   type UpdateProgress,
 } from './types'
 import { navigationIndex } from './ui'
@@ -116,13 +115,16 @@ function wireEvents(): void {
           b.setAttribute('aria-checked', String(selected))
           b.tabIndex = selected ? 0 : -1
         }
+        if (state.changedOnly) drawSettingsTabContent()
+        else syncSettingsCounts()
         await applyUiScale()
         return
       } else if (handleBindingClick(button)) {
         return
       } else if (button.dataset.jumpSettings) {
         state.capturingBind = null
-        state.settingsTab = button.dataset.jumpSettings as SettingsTab
+        clearSettingsFilters()
+        state.settingsTab = button.dataset.focusPath ? 'folders' : button.dataset.jumpSettings as SettingsTab
         selectTab('Settings')
         if (button.dataset.focusPath) focusPath(button.dataset.focusPath)
         else el('category-' + state.settingsTab)?.focus()
@@ -131,12 +133,18 @@ function wireEvents(): void {
         selectTab(button.dataset.tab, button.getAttribute('role') !== 'tab')
       } else if (button.dataset.settingsTab) {
         state.capturingBind = null
+        clearSettingsFilters()
         state.settingsTab = button.dataset.settingsTab as SettingsTab
         drawSettingsTabContent()
         const canvas = el('canvas')
         if (canvas) canvas.scrollTop = 0
+      } else if (button.dataset.onboard) {
+        await runFirstRunAction(button, pickPath, launchProcess)
+      } else if (button.dataset.shortcut) {
+        await editShortcut(button.dataset.shortcut, flushPendingWrites)
       } else if (button.dataset.action) {
         await runAction(button.dataset.action, button)
+        if (button.dataset.action.startsWith('setup-') && state.firstRunPending && state.tab === 'Play') renderPane()
       } else if (button.dataset.pick) {
         await pickPath(button.dataset.pick as keyof Paths | 'mfgUnlocker')
       } else if (button.dataset.clearPath) {
@@ -176,14 +184,15 @@ function wireEvents(): void {
           b.setAttribute('aria-checked', String(selected))
           b.tabIndex = selected ? 0 : -1
         }
-        appendConsoleLines(state.logLines, true)
+        refreshLogs()
       } else if (button.dataset.preset) {
         const nextPreset = button.dataset.preset as PresetId
         state.config.theme = buildThemeForPreset(nextPreset)
         applyThemeToDocument(state.config.theme)
         drawPaletteDrawer()
         updatePaletteTrigger()
-        await saveConfig()
+        if (state.changedOnly) drawSettingsTabContent()
+        await saveConfig(t('Color Theme'))
       }
     } catch (error) {
       setNotice(error, true)
@@ -199,6 +208,14 @@ function wireEvents(): void {
       void changeMods(() => setMod(action, checked))
     } else if (target.dataset.autoscroll && target instanceof HTMLInputElement) {
       setAutoScroll(target.checked)
+    } else if (target.dataset.launcher === 'rememberWindowState' && target instanceof HTMLInputElement) {
+      void setWindowPreference(target).then(() => {
+        if (state.tab !== 'Settings') return
+        if (state.changedOnly) drawSettingsTabContent()
+        else syncSettingsCounts()
+      })
+    } else if (target.dataset.kbRange && state.changedOnly) {
+      drawSettingsTabContent()
     } else if (target.dataset.launcherLanguage) {
       void changeLanguage(target.value).catch(error => setNotice(error, true))
     } else if (target.dataset.path) {
@@ -216,6 +233,8 @@ function wireEvents(): void {
     } else if (target.dataset.option) {
       handleLaunchInput(target, target.dataset.option as keyof LaunchOptions)
     } else if (handleBindingChange(target)) {
+      syncSettingsCounts()
+      if (state.changedOnly && !target.closest('.is-modified')) drawSettingsTabContent()
       return
     } else if (target.dataset.swatchHex) {
       const token = target.dataset.swatchHex
@@ -235,8 +254,9 @@ function wireEvents(): void {
       // Invalidate older checks as soon as typing resumes, before the next blur.
       state.cacheEdit = { value: target.value }
     } else if (target.id === 'setting-search') {
-      if (!state.search.trim()) state.untestedOpen = !!el<HTMLDetailsElement>('advanced-disclosure')?.open
       state.search = target.value
+      const canvas = el('canvas')
+      if (canvas) canvas.scrollTop = 0
       drawSettingsTabContent()
     } else if (target.dataset.slider) {
       const key = target.dataset.slider
@@ -248,11 +268,16 @@ function wireEvents(): void {
       } else if (key === 'first_person_fov') {
         saveTitleSetting(key, fovSetting(state.definitions.get(key)?.choices ?? [], idx), undefined, 180)
         syncSliderInPlace(key)
+      } else if (percentageKeys.has(key)) {
+        const choice = state.definitions.get(key)?.choices[idx]
+        if (choice) saveTitleSetting(key, choice, undefined, 180)
+        syncSliderInPlace(key)
       } else if (key === 'gamma') {
         saveTitleSetting(key, String(idx), undefined, 180)
         syncSliderInPlace(key)
       }
     } else if (handleBindingRange(target)) {
+      syncSettingsCounts()
       return
     } else if (target.dataset.swatchPicker) {
       const key = target.dataset.swatchPicker
@@ -275,9 +300,7 @@ function wireEvents(): void {
       const target = event.target as HTMLElement
       if (target.id === 'palette-tokens-disclosure') {
         state.tokensOpen = (target as HTMLDetailsElement).open
-      } else if (target.id === 'advanced-disclosure') {
-        state.untestedOpen = (target as HTMLDetailsElement).open
-      } else if (target.id === 'kb-look-disclosure') {
+      } else if (target.id === 'kb-look-disclosure' && !state.search.trim() && !state.changedOnly) {
         state.lookKeysOpen = (target as HTMLDetailsElement).open
       }
     },
@@ -288,7 +311,7 @@ function wireEvents(): void {
     'keydown',
     event => {
       state.capturedButton = null
-      if (state.updateInstalling || (event.target instanceof Element && event.target.closest('dialog.version-picker'))) return
+      if (state.updateInstalling || (event.target instanceof Element && event.target.closest('dialog'))) return
       if (state.capturingBind) {
         if (event.key !== 'Escape' && event.target instanceof Element && event.target.closest('#notice button')) return
         event.preventDefault()
@@ -310,9 +333,9 @@ function wireEvents(): void {
         return
       }
 
+      if (handleSettingsShortcut(event)) return
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault()
-        state.settingsTab = 'advanced'
         if (state.tab !== 'Settings') selectTab('Settings')
         else drawSettingsTabContent()
         el<HTMLInputElement>('setting-search')?.focus()
@@ -393,72 +416,68 @@ function wireEvents(): void {
   window.setInterval(() => {
     if (!state.process?.active || !state.telemetry.startedAt) return
     updateTopbarLiveChip()
-    updateHeroLiveReadout()
     updateShaderDrawer()
-    const statusText = el('rail-status-text')
-    if (statusText && state.process.kind === 'play') {
-      statusText.textContent = t('Running · {0}', formatDuration(Date.now() - state.telemetry.startedAt))
-    }
   }, 1000)
 }
 
 async function refreshSetup(): Promise<void> {
-  await Promise.all([refreshPcChecks(), refreshSaveSources()])
+  const redraw = () => {
+    if (!state.firstRunPending || state.tab !== 'Play') return
+    if (state.saveSourcesNotice && state.saveSourcesNotice === state.notice) setNotice()
+    renderPane()
+  }
+  const checks = refreshPcChecks().then(() => {
+    if (state.firstRunPending) redraw()
+    else if (state.tab === 'Play') updateFactsBar()
+  })
+  await Promise.all([checks, refreshSaveSources().then(redraw)])
+}
+
+function handleProcessStatus(payload: DiagnosticStatus): void {
+  const wasActive = !!state.process?.active
+  state.process = payload
+  if (state.tab === 'Mods' && wasActive !== state.process.active) renderPane()
+  if (state.process.active && !wasActive) {
+    resetLiveMetrics(state.process.kind)
+    if (state.process.kind === 'shaders') beginPreparation()
+  }
+  const autoPlay = wasActive && !state.process.active && state.process.kind === 'shaders' && finishPreparation()
+  if (!state.process.active) {
+    state.stopping = false
+    if (state.process.kind === 'shaders') {
+      state.shaderStats.compileLimit = null
+      state.shaderResult = { interrupted: state.process.cancelled || state.process.failed }
+    }
+    state.telemetry.startedAt = null
+    const hasSummary = state.process.kind === 'shaders' && state.tab === 'Play' &&
+      !state.process.failed && !state.process.cancelled && state.shaderStats.newlyTranslated != null
+    if (!hasSummary) showProcessResult(state.process)
+    if (state.process.kind === 'play') {
+      if (state.tab === 'Saves') void refreshSaveSources()
+      void refreshSettings()
+      void refreshBindings()
+    }
+  }
+  if (state.firstRunPending && wasActive !== state.process.active) firstRunProcessChanged()
+  updateChrome()
+  if (autoPlay) void launchProcess('play')
 }
 
 async function main(): Promise<void> {
+  // Quick play can already be running or finishing as the UI opens.
+  const deliverStartupStatus = await listenForProcessStatus(handleProcessStatus)
   state.boot = await invoke<Bootstrap>('bootstrap')
   state.config = state.boot.config
+  state.config.rememberWindowState ??= true
+  state.firstRunPending = state.boot.firstRun
   await setLanguage(state.config.language, state.boot.systemLanguage).catch(() => setLanguage('en', null))
   mountShell()
   state.definitions = new Map(state.boot.definitions.map(def => [def.key, def]))
 
   await Promise.all([
-    listen<ProcessStatus>('process-status', ({ payload }) => {
-      const wasActive = !!state.process?.active
-      state.process = payload
-      if (state.tab === 'Mods' && wasActive !== state.process.active) renderPane()
-      if (state.process.active && !wasActive) resetLiveMetrics(state.process.kind)
-      if (!state.process.active) {
-        state.stopping = false
-        if (state.process.kind === 'shaders') {
-          state.shaderStats.compileLimit = null
-          state.shaderResult = { interrupted: state.process.cancelled || state.process.failed }
-        }
-        state.telemetry.startedAt = null
-        if (state.process.failed && state.process.message) {
-          const refined = refineFailureNotice(state.process)
-          setNotice(refined.text, true, refined.actions)
-        } else {
-          setNotice(state.process.message, state.process.failed)
-        }
-        if (state.process.kind === 'play') {
-          void refreshSettings()
-          void refreshBindings()
-        }
-      }
-      updateChrome()
-    }),
-    listen<LogLine[]>('process-log', ({ payload }) => {
-      const ts = formatTimestamp()
-      const currentKind = state.process?.kind
-      const stamped: StoredLogLine[] = payload.map(line => {
-        ingestLogMetrics(line)
-        const looksShader =
-          currentKind === 'shaders' ||
-          /^(?:PROGRESS |programs\s+\d+|containers\s+\d+|DXIL\s+|replaced\s+\d+)/i.test(line.text.trim())
-        return {
-          ...line,
-          category: looksShader ? 'shaders' : 'game',
-          timestamp: ts,
-        }
-      })
-      state.logLines.push(...stamped)
-      if (state.logLines.length > MAX_LOG_LINES) {
-        state.logLines.splice(0, state.logLines.length - MAX_LOG_LINES)
-      }
-      updateConsoleFilterCounts()
-      if (state.tab === 'Logs') appendConsoleLines(stamped)
+    listen<DiagnosticLogLine[]>('process-log', ({ payload }) => {
+      for (const line of payload) ingestLogMetrics(line)
+      appendLogs(payload, formatTimestamp())
     }),
     listen<RuntimeProgress>('runtime-progress', ({ payload }) => {
       state.runtimeProgress = payload
@@ -484,6 +503,7 @@ async function main(): Promise<void> {
   if (state.boot.notice) {
     setNotice(state.boot.notice + '\n' + state.boot.configPath, true)
   }
+  deliverStartupStatus(state.boot.startupStatus)
 
   void refreshReady()
   void refreshSettings()

@@ -97,7 +97,7 @@ pub(super) fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> Stri
         at.push('…');
     }
     format!(
-        "{} stopped on an internal VODKA error{code}: {at}. Update VODKA to the latest version; if it still happens, report it on GitHub with your logs (Console → Open Logs Folder).",
+        "{} stopped on an internal VODKA error{code}: {at}. Update VODKA to the latest version; if it still happens, report it on GitHub with your logs (Logs → Open Logs Folder).",
         kind.label()
     )
 }
@@ -232,7 +232,7 @@ pub(super) fn diagnose_run(
                 .map(|(name, offset)| format!(" at {name}+0x{offset:x}"))
                 .unwrap_or_default();
             format!(
-                "{} stopped on an illegal instruction (0xC000001D){location}. Include your CPU model and launcher.log in the report (Console → Open Logs Folder).",
+                "{} stopped on an illegal instruction (0xC000001D){location}. Include your CPU model and launcher.log in the report (Logs → Open Logs Folder).",
                 kind.label()
             )
         }
@@ -256,7 +256,7 @@ pub(super) fn diagnose_run(
             }
         }
         0xC000_0409 => {
-            format!("{} stopped unexpectedly (0xC0000409). This code alone does not identify the cause. Check launcher.log for the last error (Console → Open Logs Folder).", kind.label())
+            format!("{} stopped unexpectedly (0xC0000409). This code alone does not identify the cause. Check launcher.log for the last error (Logs → Open Logs Folder).", kind.label())
         }
         0x8000_0003 => {
             if game_offset == Some(0x3e42541) {
@@ -316,7 +316,7 @@ pub(super) fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     } else if lower.lines().next().is_some_and(sdk_throw) {
         "Direct3D 12 reported an invalid SDK configuration (0x887E0003). Check the Agility SDK in Runtimes."
     } else {
-        "Update your GPU driver, try with Frame Generation and Built-in MFG-Unlocker off, and click Play again. If it keeps happening, report it on GitHub with your logs (Console -> Open Logs Folder)."
+        "Update your GPU driver, try with Frame Generation and Built-in MFG-Unlocker off, and click Play again. If it keeps happening, report it on GitHub with your logs (Logs -> Open Logs Folder)."
     };
     message.push_str(hint);
     message

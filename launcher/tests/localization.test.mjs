@@ -11,6 +11,7 @@ import {
 } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
 import { PALETTE_PRESETS } from '../src/palette.ts'
+import { bindingConflicts } from '../src/pages/settings/bindings.ts'
 import { ShaderStats } from '../src/shaderStats.ts'
 
 // Resolve the extensionless imports that Vite normally handles.
@@ -153,9 +154,11 @@ test('the Play page keeps preparation results and cancellation available while t
   const render = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'renderPlay')
   const state = {
     tx: esc, icons: {}, renderFactsBarInner: () => '', renderFirstRunSetup: () => 'SETUP',
+    showFirstRun: () => !state.ready || state.firstRunPending,
     renderQuickGraphicsInner: () => 'QUICK',
   }
-  runInNewContext(launcherScript(render.getText()), state)
+  const bar = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'actionbar')
+  runInNewContext(launcherScript(render.getText() + '\n' + bar.getText()), state)
   const ok = { state: 'ok' }
   for (const dataDir of [{ state: 'missing' }, ok]) {
     const paths = { gameDir: ok, larpExe: ok, cacheDir: ok, dataDir }
@@ -164,10 +167,18 @@ test('the Play page keeps preparation results and cancellation available while t
     const html = state.renderPlay()
     assert.equal(html.includes('SETUP'), !state.ready)
     assert.equal(html.includes('QUICK'), state.ready)
-    for (const id of ['shader-result', 'shader-drawer', 'shader-compile-limit', 'shader-cancel']) {
+    const footer = state.actionbar()
+    assert.equal(footer.split('data-action="topbar-launch"').length, 2)
+    for (const id of ['shader-progress', 'shader-pct', 'shader-track', 'shader-eta', 'play-after']) {
+      assert.equal(footer.split(`id="${id}"`).length, 2, id)
+    }
+    for (const id of ['shader-result', 'shader-drawer', 'shader-compile-limit']) {
       assert.equal(html.split(`id="${id}"`).length, 2, id)
     }
   }
+  state.firstRunPending = true
+  assert.match(state.renderPlay(), /SETUP/)
+  assert.doesNotMatch(state.renderPlay(), /QUICK|play-facts/)
 })
 
 test('the Prepare drawer localizes memory limits separately from progress and clears them between runs', async () => {
@@ -306,6 +317,8 @@ function requiredMessages() {
   for (const match of settings.matchAll(/(?:label: |untested\("[^"]+", )"([^"]+)"/g)) required.add(match[1])
   for (const match of read('../src-tauri/src/runtimes.rs').matchAll(/detail: "([^"]+)"/g)) required.add(match[1])
   // Native diagnostics and status messages that reach the UI without a frontend literal.
+  const rules = read('../src-tauri/src/process/crash.rs').split('#[cfg(test)]')[0]
+  for (const [, message] of rules.matchAll(/"([A-Z][^"\n]+\.)"/g)) required.add(message)
   const nativeSources = ['main', 'process', 'process/diagnose', 'runtimes', 'pcsetup', 'pcsetup/shaders',
     'platform/windows/checks', 'save_import']
     .map(name => read('../src-tauri/src/' + name + '.rs')).join('\n')
@@ -548,8 +561,8 @@ test('GPU removal preserves the verified reason and reserves memory advice for V
 
 test('save import results and option changes render localized, escaped labels', async () => {
   const functions = statements.filter(node => ts.isFunctionDeclaration(node) &&
-    ['renderSaves', 'setLaunchOptionValue', 'launchChoiceLabel'].includes(node.name?.text))
-  const source = functions.map(node => node.getText()).join('\n') + '\n;({ renderSaves, setLaunchOptionValue })'
+    ['renderSaves', 'saveDate', 'slotCount', 'isBusyProcess', 'saveChangesBlocked', 'setLaunchOptionValue', 'launchChoiceLabel'].includes(node.name?.text))
+  const source = functions.map(node => node.getText().replace(/^export /, '')).join('\n') + '\n;({ renderSaves, setLaunchOptionValue })'
   const path = 'F:/Old & new'
   const setupResults = {}
   const config = { paths: { dataDir: 'F:/Current' }, launch: {} }
@@ -601,7 +614,7 @@ test('on-foot layout is a single localized switch reflecting the saved preferenc
     ts.isFunctionDeclaration(node) && ['renderBindingSwitch', 'renderKeybindsTab'].includes(node.name?.text))
   const state = {
     bindingsLoading: false, bindingsSource: undefined, bindingsState: { keys: {}, aimSensitivity: 0.0015, sensitivity: 0.135 },
-    autoPadLayoutControl, keybindGroups, boot: { singleKeyActions: [] }, capturingBind: null, lookKeysOpen: false,
+    bindingConflicts, autoPadLayoutControl, keybindGroups, boot: { singleKeyActions: [] }, capturingBind: null, lookKeysOpen: false,
     promptStyleOptions, autoCenterOptions, sprintModeOptions, icons: {}, dualsenseFields: [], renderFieldByKey: () => '',
     t, tx: (...args) => esc(t(...args)), esc, renderSwitch, renderChoices,
   }

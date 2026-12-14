@@ -13,18 +13,24 @@ function reportSaveFailure(error: unknown): void {
   setNotice(error, true)
 }
 
-function saveConfig(flashLabel?: string, path?: { key: 'cacheDir' | 'larpExe', value: string }): Promise<void> {
+type ConfigEdit = { key: 'cacheDir' | 'larpExe' | 'gameDir', value: string } | { key: 'rememberWindowState', value: boolean }
+
+function saveConfig(flashLabel?: string, edit?: ConfigEdit): Promise<void> {
   const snapshot = structuredClone(state.config)
   state.savingCount++
   updateSyncPill()
   const write = state.configQueue.then(async () => {
-    // Resolve these paths when the queued write starts. A failed edit must
+    // Resolve staged fields when the queued write starts. A failed edit must
     // never redirect an update or leak into a later, unrelated save.
     snapshot.paths.cacheDir = state.config.paths.cacheDir
     snapshot.paths.larpExe = state.config.paths.larpExe
-    if (path) snapshot.paths[path.key] = path.value
+    snapshot.paths.gameDir = state.config.paths.gameDir
+    snapshot.rememberWindowState = state.config.rememberWindowState
+    if (edit?.key === 'rememberWindowState') snapshot.rememberWindowState = edit.value
+    else if (edit) snapshot.paths[edit.key] = edit.value
     await invoke<void>('save_config', { config: snapshot })
-    if (path) state.config.paths[path.key] = path.value
+    if (edit?.key === 'rememberWindowState') state.config.rememberWindowState = edit.value
+    else if (edit) state.config.paths[edit.key] = edit.value
   })
   state.configQueue = write
     .then(() => {
@@ -47,7 +53,7 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
   state.pendingSettingWrites = {}
 
   if (!state.config.paths.dataDir) {
-    reportSaveFailure(t('Configure Data Directory in Settings → Game & Paths to save settings.ini.'))
+    reportSaveFailure(t('Configure Data Directory in Settings → Folders to save settings.ini.'))
     return Promise.resolve()
   }
 
@@ -125,7 +131,7 @@ async function refreshSettings(report = false): Promise<void> {
     state.values = snapshot
     if (changed) {
       if (state.tab === 'Play') views.updateQuickGraphics()
-      else if (state.tab === 'Settings' && state.settingsTab !== 'keybinds' && state.settingsTab !== 'game') views.refreshSettingsViewPreservingFocus()
+      else if (state.tab === 'Settings' && (state.search || state.changedOnly || state.settingsTab !== 'folders')) views.refreshSettingsViewPreservingFocus()
     }
     if (report) setNotice(t('Reloaded settings.ini from disk.'))
   } catch (error) {

@@ -16,11 +16,11 @@ export type Language =
   | 'ko'
 export type Tab = 'Play' | 'Settings' | 'Saves' | 'Mods' | 'System' | 'Logs'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
+export type SettingsTab = 'graphics' | 'upscaling' | 'quality' | 'effects' | 'keybinds' | 'controller' | 'game' | 'folders' | 'advanced' | 'experimental'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
-export type LogFilter = 'all' | 'game' | 'shaders'
+export type LogFilter = 'all' | 'game' | 'shaders' | 'launcher' | 'problems'
 export type PresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk' | 'ink'
 export type BackendPresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk'
 
@@ -112,6 +112,7 @@ export interface PlatformFacts {
 
 export interface Config {
   linux?: LinuxOptions
+  rememberWindowState: boolean
   paths: Paths
   launch: LaunchOptions
   theme: Theme
@@ -130,6 +131,8 @@ export interface Definition {
 
 export interface Bootstrap {
   platform: PlatformFacts
+  startupStatus: import('./api/diagnostics').DiagnosticStatus | null
+  firstRun: boolean
   appVersion: string
   systemLanguage: string | null
   config: Config
@@ -184,11 +187,6 @@ export interface LogLine {
   text: string
 }
 
-export interface StoredLogLine extends LogLine {
-  category: 'game' | 'shaders'
-  timestamp: string
-}
-
 export interface Package {
   id: string
   title: string
@@ -207,6 +205,7 @@ export interface RuntimeProgress {
 }
 
 export interface PathCheckState {
+  version?: string
   state: 'ok' | 'missing' | 'optional' | 'error'
   detail: string
 }

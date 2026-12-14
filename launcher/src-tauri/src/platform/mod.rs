@@ -59,7 +59,7 @@ pub(crate) fn capabilities(base: &Path, c: &Config) -> Capabilities {
         archive: "vodka-win64.zip",
         profile: true,
         agility: true,
-        shortcut: false,
+        shortcut: true,
         required_checks: vec!["cpu", "gamefiles", "shaders"],
         actions: vec!["play", "shaders", "profile", "update"],
         runtime_dir: root.clone(),

@@ -1,3 +1,5 @@
+import type { DiagnosticStatus } from './api/diagnostics'
+import type { CurrentSaves, SaveBackup } from './api/saves'
 import { type ModList } from './mods'
 import { ShaderStats } from './shaderStats'
 import {
@@ -12,12 +14,10 @@ import {
   type Package,
   type PathCheckState,
   type Paths,
-  type ProcessStatus,
   type RuntimeProgress,
   type SaveSource,
   type SettingsTab,
   type SetupCheck,
-  type StoredLogLine,
   type Tab,
   type UpdateInfo,
   type UpdateProgress,
@@ -37,7 +37,7 @@ class LauncherState {
   hardwarePending = true
   values: Values = {}
   definitions = new Map<string, Definition>()
-  process: ProcessStatus | undefined
+  process: DiagnosticStatus | undefined
   starting = false
   stopping = false
   runtimeBusy = false
@@ -48,7 +48,7 @@ class LauncherState {
   updateInstalling = false
   updateRevision = 0
   updateProgress: UpdateProgress | undefined
-  updateDismissed = false
+  dismissedVersion = ''
   packages: Package[] = []
   runtimesChecked = false
   runtimeRequest = 0
@@ -63,6 +63,7 @@ class LauncherState {
   saveFlashText = ''
   saveFlashTimer: number | undefined
   ready = false
+  firstRunPending = false
   pathStates: Record<keyof Paths, PathCheckState> = {
     gameDir: { state: 'missing', detail: 'Checking…' },
     larpExe: { state: 'missing', detail: 'Checking…' },
@@ -73,12 +74,12 @@ class LauncherState {
     modsDir: { state: 'optional', detail: 'Optional' },
   }
   notice: { text: string; error: boolean; actions?: NoticeAction[] } | undefined
-  logLines: StoredLogLine[] = []
+  logSearch = ''
   logFilter: LogFilter = 'all'
   autoScroll = true
   search = ''
   settingsTab: SettingsTab = 'graphics'
-  untestedOpen = false
+  changedOnly = false
   paletteOpen = false
   tokensOpen = false
   colorSaveTimer: number | undefined
@@ -101,8 +102,18 @@ class LauncherState {
   modsRequest = 0
   setupChecks: SetupCheck[] = []
   setupLoading = false
+  passedChecksOpen = false
   setupBusy: string | null = null
   setupResults: Record<string, string> = {}
+  saveOverview?: {
+    dataDir: string
+    current?: CurrentSaves
+    currentError?: string
+    backups?: SaveBackup[]
+    backupsError?: string
+    sourcesError?: string
+  }
+  saveUndo?: { dataDir: string; backupId: string }
   saveSources: SaveSource[] | null = null
   savesExtra: string | null = null
   saveSourcesRequest = 0

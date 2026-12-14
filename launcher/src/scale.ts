@@ -60,4 +60,4 @@ function renderUiScaleControl(): string {
   return renderChoices('ui-scale', 'size', 'Interface size', current, UI_SCALE_CHOICES.map(([value, label]) => ({ value, label })))
 }
 
-export { applyUiScale, renderUiScaleControl, writeUiScale }
+export { applyUiScale, readUiScale, renderUiScaleControl, writeUiScale }

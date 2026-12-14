@@ -123,13 +123,13 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dsTriggers',
     label: 'DualSense Adaptive Triggers',
-    description: 'Feel resistance in the L2 and R2 triggers.',
+    description: '',
     control: 'toggle',
   },
   {
     key: 'dsTriggerStrength',
     label: 'Trigger Strength',
-    description: 'Adjusts trigger resistance.',
+    description: '',
     control: 'select',
     choices: [
       ['strong', 'Strong (PS5)'],
@@ -141,7 +141,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dsLightbar',
     label: 'Light Bar',
-    description: 'Dynamic changes color with the game.',
+    description: '',
     control: 'select',
     choices: [
       ['dynamic', 'Dynamic (game)'],
@@ -162,7 +162,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'ultrawide',
     label: 'Ultrawide',
-    description: 'Fits the game and menus to a wide screen.',
+    description: '',
     control: 'toggle',
   },
   {
@@ -180,7 +180,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'gameLanguage',
     label: 'Game Language',
-    description: 'Changes game text and subtitles.',
+    description: '',
     control: 'select',
     choices: [
       ['auto', 'System Default'],
@@ -208,7 +208,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'skipIntro',
     label: 'Skip Intro Movies',
-    description: 'Skips the startup logos.',
+    description: '',
     control: 'toggle',
   },
   {
@@ -281,7 +281,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'streamBudget',
     label: 'Stream Budget',
-    description: 'Memory for loading textures and objects.',
+    description: '',
     control: 'integer',
     min: 1,
     placeholder: 'Default',
@@ -290,7 +290,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'cardBudget',
     label: 'Video memory limit',
-    description: 'Limits how much video memory the game can use.',
+    description: '',
     control: 'integer',
     min: 1,
     placeholder: 'Default',
@@ -308,7 +308,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dstorageCacheGb',
     label: 'DirectStorage Cache Cap',
-    description: 'Disk space for recently loaded game data.',
+    description: '',
     control: 'integer',
     min: 0,
     placeholder: '256',
@@ -335,11 +335,16 @@ export const launchFields: LaunchFieldMeta[] = [
 ]
 
 export const settingsTabs: { id: SettingsTab; label: string }[] = [
-  { id: 'graphics', label: 'Graphics' },
+  { id: 'graphics', label: 'Display' },
   { id: 'upscaling', label: 'Upscaling & Frame Gen' },
-  { id: 'keybinds', label: 'Controls' },
-  { id: 'game', label: 'Game & Paths' },
+  { id: 'quality', label: 'Quality & World' },
+  { id: 'effects', label: 'Effects & Camera' },
+  { id: 'keybinds', label: 'Mouse & Keyboard' },
+  { id: 'controller', label: 'Controller' },
+  { id: 'game', label: 'Game & Launcher' },
+  { id: 'folders', label: 'Folders' },
   { id: 'advanced', label: 'Advanced' },
+  { id: 'experimental', label: 'Experimental' },
 ]
 
 export interface KeybindActionMeta {
@@ -397,7 +402,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
   {
     title: 'Vehicles & Aircraft',
     actions: [
-      { key: 'Horn', label: 'Horn', pad: 'LS', description: 'Sound the horn while driving.' },
+      { key: 'Horn', label: 'Horn', pad: 'LS', description: '' },
       { key: 'Handbrake', label: 'Handbrake', pad: 'Car A', description: 'Car handbrake while driving; Space stays Jump on foot and boats.' },
       { key: 'AircraftYawLeft', label: 'Aircraft Yaw Left', pad: 'Air X', description: 'Rudder yaw left while flying planes, helicopters, or blimps (Q by default).' },
       { key: 'AircraftYawRight', label: 'Aircraft Yaw Right', pad: 'Air B', description: 'Rudder yaw right while flying planes, helicopters, or blimps (E by default).' },
@@ -409,11 +414,11 @@ export const keybindGroups: KeybindGroupMeta[] = [
   {
     title: 'Movement & Sprint',
     actions: [
-      { key: 'MoveUp', label: 'Move Forward / Accelerate', pad: 'LS Up', description: 'Walk, run, or accelerate vehicles forward.' },
-      { key: 'MoveDown', label: 'Move Backward / Brake', pad: 'LS Down', description: 'Walk backward or brake/reverse vehicles.' },
-      { key: 'MoveLeft', label: 'Move Left / Steer Left', pad: 'LS Left', description: 'Strafe or steer left.' },
-      { key: 'MoveRight', label: 'Move Right / Steer Right', pad: 'LS Right', description: 'Strafe or steer right.' },
-      { key: 'Sprint', label: 'Auto-Sprint Key (Optional)', pad: 'Sprint', description: 'Extra key for automatic sprinting.' },
+      { key: 'MoveUp', label: 'Move Forward / Accelerate', pad: 'LS Up', description: '' },
+      { key: 'MoveDown', label: 'Move Backward / Brake', pad: 'LS Down', description: '' },
+      { key: 'MoveLeft', label: 'Move Left / Steer Left', pad: 'LS Left', description: '' },
+      { key: 'MoveRight', label: 'Move Right / Steer Right', pad: 'LS Right', description: '' },
+      { key: 'Sprint', label: 'Auto-Sprint Key (Optional)', pad: 'Sprint', description: '' },
     ],
   },
   {
@@ -422,11 +427,11 @@ export const keybindGroups: KeybindGroupMeta[] = [
       { key: 'RT', label: 'Fire / Attack', pad: 'RT', description: 'Fire or increase throttle. Hold O for 50% in detected trigger minigames. Elsewhere (including single-axis throttle or missed prompts), also hold RightStickMouse (default Alt). With O held, use top-row 9/0 for less/more pressure. Release digits to maintain pressure, O to reset. Bound keys keep their actions.' },
       { key: 'LT', label: 'Aim / Brake', pad: 'LT', description: 'Aim or brake. Hold U for 50% in detected trigger minigames. Elsewhere (including single-axis throttle or missed prompts), also hold RightStickMouse (default Alt). With U held, use top-row 7/8 for less/more pressure. Release digits to maintain pressure, U to reset. Bound keys keep their actions.' },
       { key: 'A', label: 'Run / Sprint / Confirm', pad: 'A', description: 'Shift sprints. Enter confirms menus.' },
-      { key: 'B', label: 'Reload / Cancel / Melee', pad: 'B', description: 'Reload weapon, melee, or go back in menus.' },
-      { key: 'X', label: 'Jump / Climb / Boat Jump', pad: 'X', description: 'Jump, climb, boat jump, or Cinematic Auto Drive.' },
-      { key: 'Y', label: 'Enter / Exit Vehicle', pad: 'Y', description: 'Enter, hijack, or exit vehicles.' },
+      { key: 'B', label: 'Reload / Cancel / Melee', pad: 'B', description: '' },
+      { key: 'X', label: 'Jump / Climb / Boat Jump', pad: 'X', description: '' },
+      { key: 'Y', label: 'Enter / Exit Vehicle', pad: 'Y', description: '' },
       { key: 'LB', label: 'Weapon Wheel', pad: 'LB', description: 'Hold Tab for Weapon Wheel (mouse selects; scroll cycles items).' },
-      { key: 'RB', label: 'Cover / Car Fire', pad: 'RB', description: 'Take cover on foot or fire from vehicles.' },
+      { key: 'RB', label: 'Cover / Car Fire', pad: 'RB', description: '' },
       { key: 'LS', label: 'Crouch / Gear', pad: 'LS', description: 'Ctrl and Shift only lean while driving.' },
       { key: 'RS', label: 'Look Behind', pad: 'RS', description: 'Look behind on foot and in vehicles (C or Middle Click).' },
     ],
@@ -434,8 +439,8 @@ export const keybindGroups: KeybindGroupMeta[] = [
   {
     title: 'Menus & D-Pad',
     actions: [
-      { key: 'Menu', label: 'Pause Menu', pad: 'Menu', description: 'Opens the game pause menu and map.' },
-      { key: 'View', label: 'Change Camera', pad: 'View', description: 'Cycles camera distance and first-person view.' },
+      { key: 'Menu', label: 'Pause Menu', pad: 'Menu', description: '' },
+      { key: 'View', label: 'Change Camera', pad: 'View', description: '' },
       { key: 'DpadUp', label: 'D-Pad Up / Phone', pad: 'D-Up', description: 'Opens phone / navigates up.' },
       { key: 'DpadDown', label: 'D-Pad Down', pad: 'D-Down', description: 'Character wheel / radar zoom.' },
       { key: 'DpadLeft', label: 'D-Pad Left', pad: 'D-Left', description: 'Left contextual action / radio.' },
@@ -455,7 +460,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
   },
 ]
 
-/** Player-facing primary Graphics tab fields (in clean player priority order). */
+/** Display settings, including the in-game overlay. */
 export const graphicsTabFields: string[] = [
   'console',
   'display_mode',
@@ -465,19 +470,16 @@ export const graphicsTabFields: string[] = [
   'allowTearing',
   'vsync',
   'frame_rate',
-  'texture_detail',
   'gamma',
-  'first_person',
-  'first_person_fov',
   'perfOverlay',
   'panel_scale',
   'hidePipelineBanner',
 ]
 
-/** DualSense options shown on the Controls page. */
+/** Controller settings. */
 export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
 
-/** Post-processing & screen effect toggles shown under Graphics. */
+/** Screen effects and camera settings. */
 export const postfxFields: string[] = [
   'motion_blur',
   'depth_of_field',
@@ -485,10 +487,12 @@ export const postfxFields: string[] = [
   'aim_vignette',
   'dark_edges',
   'heat_haze',
+  'first_person',
+  'first_person_fov',
 ]
 
 /** World detail & population: lower to cut CPU load in the city (applied live). */
-export const worldFields: string[] = ['draw_scale', 'crowd_density', 'traffic_density']
+export const worldFields: string[] = ['texture_detail', 'draw_scale', 'crowd_density', 'traffic_density']
 
 /** Dedicated Upscaling & Frame Gen tab fields. */
 export const upscalingTabFields: string[] = [
@@ -533,19 +537,19 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
   display_mode: 'Press Alt+Enter to switch between windowed and borderless.',
-  hdr: 'Turn on HDR in Windows first. Restart the game to apply.',
-  resolution: 'Higher resolutions look sharper and use more video memory.',
-  frame_rate: 'Limits FPS for steadier motion.',
-  upscaler: 'Boosts FPS by rendering fewer pixels.',
-  upscaler_mode: 'Choose Quality for detail, Performance for speed or DLAA for native resolution.',
+  hdr: 'Turn on HDR in Windows first.',
+  resolution: '',
+  frame_rate: '',
+  upscaler: '',
+  upscaler_mode: '',
   ray_reconstruction: 'Uses DLSS to reduce noise in reflections and lighting.',
-  upscaler_sharpening: 'Adjusts edge sharpness after upscaling.',
+  upscaler_sharpening: '',
   upscaler_sharpener: 'RCAS reduces halos. CAS brings out fine detail.',
   frame_generation: 'Adds extra frames for smoother motion.',
   frame_generator: 'DLSS needs an RTX card. FSR works on most GPUs.',
   reflex: 'Reduces the delay between input and what you see.',
   texture_detail: 'Lower this if you run out of video memory.',
-  motion_blur: 'Blurs movement to make it look smoother.',
+  motion_blur: '',
   depth_of_field: 'Blurs objects outside the focus area.',
   vignette: 'Darkens the corners of the screen.',
   aim_vignette: 'Darkens corners when aiming or driving fast.',
@@ -555,11 +559,11 @@ export const friendlyDescriptions: Record<string, string> = {
   crowd_density: 'Fewer pedestrians can improve FPS in busy areas.',
   traffic_density: 'Fewer vehicles can improve FPS in busy areas.',
   panel_scale: 'Size of the F9 performance overlay. Smaller covers less of the HUD.',
-  gamma: 'Adjusts brightness in shadows and midtones.',
+  gamma: '',
   scaling_mode: 'Sets the render resolution when upscaling is off.',
   taa: 'Smooths jagged edges over several frames.',
-  motion_blur_limit: 'Limits how far moving objects blur.',
-  motion_blur_scale: 'Adjusts the strength of motion blur.',
+  motion_blur_limit: '',
+  motion_blur_scale: '',
   sync_interval: 'How many screen refreshes each frame stays visible.',
 }
 
@@ -743,6 +747,16 @@ export function renderDimensions(profile: string, resolution: string, mode: stri
   return output.split('x').map(Number).map(side =>
     Math.max(1, Math.min(Math.floor(side / unit), Math.round(side * Math.fround(scale) / unit))) * unit
   ).join('×')
+}
+
+// Use the backend's discrete choices. Population steps are intentionally uneven.
+export const percentageKeys = new Set(['draw_scale', 'crowd_density', 'traffic_density', 'panel_scale'])
+
+export function percentageSlider(choices: string[], value: string, fallback = '100%') {
+  const isDefault = value === 'default'
+  const index = Math.max(0, choices.indexOf(isDefault ? fallback : value))
+  const max = Math.max(0, choices.length - 1)
+  return { index, min: 0, max, isDefault, text: choices[index] ?? fallback, pct: max ? 100 * index / max : 0 }
 }
 
 // Position zero restores the game camera. Every other position selects one

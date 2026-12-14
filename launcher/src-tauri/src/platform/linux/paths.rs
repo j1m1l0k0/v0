@@ -155,11 +155,11 @@ impl Environment {
     }
 }
 
-pub(crate) fn base_dir(_: impl FnOnce() -> Result<PathBuf>) -> Result<PathBuf> {
+pub(crate) fn base_dir(launcher: &Path, _: impl FnOnce() -> Result<PathBuf>) -> Result<PathBuf> {
     let default = Environment::capture()
         .xdg("XDG_CONFIG_HOME", ".config")?
         .join("vodka");
-    Ok(env::current_exe()?
+    Ok(launcher
         .parent()
         .filter(|dir| crate::portable_directory(dir))
         .map(Path::to_owned)

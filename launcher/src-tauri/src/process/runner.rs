@@ -118,6 +118,8 @@ impl Runner {
         let mut config = config;
         let ctx = LaunchContext::new(&mut config, kind)?;
         let root = runtime_dir(&config.paths.larp_exe)?;
+        let launcher = crate::shortcut::launcher_path(&app)?;
+        let installation = crate::instance::lock_install_pair(&root, &launcher)?;
         let vendor = crate::hardware::detect().vendor_id;
         let nvidia = configure_for_vendor(&mut config, kind, vendor)?;
         self.check_cancelled()?;
@@ -142,6 +144,7 @@ impl Runner {
         let runner = self.clone();
         output.message(format!("Starting {}", kind.label()));
         thread::spawn(move || {
+            let _installation = installation;
             output.note(format!(
                 "{} • {}",
                 kind.label(),

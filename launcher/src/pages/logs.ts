@@ -1,17 +1,17 @@
+import { copyDiagnostics, reportIssue, type DiagnosticLogLine, type DiagnosticStatus } from '../api/diagnostics'
 import { backendText } from '../backend-text'
 import { icons, launchFields } from '../controls'
 import { flashCopied, setNotice } from '../feedback'
-import { getLanguage, t } from '../i18n'
+import { t } from '../i18n'
 import { el, isBulkSetupFix, settingValue, tx } from '../render'
 import { state, type NoticeAction } from '../state'
-import { type ProcessStatus, type StoredLogLine } from '../types'
-import { renderChoices, renderSwitch } from '../ui'
+import { type ProcessStatus } from '../types'
+import { esc, renderChoices, renderSwitch } from '../ui'
 import { type Page } from '../views'
-
-const MAX_LOG_LINES = 8000
+import { LogBuffer, logSearch, matchesLog, type StoredLogLine } from './log-buffer'
 
 function refineFailureNotice({ kind, message: raw, startupError, total }: ProcessStatus): { text: string; actions: NoticeAction[] } {
-  // Keep native crash details in the console. Only the current child's diagnosis
+  // Keep native crash details in Logs. Only the current child's diagnosis
   // can offer a startup action, never an HRESULT quoted in another message.
   const logs = { label: 'Open Logs Folder', action: 'open-logs' }
   if (startupError === 'agility') {
@@ -144,29 +144,76 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
   return { text: raw, actions }
 }
 
-function filteredLogs(): StoredLogLine[] {
-  if (state.logFilter === 'all') return state.logLines
-  return state.logLines.filter(line => line.category === state.logFilter)
+function showProcessResult(status: DiagnosticStatus): void {
+  // Play owns the structured recovery UI. Shader failures and launches
+  // without a crash record still need the original actionable notice.
+  if (status.crash) return
+  if (status.failed && status.message) {
+    const refined = refineFailureNotice(status)
+    setNotice(refined.text, true, refined.actions)
+  } else {
+    setNotice(status.message, status.failed)
+  }
 }
 
-function logFilterCounts(): { all: number; game: number; shaders: number } {
-  let game = 0
-  let shaders = 0
-  for (const line of state.logLines) {
-    if (line.category === 'shaders') shaders++
-    else game++
-  }
-  return { all: state.logLines.length, game, shaders }
+const filters = [
+  { value: 'all', label: 'All' },
+  { value: 'game', label: 'Game' },
+  { value: 'shaders', label: 'Shaders' },
+  { value: 'launcher', label: 'Launcher' },
+  { value: 'problems', label: 'Problems' },
+] as const
+
+let logBuffer = new LogBuffer()
+let nextToRender = 0
+let pendingFrame: number | undefined
+
+function renderLogActions(): string {
+  return `<div class="console-actions log-header-actions">
+    <button type="button" class="btn sm primary" data-action="copy-diagnostics">${icons.copy}<span>${tx('Copy diagnostics')}</span></button>
+    <button type="button" class="btn sm" data-action="open-logs">${icons.folder}<span>${tx('Open Logs Folder')}</span></button>
+  </div>`
+}
+
+function renderLogs(): string {
+  return `
+    <div class="console-shell">
+      <div class="console-toolbar">
+        ${renderChoices('log-filter', 'logs', 'Log filter', state.logFilter,
+          filters.map(option => ({ ...option, count: logBuffer.counts[option.value] })))}
+        <label class="search-wrap">
+          <span class="search-icon">${icons.search}</span>
+          <input class="input" type="search" id="log-search" value="${esc(state.logSearch)}"
+            placeholder="${tx('Filter lines…')}" aria-label="${tx('Filter log lines')}" autocomplete="off" spellcheck="false">
+        </label>
+      </div>
+      <div class="console-surface">
+        <div class="console-output" id="log-console" role="log" aria-label="${tx('Process output')}" tabindex="0">
+          <div class="console-empty" id="log-empty" hidden></div>
+          <div id="log-rows"></div>
+        </div>
+        <button type="button" class="btn sm primary jump-latest" id="jump-latest" data-action="jump-latest" hidden>${tx('Jump to latest')}</button>
+      </div>
+      <div class="console-actions log-footer">
+        <label class="console-autoscroll">
+          ${tx('Auto-scroll')}
+          ${renderSwitch('autoscroll', 'logs', 'Auto-scroll', state.autoScroll)}
+        </label>
+        <button type="button" class="btn sm" id="copy-logs-btn" data-action="copy-logs">${icons.copy}<span>${tx('Copy')}</span></button>
+        <button type="button" class="btn sm" id="clear-logs-btn" data-action="clear-logs">${tx('Clear')}</button>
+      </div>
+    </div>`
 }
 
 function formatPlainLog(line: StoredLogLine): string {
   return `[${line.timestamp}] [${line.source}] ${line.text}\n`
 }
 
-function createLogRowElement(line: StoredLogLine): HTMLDivElement {
+function createLogRowElement(line: StoredLogLine, highlights?: RegExp): HTMLDivElement {
   const row = document.createElement('div')
   row.className = 'log-row'
-  row.dataset.source = line.source
+  row.dataset.index = String(line.index)
+  row.dataset.level = line.level
 
   const time = document.createElement('span')
   time.className = 'log-time'
@@ -174,160 +221,176 @@ function createLogRowElement(line: StoredLogLine): HTMLDivElement {
 
   const src = document.createElement('span')
   src.className = 'log-src'
-  src.textContent = line.source === 'stdout' ? 'OUT' : line.source === 'stderr' ? 'ERR' : 'SYS'
+  src.textContent = line.category
+  src.title = line.source
 
   const msg = document.createElement('span')
   msg.className = 'log-msg'
-  msg.textContent = line.text
-
+  let start = 0
+  if (highlights) {
+    for (const match of line.text.matchAll(highlights)) {
+      const mark = document.createElement('mark')
+      mark.textContent = match[0]
+      msg.append(line.text.slice(start, match.index), mark)
+      start = match.index + match[0].length
+    }
+    msg.append(line.text.slice(start))
+  } else {
+    msg.textContent = line.text
+  }
   row.append(time, src, msg)
   return row
 }
 
-function updateConsoleFilterCounts(): void {
-  const counts = logFilterCounts()
-  const cAll = el('log-count-all')
-  const cGame = el('log-count-game')
-  const cShaders = el('log-count-shaders')
-  if (cAll) cAll.textContent = String(counts.all)
-  if (cGame) cGame.textContent = String(counts.game)
-  if (cShaders) cShaders.textContent = String(counts.shaders)
-  if (state.tab === 'Logs') {
-    const meta = el('topbar-meta')
-    if (meta) meta.textContent = logSubtitle()
-  }
+function appendLogs(batch: DiagnosticLogLine[], timestamp: string): void {
+  logBuffer.append(batch, timestamp)
+  if (state.tab !== 'Logs' || pendingFrame !== undefined) return
+  pendingFrame = requestAnimationFrame(() => {
+    pendingFrame = undefined
+    if (state.tab === 'Logs') paintLogs(false)
+  })
 }
 
-function renderConsole(): string {
-  const counts = logFilterCounts()
-  return `
-    <div class="console-shell">
-      <div class="console-toolbar">
-        ${renderChoices('log-filter', 'console', 'Console output filter', state.logFilter, [
-          { value: 'all', label: 'All', count: counts.all },
-          { value: 'game', label: 'Game', count: counts.game },
-          { value: 'shaders', label: 'Shaders', count: counts.shaders },
-        ])}
-        <div class="console-actions">
-          <label class="console-autoscroll">
-            ${tx('Auto-scroll')}
-            ${renderSwitch('autoscroll', 'console', 'Auto-scroll', state.autoScroll)}
-          </label>
-          <button type="button" class="btn sm" id="copy-logs-btn" data-action="copy-logs">${icons.copy}<span>${tx('Copy')}</span></button>
-          <button type="button" class="btn sm" data-action="clear-logs">${tx('Clear')}</button>
-          <button type="button" class="btn sm" data-action="open-logs">${icons.folder}<span>${tx('Open Logs Folder')}</span></button>
-        </div>
-      </div>
-      <div class="console-surface">
-        <div class="console-output" id="log-console" role="log" aria-label="${tx('Process output')}" tabindex="0"></div>
-        <button type="button" class="btn sm primary jump-latest" id="jump-latest" data-action="jump-latest" hidden>${tx('Jump to latest')}</button>
-      </div>
-    </div>`
+function refreshLogs(): void {
+  paintLogs(true)
 }
 
-function appendConsoleLines(lines: StoredLogLine[], reset = false): void {
+function paintLogs(reset: boolean): void {
   const output = el('log-console')
-  if (!output) return
-
-  const matching = state.logFilter === 'all' ? lines : lines.filter(l => l.category === state.logFilter)
-
+  const rows = el('log-rows')
+  const placeholder = el('log-empty')
+  if (!output || !rows || !placeholder) return
+  const { lines, counts, nextIndex } = logBuffer
+  const firstIndex = nextIndex - lines.length
   if (reset) {
-    output.replaceChildren()
-    if (!matching.length) {
-      output.innerHTML = `<div class="console-empty">${tx('No logs yet. Start the game or prepare shaders.')}</div>`
-      return
-    }
-  } else {
-    if (!matching.length) return
-    const empty = output.querySelector('.console-empty')
-    if (empty) empty.remove()
+    rows.replaceChildren()
+    nextToRender = firstIndex
+  }
+  for (const { value } of filters) {
+    const count = el('log-count-' + value)
+    if (count) count.textContent = String(counts[value])
   }
 
+  // The oldest visible line need not be the oldest line in the buffer.
+  while (rows.firstElementChild && Number(rows.firstElementChild.getAttribute('data-index')) < firstIndex) {
+    rows.firstElementChild.remove()
+  }
+  const search = logSearch(state.logSearch)
+  const highlights = search && new RegExp(search, 'giu')
   const fragment = document.createDocumentFragment()
-  for (const line of matching) fragment.append(createLogRowElement(line))
-  output.append(fragment)
-
-  while (output.childElementCount > MAX_LOG_LINES) {
-    output.firstElementChild?.remove()
+  for (let i = Math.max(0, nextToRender - firstIndex); i < lines.length; i++) {
+    const line = lines[i]
+    if (matchesLog(line, state.logFilter, search)) fragment.append(createLogRowElement(line, highlights))
   }
-
-  if (state.autoScroll) {
-    output.scrollTop = output.scrollHeight
-    const jump = el('jump-latest')
-    if (jump) jump.hidden = true
+  nextToRender = nextIndex
+  rows.append(fragment)
+  const empty = !rows.childElementCount
+  placeholder.hidden = !empty
+  if (empty) {
+    const message = lines.length ? t('No lines match.') : t('No logs yet. Start the game or prepare shaders.')
+    if (placeholder.textContent !== message) placeholder.textContent = message
   }
+  const copy = el<HTMLButtonElement>('copy-logs-btn')
+  if (copy) copy.disabled = empty
+  const clear = el<HTMLButtonElement>('clear-logs-btn')
+  if (clear) clear.disabled = !lines.length
+  if (state.autoScroll) output.scrollTop = output.scrollHeight
+  updateJumpButton(output)
+}
+
+function atBottom(output: HTMLElement): boolean {
+  return output.scrollHeight - output.scrollTop - output.clientHeight <= 2
+}
+
+function updateJumpButton(output: HTMLElement): void {
+  const jump = el('jump-latest')
+  if (jump) jump.hidden = state.autoScroll || atBottom(output)
 }
 
 function setAutoScroll(enabled: boolean): void {
   state.autoScroll = enabled
-  const toggle = el<HTMLInputElement>('autoscroll-console')
+  const toggle = el<HTMLInputElement>('autoscroll-logs')
   if (toggle) toggle.checked = enabled
-  if (enabled) {
-    const output = el('log-console')
-    if (output) output.scrollTop = output.scrollHeight
-    const jump = el('jump-latest')
-    if (jump) jump.hidden = true
-  }
-}
-
-function wireConsoleScroll(): void {
   const output = el('log-console')
   if (!output) return
-  output.addEventListener('scroll', () => {
-    const atBottom = output.scrollHeight - output.scrollTop - output.clientHeight < 36
-    const jump = el('jump-latest')
-    if (!atBottom && state.autoScroll) {
-      setAutoScroll(false)
-      if (jump) jump.hidden = false
-    } else if (atBottom && !state.autoScroll) {
-      if (jump) jump.hidden = true
-    }
-  })
+  if (enabled) output.scrollTop = output.scrollHeight
+  updateJumpButton(output)
 }
 
 function mountLogs(): void {
-  appendConsoleLines(state.logLines, true)
-  wireConsoleScroll()
+  refreshLogs()
+  const input = el<HTMLInputElement>('log-search')
+  input?.addEventListener('input', () => {
+    state.logSearch = input.value
+    refreshLogs()
+  })
+  const output = el('log-console')
+  output?.addEventListener('scroll', () => {
+    const follow = atBottom(output)
+    if (follow !== state.autoScroll) setAutoScroll(follow)
+  })
 }
 
 const logsPage: Page = {
-  render: renderConsole, mounted: mountLogs,
+  render: renderLogs, mounted: mountLogs,
 }
+
+function showDiagnosticsToast(): void {
+  el('diagnostics-toast')?.remove()
+  const toast = document.createElement('div')
+  toast.id = 'diagnostics-toast'
+  toast.setAttribute('role', 'status')
+  document.body.append(toast)
+  toast.textContent = t('Diagnostics copied with personal paths removed')
+  window.setTimeout(() => toast.remove(), 3200)
+}
+
+let diagnosticsError: typeof state.notice
 
 async function runLogAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {
   switch (name) {
-    case 'jump-latest': {
+    case 'copy-diagnostics':
+    case 'report-issue':
+      el('diagnostics-toast')?.remove()
+      if (diagnosticsError && state.notice === diagnosticsError) setNotice()
+      diagnosticsError = undefined
+      try {
+        if (name === 'report-issue') await reportIssue()
+        else {
+          await copyDiagnostics(state.config)
+          showDiagnosticsToast()
+        }
+      } catch (error) {
+        setNotice(error, true)
+        diagnosticsError = state.notice
+        el('notice')?.scrollIntoView({ block: 'nearest' })
+      }
+      break
+    case 'jump-latest':
       setAutoScroll(true)
       el('log-console')?.focus()
       break
-    }
     case 'copy-logs': {
-      const visible = filteredLogs()
+      const search = logSearch(state.logSearch)
+      const visible = logBuffer.lines.filter(line => matchesLog(line, state.logFilter, search))
       if (!visible.length) break
       await navigator.clipboard.writeText(visible.map(formatPlainLog).join(''))
       if (triggerBtn) flashCopied(triggerBtn, 1400)
       break
     }
     case 'clear-logs':
-      state.logLines = []
-      updateConsoleFilterCounts()
-      appendConsoleLines([], true)
-      setNotice()
+      logBuffer = new LogBuffer()
+      refreshLogs()
       break
   }
 }
 
-function logSubtitle(): string {
-  return t('{0} lines captured', state.logLines.length.toLocaleString(getLanguage()))
-}
-
 export {
-  MAX_LOG_LINES,
-  appendConsoleLines,
-  logSubtitle,
+  appendLogs,
   logsPage,
-  refineFailureNotice,
+  refreshLogs,
+  renderLogActions,
   runLogAction,
   setAutoScroll,
-  updateConsoleFilterCounts,
+  showProcessResult,
 }
