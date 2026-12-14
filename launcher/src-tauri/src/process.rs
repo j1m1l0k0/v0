@@ -1187,6 +1187,7 @@ struct RunReport {
 }
 
 struct Output {
+    installation: crate::instance::Installation,
     app: AppHandle,
     log: File,
     status: Status,
@@ -1265,7 +1266,7 @@ impl Runner {
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
         let launcher = crate::shortcut::launcher_path(&app)?;
-        let installation = crate::instance::lock_install_pair(&root, &launcher)?;
+        let installation = crate::instance::lock_runner(&app, &root, &launcher)?;
         let mut config = config;
         let vendor = crate::hardware::detect().vendor_id;
         let nvidia = configure_for_vendor(&mut config, kind, vendor)?;
@@ -1280,6 +1281,7 @@ impl Runner {
             .append(true)
             .open(logs.join("launcher.log"))?;
         let mut output = Output {
+            installation,
             app,
             log,
             history: self.history.clone(),
@@ -1304,8 +1306,6 @@ impl Runner {
         let runner = self.clone();
         output.message(format!("Starting {}", kind.label()));
         thread::spawn(move || {
-            // Keep both installation locks through child exit and diagnostics.
-            let _installation = installation;
             output.note(format!(
                 "{} • {}",
                 kind.label(),
@@ -1464,7 +1464,7 @@ impl Runner {
 
     fn execute(
         &self,
-        mut command: Command,
+        command: Command,
         output: &mut Output,
         minimize_window: bool,
     ) -> Result<RunReport> {
@@ -1474,7 +1474,7 @@ impl Runner {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let mut child = command.spawn().context("Starting vodka.exe")?;
+        let mut child = output.installation.spawn(command).context("Starting vodka.exe")?;
         let pid = child.id();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
