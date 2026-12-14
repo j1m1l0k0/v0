@@ -3,6 +3,7 @@
 mod bindings;
 mod config;
 mod cpu;
+mod diagnostics;
 mod hardware;
 mod mods;
 mod pcsetup;
@@ -434,6 +435,7 @@ async fn install_update(
 
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
+    ("report-issue", diagnostics::ISSUE_URL),
     ("fluxer", "https://fluxer.gg/KWtkSeP9"),
     ("kofi", "https://ko-fi.com/skuza"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
@@ -494,10 +496,13 @@ fn open_link(name: String) -> Reply<()> {
             .find(|(key, _)| *key == name)
             .map(|(_, url)| *url)
             .context("Unknown link")?;
+        #[cfg(windows)]
         let explorer = std::env::var_os("WINDIR")
             .map(PathBuf::from)
             .context("The Windows folder could not be located")?
             .join("explorer.exe");
+        #[cfg(not(windows))]
+        let explorer = "xdg-open";
         process::command(explorer)
             .arg(url)
             .spawn()
@@ -694,6 +699,7 @@ fn main() {
             reset_bindings,
             start_process,
             stop_process,
+            diagnostics::build_diagnostics,
             runtime_status,
             install_runtimes,
             import_runtime,

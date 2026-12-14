@@ -1,13 +1,28 @@
 use serde::Serialize;
 
+#[cfg(any(target_os = "linux", test))]
+mod linux;
+
+// Keep diagnostics-only platform details out of the launch policy.
+#[cfg(target_os = "linux")]
+pub(crate) fn for_diagnostics() -> Hardware {
+    let mut hardware = detect();
+    linux::describe(&mut hardware, std::path::Path::new("/"));
+    hardware
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) use detect as for_diagnostics;
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Hardware {
     pub gpu: Option<String>,
     pub vendor_id: Option<u32>,
-    vram_bytes: Option<usize>,
-    logical_cores: usize,
-    os: String,
+    pub vram_bytes: Option<usize>,
+    pub logical_cores: usize,
+    pub os: String,
+    pub driver: Option<String>,
 }
 
 #[cfg(windows)]
@@ -17,7 +32,8 @@ pub fn detect() -> Hardware {
         Win32::{
             Graphics::Dxgi::{
                 CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
-                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
+                IDXGIFactory6,
             },
             System::SystemInformation::OSVERSIONINFOW,
         },
@@ -49,9 +65,12 @@ pub fn detect() -> Hardware {
                             )
                             .ok()
                     })
-                    .filter_map(|adapter| adapter.GetDesc1().ok())
-                    .find(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
-                        && (desc.DedicatedVideoMemory > 0 || matches!(desc.VendorId, 0x10de | 0x1002 | 0x8086)))
+                    .filter_map(|adapter| adapter.GetDesc1().ok().map(|desc| (adapter, desc)))
+                    .find(|(_, desc)| {
+                        desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
+                            && (desc.DedicatedVideoMemory > 0
+                                || matches!(desc.VendorId, 0x10de | 0x1002 | 0x8086))
+                    })
             })
     };
     let os = if unsafe { RtlGetVersion(&mut version) }.is_ok() {
@@ -67,7 +86,14 @@ pub fn detect() -> Hardware {
     } else {
         "Windows".into()
     };
+    // Query the same adapter we name, including on hybrid systems.
+    let driver = adapter.as_ref().and_then(|(device, desc)| {
+        let version = unsafe { device.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()? as u64;
+        (version != 0).then(|| driver_version(desc.VendorId, version))
+    });
+    let adapter = adapter.map(|(_, desc)| desc);
     Hardware {
+        driver,
         gpu: adapter.as_ref().map(|desc| {
             String::from_utf16_lossy(&desc.Description)
                 .trim_end_matches('\0')
@@ -83,10 +109,28 @@ pub fn detect() -> Hardware {
 #[cfg(not(windows))]
 pub fn detect() -> Hardware {
     Hardware {
+        driver: None,
         gpu: None,
         vendor_id: None,
         vram_bytes: None,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os: std::env::consts::OS.to_owned(),
     }
+}
+
+#[cfg(any(windows, test))]
+fn driver_version(vendor: u32, version: u64) -> String {
+    if vendor == 0x10de {
+        let (major, minor) = crate::pcsetup::nvidia_version(version);
+        return format!("{major}.{minor:02}");
+    }
+    let [a, b, c, d] = [48, 32, 16, 0].map(|shift| (version >> shift) & 0xffffu64);
+    format!("UMD {a}.{b}.{c}.{d}")
+}
+
+#[test]
+fn only_nvidia_uses_marketing_driver_numbers() {
+    let version = (32u64 << 48) | (15 << 16) | 7216;
+    assert_eq!(driver_version(0x10de, version), "572.16");
+    assert_eq!(driver_version(0x1002, version), "UMD 32.0.15.7216");
 }

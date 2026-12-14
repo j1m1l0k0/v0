@@ -12,6 +12,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
+pub(crate) mod crash;
+
 use crate::{
     config::{self, Config, GAME_EXE, PlayStationInput},
     settings::{self, DEFAULT, SETTINGS, Values},
@@ -46,6 +48,7 @@ struct Status {
     failed: bool,
     cancelled: bool,
     startup_error: Option<StartupError>,
+    crash: Option<crash::Crash>,
 }
 
 #[derive(Serialize, Clone)]
@@ -64,6 +67,7 @@ struct Active {
 #[derive(Clone, Default)]
 pub struct Runner {
     active: Arc<Mutex<Active>>,
+    pub(crate) history: Arc<Mutex<crate::diagnostics::History>>,
 }
 
 pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
@@ -935,6 +939,7 @@ struct Diagnostics {
     /// The latest runtime fault header and any following title output.
     fault: Vec<String>,
     terminal: Option<StartupError>,
+    image_error: Option<crash::ImageError>,
     terminal_backtrace: bool,
     sdk: Option<SdkFailure>,
     preparation: Preparation,
@@ -948,15 +953,17 @@ impl Diagnostics {
         if kind == Kind::Shaders {
             self.preparation.observe(line);
         }
+        // Faults and terminal errors only come from stderr. A delayed stdout
+        // line must never replace them or hide a matching crash-file record.
+        if line.source != "stderr" {
+            return;
+        }
         if let Some(at) = lower.find("panicked at ") {
             self.panic = Some(line.text[at..].trim().to_owned());
         }
         let trimmed = lower.trim();
-        let import_trap =
-            kind == Kind::Play && line.source == "stderr" && trapped_import(&line.text).is_some();
-        // log_crash only writes to stderr. A delayed stdout line must neither
-        // replace that report nor hide a matching crash-file record.
-        let gpu_failure = line.source == "stderr" && trimmed.starts_with("larp: host gpu failure:");
+        let import_trap = kind == Kind::Play && trapped_import(&line.text).is_some();
+        let gpu_failure = trimmed.starts_with("larp: host gpu failure:");
         if import_trap
             || trimmed.starts_with("larp: unhandled exception ")
             || gpu_failure
@@ -965,17 +972,14 @@ impl Diagnostics {
         {
             // #908: the runtime can continue after device creation failed. Only
             // the matching throw in this child can tie a later fault to the SDK.
-            self.sdk = (self.sdk == Some(SdkFailure::Host)
-                && line.source == "stderr"
-                && sdk_throw(trimmed))
-            .then_some(SdkFailure::Thrown);
+            self.sdk = (self.sdk == Some(SdkFailure::Host) && sdk_throw(trimmed))
+                .then_some(SdkFailure::Thrown);
             // Consume the pair once, even on a different fault. Allow for the
             // first-chance stack (up to 40 frames plus registers and TLS).
             let pair = std::mem::take(&mut self.archive_failures);
             self.archive_fault = match pair {
                 [Some(a), Some(b)]
-                    if line.source == "stderr"
-                        && a.at.elapsed() <= Duration::from_secs(2)
+                    if a.at.elapsed() <= Duration::from_secs(2)
                         && self.stderr_lines - a.line < 64
                         && archive_breakpoint(trimmed) =>
                 {
@@ -1007,7 +1011,6 @@ impl Diagnostics {
             && trimmed.starts_with("title said:")
         {
             if self.sdk == Some(SdkFailure::Thrown)
-                && line.source == "stderr"
                 && trimmed == "title said: d3d12 xdxr error:"
             {
                 self.sdk = Some(SdkFailure::Xdxr);
@@ -1015,13 +1018,16 @@ impl Diagnostics {
             self.fault.push(line.text.trim().to_owned());
         }
 
-        if line.source != "stderr" || trimmed.is_empty() {
+        if trimmed.is_empty() {
             return;
         }
         // anyhow may append a backtrace to the final error. Only accept
         // its header after an actual terminal diagnostic, and only numbered
         // frames and source locations after that header. Later errors win.
-        if self.terminal.is_some() && self.sdk.is_none() && lower == "stack backtrace:" {
+        if (self.terminal.is_some() || self.image_error.is_some())
+            && self.sdk.is_none()
+            && lower == "stack backtrace:"
+        {
             self.terminal_backtrace = true;
             return;
         }
@@ -1032,6 +1038,7 @@ impl Diagnostics {
             return;
         }
         self.terminal_backtrace = false;
+        self.image_error = crash::ImageError::parse(trimmed);
         // A plain exit 1 must end with the diagnostic, not an earlier warning
         // or text quoted by the title. Tracing may prepend a UTC timestamp.
         let trace = trimmed
@@ -1158,6 +1165,7 @@ struct Output {
     app: AppHandle,
     log: File,
     status: Status,
+    history: Arc<Mutex<crate::diagnostics::History>>,
 }
 
 impl Output {
@@ -1170,7 +1178,11 @@ impl Output {
         for line in lines {
             let _ = writeln!(self.log, "[{}] {}", line.source, line.text);
         }
-        let _ = self.app.emit("process-log", lines);
+        let events: Vec<_> = lines.iter().map(|line| {
+            crate::diagnostics::LogEvent::new(line, self.status.kind, self.status.failed)
+        }).collect();
+        self.history.lock().unwrap().record(&events, self.status.crash.as_ref());
+        let _ = self.app.emit("process-log", &events);
     }
 
     fn note(&mut self, text: impl Into<String>) {
@@ -1214,7 +1226,8 @@ impl Runner {
         // A portable config may have been created on an RTX machine. Only
         // change this launch, preserving the saved choices for that PC.
         let mut config = config;
-        let nvidia = crate::hardware::detect().vendor_id == Some(0x10de);
+        let vendor = crate::hardware::detect().vendor_id;
+        let nvidia = vendor == Some(0x10de);
         ensure!(
             kind != Kind::Profile || nvidia,
             "NVIDIA profile requires an NVIDIA GPU."
@@ -1237,6 +1250,7 @@ impl Runner {
         let mut output = Output {
             app,
             log,
+            history: self.history.clone(),
             status: Status {
                 kind,
                 active: true,
@@ -1246,6 +1260,7 @@ impl Runner {
                 failed: false,
                 cancelled: false,
                 startup_error: None,
+                crash: None,
             },
         };
         *active = Active {
@@ -1305,9 +1320,10 @@ impl Runner {
                         if kind == Kind::Profile && report.exit.code() == Some(2) {
                             "NVIDIA shader profile requires administrator rights".into()
                         } else {
-                            let (message, startup_error) =
-                                diagnose_exit(kind, &report, &root, &config.paths.data_dir);
+                            let (message, startup_error, crash) =
+                                diagnose_exit(kind, &report, &root, &config.paths.data_dir, vendor);
                             output.status.startup_error = startup_error;
+                            output.status.crash = crash;
                             if let Some(hint) =
                                 report.diagnostics.archive_hint(kind, report.exit.code())
                             {
@@ -1571,13 +1587,17 @@ fn diagnose_exit(
     report: &RunReport,
     root: &Path,
     data_dir: &Path,
-) -> (String, Option<StartupError>) {
+    vendor: Option<u32>,
+) -> (String, Option<StartupError>, Option<crash::Crash>) {
     let tail = crash_tail(report, root, data_dir);
     let code = report.exit.code();
     let diagnostics = &report.diagnostics;
     // Keep the original diagnosis in launcher.log even when the UI offers recovery.
     let message = diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail);
-    (message, diagnostics.startup_error(kind, code, &tail))
+    let startup = diagnostics.startup_error(kind, code, &tail);
+    let crash = (kind == Kind::Play && !report.exit.success())
+        .then(|| crash::classify(code, diagnostics, &tail, startup, vendor));
+    (message, startup, crash)
 }
 
 /// VODKA stopped on an internal error of its own (a Rust panic). Those also
@@ -2062,6 +2082,7 @@ mod tests {
                 done: None,
                 total: None,
                 startup_error: error,
+                crash: None,
             })
             .unwrap();
             assert_eq!(status["message"], THROW);
@@ -2309,7 +2330,7 @@ mod tests {
             compatibility_mode: false,
             diagnostics: diagnostics(&[PIECES]),
         };
-        let diagnose = || diagnose_exit(Kind::Play, &report, temp.path(), Path::new(""));
+        let diagnose = || diagnose_exit(Kind::Play, &report, temp.path(), Path::new(""), None);
         let log = data.join("crashes.log");
         fs::write(
             &log,
@@ -2322,7 +2343,8 @@ mod tests {
             "unix time 17, process 42\nwindows commit limit reached",
         )
         .unwrap();
-        let (message, hint) = diagnose();
+        let (message, hint, crash) = diagnose();
+        assert_eq!(crash.unwrap().id, "commit-limit");
         assert!(message.contains("os error 1455"));
         assert_eq!(hint, None);
     }
@@ -2475,7 +2497,9 @@ mod tests {
             report
                 .diagnostics
                 .observe(Kind::Play, &stdout, &stdout.text.to_ascii_lowercase());
-            diagnose_exit(Kind::Play, &report, Path::new(""), temp.path())
+            let (message, startup, _) =
+                diagnose_exit(Kind::Play, &report, Path::new(""), temp.path(), None);
+            (message, startup)
         };
         let reset = GPU_HUNG.replace("887A0006", "887A0007");
         let stale =

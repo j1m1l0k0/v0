@@ -22,6 +22,22 @@ pub use history::previous_releases;
 
 pub const REPO: &str = "skuza-oss/vodka";
 
+/// Read the release stamp without executing the configured runtime.
+pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_RELEASE_MEMBER {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_RELEASE_MEMBER + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 != meta.len() {
+        return None;
+    }
+    let stamp = history::build_stamp(&bytes).ok()?;
+    Some(std::str::from_utf8(stamp).ok()?.trim_end_matches(';').to_owned())
+}
+
 /// Where releases are published. GitHub is asked first; the mirror on
 /// git.gtahub.st (Forgejo, same release JSON shape) is used when GitHub
 /// cannot be reached or its download fails.

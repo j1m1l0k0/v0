@@ -204,7 +204,7 @@ fn facts() -> Facts {
 
 /// NVIDIA's version from the user-mode driver version `a.b.c.d` (e.g.
 /// 32.0.15.7216 → 572.16): the last digit of `c` and the four of `d`.
-fn nvidia_version(umd: u64) -> (u32, u32) {
+pub(crate) fn nvidia_version(umd: u64) -> (u32, u32) {
     let c = ((umd >> 16) & 0xffff) as u32;
     let d = (umd & 0xffff) as u32;
     let joined = (c % 10) * 10000 + d;
