@@ -4,6 +4,7 @@ mod bindings;
 mod config;
 mod cpu;
 mod hardware;
+mod instance;
 mod mods;
 mod pcsetup;
 mod process;
@@ -33,7 +34,7 @@ struct Launcher {
     operations: Arc<Mutex<()>>,
     pc_checks: Arc<Mutex<()>>,
     settings_io: Arc<Mutex<bool>>,
-    startup_error: Arc<Mutex<Option<String>>>,
+    session: Arc<Mutex<quick_play::Session>>,
     runner: process::Runner,
 }
 
@@ -44,7 +45,7 @@ impl Launcher {
             operations: Arc::default(),
             pc_checks: Arc::default(),
             settings_io: Arc::default(),
-            startup_error: Arc::default(),
+            session: Arc::default(),
             runner: process::Runner::default(),
         }
     }
@@ -67,6 +68,7 @@ struct Bootstrap {
     single_key_actions: &'static [&'static str],
     definitions: Vec<settings::Definition>,
     notice: Option<String>,
+    startup_status: Option<serde_json::Value>,
 }
 
 #[tauri::command]
@@ -104,7 +106,8 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
         default_launch: LaunchOptions::default(),
         single_key_actions: bindings::SINGLE_KEY_ACTIONS,
         definitions: settings::definitions(),
-        notice: state.startup_error.lock().unwrap().take().or(notice),
+        notice,
+        startup_status: state.session.lock().unwrap().take_status(),
     })
 }
 
@@ -340,8 +343,38 @@ fn start_process(
     kind: process::Kind,
     changes: Values,
 ) -> Reply<()> {
-    let (_operation, _settings) = begin_operation(&state, "Runtime installation is in progress")?;
-    reply(state.runner.start(app, &state.base, config, kind, changes))
+    launch_process(app, &state, Some(config), kind, changes)
+}
+
+fn launch_process(
+    app: AppHandle,
+    state: &Launcher,
+    config: Option<Config>,
+    kind: process::Kind,
+    changes: Values,
+) -> Reply<()> {
+    guarded_start(state, config, |config| {
+        reply(state.runner.start(app, &state.base, config, kind, changes))
+    })
+}
+
+fn guarded_start(
+    state: &Launcher,
+    config: Option<Config>,
+    start: impl FnOnce(Config) -> Reply<()>,
+) -> Reply<()> {
+    let (_operation, _settings) =
+        begin_operation(state, "Another installation or update is already in progress")?;
+    if state.runner.busy() {
+        return Err("An operation is already running".into());
+    }
+    // Only the owner may load (and potentially migrate) saved settings. Hold
+    // the same guards for that read and the entire Play preflight.
+    let config = match config {
+        Some(config) => config,
+        None => reply(Config::load(&state.base))?,
+    };
+    start(config)
 }
 
 #[tauri::command]
@@ -670,10 +703,11 @@ fn startup_failure(app: &AppHandle, error: anyhow::Error) {
 }
 
 fn setup_launcher(app: &AppHandle) -> Result<()> {
-    updater::cleanup_old_launcher();
     let legacy = Path::new("F:/UserData/larp-launcher");
     let portable = shortcut::launcher_path(app)?
-        .parent().filter(|dir| portable_directory(dir)).map(Path::to_owned);
+        .parent()
+        .filter(|dir| portable_directory(dir))
+        .map(Path::to_owned);
     let base = if let Some(dir) = portable {
         dir
     } else if use_legacy_directory(legacy, cfg!(debug_assertions)) {
@@ -682,12 +716,10 @@ fn setup_launcher(app: &AppHandle) -> Result<()> {
         app.path().app_config_dir()?
     };
     app.manage(Launcher::new(base));
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == quick_play::ARG) {
-        quick_play::start(app);
-    } else {
-        window_state::open(app)?;
-    }
-    Ok(())
+    instance::enter(app)?;
+    updater::cleanup_old_launcher();
+    let play = std::env::args_os().nth(1).is_some_and(|arg| arg == quick_play::ARG);
+    quick_play::start(app, play)
 }
 
 fn main() {
