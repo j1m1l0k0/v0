@@ -27,12 +27,12 @@ test('launcher modules have no import cycles and pages never import the shell', 
   for (const name of graph.keys()) visit(name, [])
 })
 
-const names = ['selectTab', 'normalizeTab', 'runAction', 'renderPane', 'applySetupFix']
+const names = ['selectTab', 'normalizeTab', 'runAction', 'renderPane', 'applySetupFix', 'selectSettingsSection', 'resetActiveSettingsTab', 'updateSystemBadge']
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name.text))
 assert.equal(handlers.length, names.length)
 const registry = statements.find(node => ts.isVariableStatement(node) &&
   node.declarationList.declarations[0].name.getText() === 'pages')
-const script = launcherScript([registry, ...handlers].map(node => node.getText()).join('\n') + '\nObject.keys(pages)')
+const script = launcherScript([registry, ...handlers].map(node => node.getText().replace(/^export /, '')).join('\n') + '\nObject.keys(pages)')
 
 function fixture() {
   const calls = []
@@ -50,11 +50,17 @@ function fixture() {
       return { focus: () => calls.push('focus ' + id), scrollIntoView: () => calls.push('scroll ' + id) }
     },
     updateChrome() {},
-    refreshPcChecks: () => calls.push('checks'),
+    refreshPcChecks: async () => calls.push('checks'),
+    selectedRuntimes: () => ({ pending: [] }), setupChecks: [], t: (text, ...args) => text.replace(/\{(\d+)\}/g, (_, i) => args[i]),
+    refreshSettings() {},
     refreshRuntimes: () => calls.push('runtimes'),
     refreshSaveSources: () => calls.push('saves'),
   }
   const ids = runInNewContext(script, state)
+  const original = state.el
+  state.badge = {}
+  state.tabSystem = { ...original('tab-System'), setAttribute(k, v) { this[k] = v }, removeAttribute(k) { delete this[k] } }
+  state.el = id => id === 'nav-badge-system' ? state.badge : id === 'tab-System' ? state.tabSystem : original(id)
   assert.deepEqual([...ids], ['Play', 'Settings', 'Saves', 'Mods', 'System', 'Logs'])
   for (const id of ids) assert.equal(state.normalizeTab(id), id)
   return state
@@ -74,6 +80,47 @@ test('legacy links focus the new tab and reveal the right System section', () =>
   assert.equal(s.pane.innerHTML, 'logs')
   assert.equal(s.canvas.logs, true)
   assert.deepEqual(s.calls, ['focus tab-Logs'])
+})
+
+test('same-page and cross-page section selection show the panel named by Reset', async () => {
+  for (const tab of ['Play', 'Settings']) {
+    const s = fixture()
+    s.tab = tab
+    s.search = 'resolution'
+    s.changedOnly = true
+    s.settingsTab = 'graphics'
+    s.definitions = new Map()
+    s.settingsSections = () => [{ id: 'game', label: 'Game & Launcher' }, { id: 'graphics', label: 'Display' }]
+    s.drawSettingsTabContent = s.settingsPage.mounted = () => { s.panel = s.settingsSections().find(item => item.id === s.settingsTab).label }
+    s.confirmSection = label => { s.prompt = label; return false }
+    s.selectSettingsSection('game', s.selectTab)
+    await s.resetActiveSettingsTab({})
+    assert.equal(s.search, '')
+    assert.equal(s.changedOnly, false)
+    assert.equal(s.canvas.scrollTop, 0)
+    assert.equal(s.panel, 'Game & Launcher')
+    assert.equal(s.prompt, s.panel)
+    assert.equal(s.calls.at(-1), 'focus category-game')
+  }
+})
+
+test('System combines checks and runtime counts, and installation opens its own progress even after failure', async () => {
+  const s = fixture()
+  s.runtimesChecked = true
+  s.selectedRuntimes = () => ({ pending: [{}, {}] })
+  s.setupChecks = [{ status: 'bad' }, { status: 'ok' }]
+  s.updateSystemBadge()
+  assert.equal(s.badge.textContent, '3')
+  assert.match(s.tabSystem['aria-description'], /PC checks needing attention · 1 · Runtimes pending · 2/)
+  s.runtimeBusy = true
+  s.runtimeProgress = { id: 'fsr' }
+  s.process = { active: false, failed: true }
+  const original = s.el
+  s.el = id => id === 'progress-fsr' ? { closest: () => original('row-fsr') } : original(id)
+  await s.runAction('rail-status')
+  assert.equal(s.tab, 'System')
+  assert.ok(s.calls.includes('scroll row-fsr'))
+  assert.ok(!s.calls.includes('runtimes'))
 })
 
 test('import shortcut opens Saves without running PC or runtime checks', async () => {

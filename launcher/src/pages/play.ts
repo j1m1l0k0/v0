@@ -6,7 +6,6 @@ import { getLanguage, t } from '../i18n'
 import {
   compactGpuName,
   displayChoice,
-  dlssFgStackState,
   el,
   formatBytes,
   formatDuration,
@@ -17,6 +16,7 @@ import {
   renderSegmentedHtml,
   renderUpscalerModeSelectHtml,
   replaceContent,
+  runtimeNote,
   selectedRuntimes,
   settingValue,
   tx,
@@ -27,7 +27,6 @@ import { state } from '../state'
 import { type LogLine, type ProcessKind } from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
-import { updateCrashCard } from './crash-card'
 import { firstRunSubtitle, renderFirstRunSetup, showFirstRun } from './first-run'
 
 function resetLiveMetrics(kind: ProcessKind): void {
@@ -86,7 +85,8 @@ function updateShaderDrawer(): void {
 
   if (msgEl) {
     if (hasDeterminate) {
-      msgEl.textContent = t('Translating shaders · {0} / {1}', done.toLocaleString(getLanguage()), total.toLocaleString(getLanguage()))
+      msgEl.textContent = state.shaderStats.compatibility ? t('Translating shaders in compatibility mode')
+        : done >= total ? t('Finishing…') : t('Translating shaders')
     } else if (!state.process.message || /^preparing shaders$/i.test(state.process.message.trim()) || /^starting/i.test(state.process.message.trim())) {
       msgEl.textContent = state.firstRunPending ? t('Scanning game shader archives…') : t('Scanning game shader archives (~1–2 min on first pass)…')
     } else {
@@ -111,7 +111,7 @@ function updateShaderDrawer(): void {
 
   if (cTrans) {
     cTrans.textContent =
-      done != null && total != null ? `${done.toLocaleString(getLanguage())} / ${total.toLocaleString(getLanguage())}` : done != null ? done.toLocaleString(getLanguage()) : '—'
+      done != null && total != null ? t('{0} / {1}', done.toLocaleString(getLanguage()), total.toLocaleString(getLanguage())) : done != null ? done.toLocaleString(getLanguage()) : '—'
   }
   if (cCached) cCached.textContent = state.shaderStats.cached != null ? state.shaderStats.cached.toLocaleString(getLanguage()) : '—'
   if (cPipes) cPipes.textContent = state.shaderStats.pipelines != null ? state.shaderStats.pipelines.toLocaleString(getLanguage()) : '—'
@@ -133,11 +133,11 @@ function playHeading(): [string, string] {
       : t('You can change settings while shaders are prepared.')]
   }
   if (state.process?.crash) {
-    return [t('The game closed unexpectedly'), t('Open Logs to review the last run.')]
+    return [t('The game closed unexpectedly'), '']
   }
   const gpu = compactGpuName(state.hardware?.gpu)
   const vram = state.hardware?.vramBytes
-  return [t('Ready to play'), vram ? t('{0} · {1} video memory', gpu, formatBytes(vram)) : gpu]
+  return [shadersReady() ? t('Ready to play') : t('Play'), vram ? t('{0} · {1} video memory', gpu, formatBytes(vram)) : gpu]
 }
 
 function renderFactsBarInner(): string {
@@ -154,10 +154,10 @@ function renderFactsBarInner(): string {
   return [
     fact('game', gameProblem ? 'warn' : 'ok', t('Game folder'), `data-jump-settings="game" data-focus-path="gameDir" title="${esc(state.config.paths.gameDir)}"`),
     fact('runtimes', !checked ? 'hollow' : pending.length ? 'warn' : 'ok',
-      !checked ? t('Runtimes') : pending.length ? t('Runtimes · {0} to check', pending.length) : t('Runtimes verified'),
+      !checked ? t('Runtimes') : pending.length ? t('Runtimes · {0} pending', pending.length) : t('Runtimes verified'),
       'data-tab="Runtimes"'),
     fact('shaders', preparing ? 'live' : ready ? 'ok' : 'hollow',
-      preparing ? t('Shaders · Preparing') : ready ? t('Shaders ready') : t('Prepare Shaders'),
+      preparing ? t('Shaders · Preparing') : ready ? t('Shaders ready') : t('Shaders · Not checked'),
       preparing || ready ? 'data-tab="Logs"' : 'popovertarget="launch-menu"'),
     fact('pc', problems ? 'warn' : state.setupChecks.length ? 'ok' : 'hollow',
       state.setupChecks.length ? t('PC recommendations · {0}', problems) : t('Review PC recommendations'), 'data-tab="Setup"'),
@@ -202,23 +202,6 @@ function generatorSelect(disabled: boolean): string {
   </div>`
 }
 
-function runtimeNote(id: 'dlss' | 'xess'): string {
-  if (!state.runtimesChecked) return ''
-  if (id === 'xess') {
-    if (!state.packages.some(pkg => pkg.id === 'xess' && pkg.status === 'Missing')) return ''
-    return `<div class="quick-runtime" role="note">
-      <span>${tx('Install {0} to use this option.', 'Intel XeSS')}</span>
-      <button class="btn sm" type="button" data-runtime="xess" data-unavailable="${!state.config.paths.larpExe}">${tx('Install XeSS')}</button>
-    </div>`
-  }
-  const stack = dlssFgStackState()
-  if (!isNvidiaGpu() || !stack.checked || (stack.streamlineReady && stack.mfgReady)) return ''
-  return `<div class="quick-runtime" role="note">
-    <span>${tx('DLSS Frame Generation needs Streamline and MFG-Unlocker on RTX 20/30/40. Until then the game uses FSR.')}</span>
-    <button class="btn sm" type="button" data-action="install-dlss-fg" data-quick="true">${tx('Install & Unlock')}</button>
-  </div>`
-}
-
 function renderQuickGraphicsInner(): string {
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
@@ -251,7 +234,7 @@ function renderQuickGraphicsInner(): string {
       up === 'xess' && !wantsXessFg ? runtimeNote('xess') : '')}
     ${row(t('Frame generation'), '',
       renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) + generatorSelect(generatorDisabled),
-      wantsXessFg ? runtimeNote('xess') : !generatorDisabled && gen === 'dlss' ? runtimeNote('dlss') : '')}
+      wantsXessFg ? runtimeNote('xess') : runtimeNote('dlss'))}
     ${row(t('FPS cap'), '', renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate))}
   </div>`
 }
@@ -267,7 +250,7 @@ function renderPlay(): string {
   // Prepare can run before the data folder is ready for Play.
   return `
     <div class="play-stack">
-      <section id="crash-card" aria-labelledby="crash-title" hidden></section>
+      <section id="crash-card" tabindex="-1" aria-labelledby="crash-title" hidden></section>
       ${setup ? renderFirstRunSetup() : ''}
       <div class="update-banner" id="update-banner" role="region" aria-label="${tx('VODKA update')}" hidden></div>
       <div class="callout" id="shader-result" hidden>
@@ -305,7 +288,6 @@ function renderPlay(): string {
 const playPage: Page = {
   render: renderPlay, restoreFocus: true,
   update() {
-    updateCrashCard()
     updateFactsBar()
     const quick = el('quick-graphics-body')
     if (quick) quick.classList.toggle('playing', isPlaying())

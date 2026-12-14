@@ -1,5 +1,6 @@
 import type { Crash } from '../api/diagnostics'
 import { icons } from '../controls'
+import { setNotice } from '../feedback'
 import { t } from '../i18n'
 import { el, tx } from '../render'
 import { state } from '../state'
@@ -26,10 +27,30 @@ export function renderCrashCard(crash: Crash): string {
     </div>`
 }
 
+// IDs describe the diagnosis and can recur on a later run. An active status
+// clears the previous diagnosis, including a notice the player dismissed.
+let announcedCrash: string | undefined
+let crashNotice: typeof state.notice
+
 export function updateCrashCard(): void {
   const host = el('crash-card')
-  if (!host) return
   const crash = state.process?.crash
+  if (crashNotice && (host || !crash)) {
+    if (state.notice === crashNotice) setNotice()
+    crashNotice = undefined
+  }
+  if (!crash) announcedCrash = undefined
+  if (!host) {
+    if (crash && announcedCrash !== crash.id) {
+      announcedCrash = crash.id
+      setNotice('The game closed unexpectedly', true, [
+        { label: 'View crash details', action: 'view-crash', primary: true },
+      ])
+      crashNotice = state.notice
+      el('notice')?.scrollIntoView({ block: 'nearest' })
+    }
+    return
+  }
   if (!crash) {
     if (host.hidden) return
     host.hidden = true
@@ -38,7 +59,8 @@ export function updateCrashCard(): void {
   }
   // Chrome also refreshes on unrelated settings and hardware changes.
   // Keep focus and selection in the card until the next run or dismissal.
-  if (!host.hidden) return
+  if (!host.hidden && announcedCrash === crash.id) return
+  announcedCrash = crash.id
   host.innerHTML = renderCrashCard(crash)
   host.hidden = false
   el('dismiss-crash')!.onclick = () => {

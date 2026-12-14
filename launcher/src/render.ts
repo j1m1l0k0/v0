@@ -177,6 +177,24 @@ function dlssFgStackState(): {
   return { checked: true, dlssReady, streamlineReady, mfgReady, missingIds }
 }
 
+function runtimeNote(id: 'dlss' | 'xess'): string {
+  if (!state.runtimesChecked) return ''
+  if (id === 'xess') {
+    if (!state.packages.some(pkg => pkg.id === 'xess' && pkg.status === 'Missing')) return ''
+    return `<div class="quick-runtime" role="note">
+      <span>${tx('Install {0} to use this option.', 'Intel XeSS')}</span>
+      <button class="btn sm" type="button" data-runtime="xess" data-unavailable="${!state.config.paths.larpExe}">${tx('Install XeSS')}</button>
+    </div>`
+  }
+  if (settingValue('frame_generator') !== 'dlss' || getFieldDimState('frame_generator').disabled) return ''
+  const stack = dlssFgStackState()
+  if (!isNvidiaGpu() || !stack.checked || (stack.streamlineReady && stack.mfgReady)) return ''
+  return `<div class="quick-runtime" role="note">
+    <span>${tx("RTX 20/30/40 needs Streamline and MFG-Unlocker for DLSS Frame Generation. Until they're installed, the game uses FSR.")}</span>
+    <button class="btn sm" type="button" data-action="install-dlss-fg">${tx('Install')}</button>
+  </div>`
+}
+
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): { disabled: boolean; offHint?: string } {
   if (state.config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar'].includes(key)) {
@@ -415,6 +433,7 @@ function renderTitleSettingRow(def: Definition): string {
           title="${tx('Reset {0}', t(def.label))}" aria-label="${tx('Reset {0}', t(def.label))}"${dim.disabled ? ' disabled' : ''}>${icons.revert}</button>
         ${controlHtml}
       </div>
+      ${def.key === 'frame_generator' ? runtimeNote('dlss') : ''}
     </div>`
 }
 
@@ -431,7 +450,6 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
   const dim = getFieldDimState(field.key)
 
   let desc = dim.disabled && dim.offHint ? dim.offHint : field.description
-  let extraAction = ''
 
   if (field.key === 'dsInput' && val === 'native') {
     desc = t('Other controllers pause while a PlayStation controller is connected.')
@@ -443,16 +461,6 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     const sdl = state.runtimesChecked && state.packages.find(pkg => pkg.id === 'sdl')
     if (sdl && (sdl.missing.includes('SDL3.dll') || sdl.mismatched.includes('SDL3.dll'))) {
       desc += ' ' + t('Check SDL3.dll in Runtimes or in your custom SDL folder.')
-    }
-  }
-
-  if (field.key === 'useMfgUnlocker' && !dim.disabled) {
-    const stack = dlssFgStackState()
-    if (stack.checked) {
-      if (!stack.streamlineReady || !stack.mfgReady) {
-        desc = t('Requires Streamline and the frame generation unlocker.')
-        extraAction = `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>${tx('Install')}</span></button>`
-      }
     }
   }
 
@@ -502,7 +510,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
   } else if (field.control === 'toggle') {
-    controlHtml = extraAction + renderSwitch('option', field.key, field.label, Boolean(val), dim.disabled)
+    controlHtml = renderSwitch('option', field.key, field.label, Boolean(val), dim.disabled)
   } else {
     cellClass += ' num-cell'
     controlHtml = `
@@ -644,6 +652,7 @@ export {
   renderTitleSettingRow,
   renderUpscalerModeSelectHtml,
   replaceContent,
+  runtimeNote,
   selectedRuntimes,
   settingValue,
   tx,

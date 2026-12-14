@@ -35,6 +35,7 @@ function updateMenu(): string {
   return `<button type="button" class="rail-update-btn" id="rail-update-btn" popovertarget="update-menu"
       aria-label="${tx('VODKA version')}"></button>
     <div class="action-menu" popover id="update-menu" role="group" aria-label="${tx('VODKA update')}">
+      <p>${tx('Installed v{0}', state.boot.appVersion)}</p>
       <button type="button" data-action="review-update" id="menu-update" hidden></button>
       <button type="button" data-action="check-update" id="menu-check">${icons.refresh}${tx('Check for updates')}</button>
       <button type="button" data-action="previous-versions" id="menu-versions">${icons.revert}${tx('Other versions')}</button>
@@ -54,8 +55,9 @@ function drawUpdateUi(): void {
     rail.classList.toggle('has-update', !!available)
     const label = state.updateInstalling ? t('Updating…') : state.updateChecking ? t('Checking…')
       : available ? t('Update v{0}', available.latestVersion) : t('Updates')
-    rail.innerHTML = `<bdi dir="ltr" class="rail-update-ver">v${esc(version)}</bdi><span class="rail-update-label">${esc(label)}</span>`
-    rail.title = `VODKA v${version} · ${label}`
+    rail.innerHTML = `<bdi dir="ltr" class="rail-update-ver">v${esc(version)}</bdi><span class="rail-update-label">${esc(label)}</span>
+      ${available ? `<span class="compact-update">${icons.download}<bdi dir="ltr">v${esc(available.latestVersion)}</bdi></span>` : ''}`
+    rail.title = `VODKA v${version} · ${available ? t('Update v{0}', available.latestVersion) : label}`
     rail.setAttribute('aria-label', rail.title)
   }
   const review = el<HTMLButtonElement>('menu-update')
@@ -65,7 +67,7 @@ function drawUpdateUi(): void {
     if (available) review.innerHTML = icons.download + tx('Update v{0}', available.latestVersion)
   }
   const check = el<HTMLButtonElement>('menu-check')
-  if (check) check.disabled = state.updateChecking || state.updateInstalling
+  if (check) check.setAttribute('aria-disabled', String(state.updateChecking || state.updateInstalling))
   const versions = el<HTMLButtonElement>('menu-versions')
   if (versions) versions.disabled = updateBusy()
   const progress = el('update-progress')
@@ -103,7 +105,7 @@ function drawInstallProgress(banner: HTMLElement): void {
   const pct = hasTotal ? Math.min(100, Math.round((p!.bytes / p!.total!) * 100)) : null
   const detail =
     p?.stage === 'downloading' && hasTotal
-      ? `${formatBytes(p.bytes)} / ${formatBytes(p.total!)} (${pct}%)`
+      ? `${t('{0} / {1}', formatBytes(p.bytes), formatBytes(p.total!))} (${pct}%)`
       : p?.stage === 'downloading' && p.bytes > 0
         ? formatBytes(p.bytes)
         : ''
@@ -162,8 +164,9 @@ function showUpdate(): void {
   dialog.setAttribute('aria-labelledby', 'version-title')
   const size = info.assetSize ? ` · ${formatBytes(info.assetSize)}` : ''
   dialog.innerHTML = `
-    <h2 id="version-title">${tx('VODKA {0} is available', info.latestVersion)}</h2>
-    <p>${tx('Installed v{0}{1} · Verified with SHA-256 from {2}', info.currentVersion, size, info.source ?? 'GitHub')}</p>
+    <h2 id="version-title">${tx('VODKA {0} is available', info.latestVersion)}${esc(size)}</h2>
+    <p>${tx('Installed v{0}', info.currentVersion)}</p>
+    <p>${tx('VODKA will verify the download against the SHA-256 checksum from {0}.', info.source ?? 'GitHub')}</p>
     <div class="release-notes" tabindex="0" dir="auto">${esc(info.notes.trim() || info.releaseName)}</div>
     <p>${tx('Your settings, saves and shader cache are kept.')}</p>
     <div class="version-actions">

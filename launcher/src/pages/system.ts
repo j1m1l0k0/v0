@@ -59,7 +59,6 @@ function renderRuntimeRow(pkg: Package): string {
         <div popover="auto" id="actions-${id}" class="component-menu" role="group" aria-labelledby="package-${id}">
           <button type="button" class="btn sm ghost" data-runtime="import" data-package="${id}" data-unavailable="${unavailable}">${icons.upload}${tx('Import file…')}</button>
           <button type="button" class="btn sm ghost" data-open-runtime-folder="${id}"${!larpRootDir() ? ' disabled' : ''}>${icons.folder}${tx('Open folder')}</button>
-          <button type="button" class="btn sm ghost" data-action="refresh-runtimes"${unavailable || state.runtimeBusy ? ' disabled' : ''}>${icons.shieldCheck}${tx('Verify again')}</button>
         </div>
       </div>
       <div class="runtime-progress-slot" id="progress-${id}" hidden role="status">
@@ -79,6 +78,10 @@ function renderRuntimes(): string {
   const { recommended, optional, pending, verified } = selectedRuntimes()
   const ready = !!root && state.runtimesChecked && !state.runtimeLoading
   return `<div id="runtime-section" class="runtimes-stack">
+    <div class="card-head">
+      <h2 class="card-title">${tx('Runtimes')}</h2>
+      <button type="button" class="btn sm" id="verify-runtimes" data-action="refresh-runtimes"${!root || state.runtimeBusy || state.runtimeLoading ? ' disabled' : ''}>${icons.shieldCheck}${tx('Verify all runtimes')}</button>
+    </div>
     ${recommended.length ? `<section aria-labelledby="recommended-heading">
       <div class="card-head">
         <h2 class="card-title" id="recommended-heading">${tx('Recommended for your GPU')}</h2>
@@ -128,14 +131,14 @@ function wireComponentMenus(): void {
 }
 
 function drawRuntimeProgress(): void {
+  const verify = el<HTMLButtonElement>('verify-runtimes')
+  if (verify) verify.disabled = state.runtimeBusy || state.runtimeLoading || !larpRootDir()
   for (const pkg of state.packages) {
     const slot = el('progress-' + pkg.id)
     const badge = el('badge-' + pkg.id)
     const dot = el('rt-dot-' + pkg.id)
     if (!slot || !badge) continue
 
-    const verify = el('actions-' + pkg.id)?.querySelector<HTMLButtonElement>('[data-action="refresh-runtimes"]')
-    if (verify) verify.disabled = state.runtimeBusy || state.runtimeLoading || !state.config.paths.larpExe
     const update = state.runtimeProgress
     const action = badge.parentElement?.querySelector<HTMLButtonElement>(':scope > [data-runtime]')
     if (action) action.hidden = pkg.status === 'Verified' || (state.runtimeBusy && update?.id === pkg.id)

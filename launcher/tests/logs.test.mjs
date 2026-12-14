@@ -55,7 +55,7 @@ test('filtered rows append once per frame, preserve matching text, and expire wi
   const elements = {}
   const listeners = {}
   const node = tag => ({
-    tag, dataset: {}, children: [], hidden: false,
+    tag, dataset: {}, children: [], hidden: false, setAttribute(name, value) { this[name] = value },
     addEventListener(name, handler) { listeners[name] = handler },
     append(...children) { this.children.push(...children) },
   })
@@ -86,6 +86,10 @@ test('filtered rows append once per frame, preserve matching text, and expire wi
   queue.shift()()
   const first = rows.firstElementChild
   assert.equal(rows.childElementCount, 1)
+  const marker = first.children[1].children[0]
+  assert.equal(marker['aria-label'], 'Warning')
+  assert.equal(marker.role, 'img')
+  assert.match(marker.innerHTML, /<svg/)
   assert.deepEqual(first.children[2].children.filter(c => c.tag === 'mark').map(c => c.textContent), ['[foo.*]', '[FOO.*]'])
   output.scrollTop = 150
   listeners.scroll()
@@ -126,6 +130,33 @@ test('crash copy is escaped, conditional on confidence, ordered and honest about
   const unknown = renderCrashCard({ ...crash, confidence: 'unknown', exitCode: null, faultingModule: null })
   assert.match(unknown, /Possible cause · A &lt;fault&gt; &amp; a warning\./)
   assert.doesNotMatch(unknown, /<code|0x|driver\.dll|null/)
+})
+
+test('a crash is announced once outside Play and never announced again after viewing the card', () => {
+  const elements = {}
+  globalThis.document = { getElementById: id => elements[id] }
+  state.process = { kind: 'play', active: false, failed: true, crash }
+  updateCrashCard()
+  const notice = state.notice
+  assert.equal(notice.actions[0].action, 'view-crash')
+  assert.equal(notice.actions[0].label, 'View crash details')
+  updateCrashCard()
+  assert.equal(state.notice, notice)
+  elements['crash-card'] = { hidden: true, scrollIntoView() {} }
+  elements['dismiss-crash'] = elements['view-crash-log'] = {}
+  updateCrashCard()
+  assert.equal(state.notice, undefined)
+  delete elements['crash-card']
+  updateCrashCard()
+  assert.equal(state.notice, undefined)
+  state.process = { active: true, crash: null }
+  updateCrashCard()
+  state.process = { active: false, failed: true, crash }
+  updateCrashCard()
+  assert.equal(state.notice.actions[0].action, 'view-crash')
+  state.process = { active: true, crash: null }
+  updateCrashCard()
+  assert.equal(state.notice, undefined)
 })
 
 test('a crash replaces the failure notice, View log resets stale filters, and dismissal survives remount', () => {

@@ -36,6 +36,9 @@ test('Windows display language, regional aliases and manual overrides', async ()
   assert.deepEqual(document.documentElement, { lang: 'ar', dir: 'rtl' })
   assert.match(t('Play'), /\p{Script=Arabic}/u)
   assert.match(t('Missing: {0}', 'abc.ini'), /\u2068abc.ini\u2069/)
+  assert.ok(t('{0}/{1} Verified', 2, 4).includes('\u2066\u20682\u2069/\u20684\u2069\u2069'))
+  assert.equal(t('{0} / {1}', '٢٤٠', '٤٨٠'), '\u2066\u2068٢٤٠\u2069 / \u2068٤٨٠\u2069\u2069')
+  assert.match(t('{0} MiB', 5.7) + ' / ' + t('{0} MiB', 9.5), /5\.7.*MiB\u2069\u200e \/ \u200e\u2066.*9\.5.*MiB/)
   await setLanguage('en', 'ar-EG')
   assert.deepEqual(document.documentElement, { lang: 'en', dir: 'ltr' })
   assert.equal(t('Play'), 'Play')
@@ -185,7 +188,7 @@ test('the Prepare drawer localizes memory limits separately from progress and cl
   const names = ['resetLiveMetrics', 'ingestLogMetrics', 'updateShaderDrawer']
   const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   const notice = {}, progress = {}, percent = {}
-  const elements = { 'shader-drawer': {}, 'shader-compile-limit': notice, 'shader-msg': progress, 'shader-pct': percent }
+  const elements = { 'shader-drawer': {}, 'shader-compile-limit': notice, 'shader-msg': progress, 'shader-pct': percent, 'shader-c-translated': {} }
   const state = { process: { active: true, kind: 'shaders' }, ShaderStats, el: id => elements[id], t, getLanguage }
   runInNewContext(launcherScript(functions.map(fn => fn.getText()).join('\n')), state)
   state.resetLiveMetrics('shaders')
@@ -198,7 +201,8 @@ test('the Prepare drawer localizes memory limits separately from progress and cl
     assert.equal(notice.textContent, t('Windows is near its commit limit. Worker limit reduced to {0}.', 2), code)
     log('COMPILE_LIMIT ram 1')
     assert.equal(notice.textContent, t('Available RAM is low. Worker limit reduced to {0}.', 1), code)
-    assert.equal(progress.textContent, t('Translating shaders · {0} / {1}', '2', '5'), code)
+    assert.equal(progress.textContent, t('Translating shaders'), code)
+    assert.equal(elements['shader-c-translated'].textContent, t('{0} / {1}', (2).toLocaleString(code), (5).toLocaleString(code)), code)
     assert.equal(percent.textContent, '40%')
     log('COMPILE_LIMIT none 0')
     assert.equal(notice.hidden, true)
@@ -352,7 +356,7 @@ function requiredMessages() {
 
 test('startup recovery renders localized notices and opens only the relevant destination', async () => {
   const names = [
-    'refineFailureNotice', 'setNotice', 'renderNotice', 'runAction', 'normalizeTab', 'selectTab', 'refreshRuntimes',
+    'refineFailureNotice', 'setNotice', 'renderNotice', 'runAction', 'normalizeTab', 'selectTab', 'refreshRuntimes', 'selectSettingsSection',
     'pickPath', 'wireEvents', 'handleBindingClick', 'handleBindingChange', 'handleBindingRange', 'createLogRowElement', 'formatPlainLog',
   ]
   const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
@@ -371,7 +375,7 @@ test('startup recovery renders localized notices and opens only the relevant des
     }
   }
   const state = {
-    Element, capturedButton: null, drawSettingsTabContent() {}, settingsTab: "keybinds", refreshPcChecks() {},
+    Element, capturedButton: null, drawSettingsTabContent() {}, settingsTab: "keybinds", async refreshPcChecks() {}, updateSystemBadge() {},
     app: { addEventListener(type, handler) { handlers[type] = handler } },
     document: {
       addEventListener(type, handler) { capture[type] = handler },
@@ -400,7 +404,7 @@ test('startup recovery renders localized notices and opens only the relevant des
     },
     async changePath(key, path) { calls.push([key, path]) },
   }
-  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  runInNewContext(launcherScript(functions.map(node => node.getText().replace(/^export /, '')).join('\n')), state)
   const show = startupError => {
     const { text, actions } = state.refineFailureNotice({ startupError, message: 'original diagnostic' })
     state.setNotice(text, true, actions)
@@ -553,6 +557,9 @@ test('GPU removal preserves the verified reason and reserves memory advice for V
   }
   assert.equal(notice(prefix + hung + '.', 'shaders').text, 'GPU failure (0x887A0005)')
   assert.equal(notice('Out of VRAM').actions[0].action, 'setup-apply-all')
+  assert.match(notice('Out of VRAM').text, /PC recommendations in System/)
+  assert.equal(notice('Out of VRAM').actions[1].label, 'Open System')
+  assert.equal(notice('Windows ran out of virtual memory / pagefile').actions[0].label, 'Open System')
   state.setupChecks = []
   assert.equal(notice(prefix + hung + '.').text, 'GPU failure (0x887A0005) · ' + hung)
   assert.match(notice('Out of VRAM').text, /To reduce GPU memory pressure: .*Texture Detail/)
@@ -609,7 +616,7 @@ test('trigger hints keep the correct pressure shortcuts in every language', asyn
   }
 })
 
-test('on-foot layout is a single localized switch reflecting the saved preference', async () => {
+function keyboardFixture() {
   const functions = statements.filter(node =>
     ts.isFunctionDeclaration(node) && ['renderBindingSwitch', 'renderKeybindsTab'].includes(node.name?.text))
   const state = {
@@ -619,6 +626,11 @@ test('on-foot layout is a single localized switch reflecting the saved preferenc
     t, tx: (...args) => esc(t(...args)), esc, renderSwitch, renderChoices,
   }
   runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  return state
+}
+
+test('on-foot layout is a single localized switch reflecting the saved preference', async () => {
+  const state = keyboardFixture()
   for (const code of ['en', ...languages]) {
     await setLanguage(code, null)
     for (const enabled of [false, true]) {
@@ -632,6 +644,17 @@ test('on-foot layout is a single localized switch reflecting the saved preferenc
       assert.ok(html.includes(esc(t(autoPadLayoutControl.description))), code)
     }
   }
+})
+
+test('conflict buttons name the binding they remove and distinguish multiple keys', async () => {
+  await setLanguage('en', null)
+  const state = keyboardFixture()
+  state.bindingsState.keys = { Headlights: ['H'], Horn: ['H'], B: ['Space', 'Backspace'], X: ['Space'] }
+  state.formatKeyLabel = String
+  const html = state.renderKeybindsTab()
+  assert.match(html, /data-kb-remove="B" data-kb-index="0"\s*aria-label="(Clear [^"]+) · Space">\1<\/button>/)
+  assert.match(html, /Also bound to Horn ·\s*<button [^>]*data-kb-remove="Headlights" data-kb-index="0"\s*>Clear Headlights<\/button>/)
+  assert.match(html, /Also bound to Headlights ·\s*<button [^>]*data-kb-remove="Horn" data-kb-index="0"\s*>Clear Horn<\/button>/)
 })
 
 test('aircraft bindings match F10 defaults and have translated controls', async () => {
