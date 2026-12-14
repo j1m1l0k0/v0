@@ -3142,12 +3142,14 @@ fn inject_p11_split(list: usize, base: usize) -> bool {
 /// engine's global var ID at `base + id_rva`, matching `0x3574440` / `0x1d9c50`.
 #[inline]
 unsafe fn bind_static_cbv(base: usize, gctx: usize, id_rva: usize, cbv_rva: usize) {
+    // `gctx + 0x5540` holds 8-byte CBV pointers up to `gctx + 0x70C0` (`0x1B80 / 8 = 880` slots).
+    const MAX_GLOBAL_CBV_SLOTS: usize = (0x70C0 - 0x5540) / 8;
     unsafe {
         let id = *((base + id_rva) as *const u16) as u32;
-        if id == 0 {
+        let slot = (id >> 2) as usize;
+        if id == 0 || slot >= MAX_GLOBAL_CBV_SLOTS {
             return;
         }
-        let slot = (id >> 2) as usize;
         let cbv = (base + cbv_rva) as u64;
         let cell = (gctx + 0x5540 + slot * 8) as *mut u64;
         if cell.read() != cbv {
