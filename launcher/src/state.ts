@@ -60,6 +60,7 @@ class LauncherState {
   pendingSettingWrites: Values = {}
   settingFlushTimer: number | undefined
   savingCount = 0
+  saveError: { message: string; retry?: () => Promise<void> } | undefined
   saveFlashText = ''
   saveFlashTimer: number | undefined
   ready = false
@@ -96,7 +97,7 @@ class LauncherState {
   lookKeysOpen = false
   telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
   shaderStats = new ShaderStats()
-  shaderResult: { interrupted: boolean } | undefined
+  shaderResult: { interrupted: boolean; notice?: LauncherState['notice'] } | undefined
   mods: ModList | undefined
   modsBusy = false
   modsRequest = 0

@@ -100,6 +100,8 @@ export default {
   "Game & Launcher": "Игра и лаунчер",
   "Also bound to {0}": "На эту же клавишу назначено: {0}",
   "Auto keeps the camera free for 1.5 seconds after mouse movement. Press F8 to switch modes.": "В режиме «Авто» камера остаётся свободной 1,5 с после движения мыши. Для смены режима нажмите F8.",
+  "Save failed": "Save failed",
+  "Wait for shader preparation to finish before changing paths or importing saves.": "Wait for shader preparation to finish before changing paths or importing saves.",
   "Search settings…": "Поиск по настройкам…",
   "Search settings": "Поиск по настройкам",
   "Changed": "Изменённые",

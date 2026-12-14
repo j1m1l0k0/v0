@@ -104,6 +104,8 @@ export default {
   "Game & Launcher": "게임 및 런처",
   "Also bound to {0}": "이 키를 함께 쓰는 동작: {0}",
   "Auto keeps the camera free for 1.5 seconds after mouse movement. Press F8 to switch modes.": "자동 모드에서는 마우스를 움직인 후 1.5초 동안 카메라가 자동 정렬되지 않습니다. F8을 눌러 모드를 전환하세요.",
+  "Save failed": "Save failed",
+  "Wait for shader preparation to finish before changing paths or importing saves.": "Wait for shader preparation to finish before changing paths or importing saves.",
   "Search settings…": "설정 검색…",
   "Search settings": "설정 검색",
   "Changed": "변경됨",

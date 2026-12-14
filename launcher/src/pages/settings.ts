@@ -111,7 +111,8 @@ function renderSettings(): string {
       <button type="button" class="btn sm" id="changed-filter" data-action="changed-filter" aria-pressed="${state.changedOnly}">
         ${tx('Changed')} <b id="changed-count"></b>
       </button>
-      <button type="button" class="btn sm ghost" id="reset-tab-btn" data-action="reset-tab">
+      <button type="button" class="btn sm ghost" id="reset-tab-btn" data-action="reset-tab"
+        title="${tx('Reset section')}" aria-label="${tx('Reset section')}">
         ${icons.revert}<span>${tx('Reset section')}</span>
       </button>
       <span class="sync-pill" id="settings-sync-pill" role="status"></span>

@@ -1,22 +1,32 @@
 import { segmentedTitleControls, titleSwitchOff } from './controls'
 import { flashSaved, setNotice, updateSyncPill } from './feedback'
 import { t } from './i18n'
-import { formatChoiceLabel, frameGenerationOptions, settingValue } from './render'
+import { el, formatChoiceLabel, frameGenerationOptions, settingValue } from './render'
 import { vendor } from './runtimePlan'
 import { state } from './state'
 import { type LinuxOptions, type Values } from './types'
 import { views } from './views'
 import { invoke } from '@tauri-apps/api/core'
 
-function reportSaveFailure(error: unknown): void {
+function reportSaveFailure(error: unknown, retry?: () => Promise<void>): void {
+  // flushPendingWrites tracks failure identity independently of the visible feedback.
   state.lastSaveFailure = { error }
-  setNotice(error, true)
+  if (state.saveFlashTimer !== undefined) window.clearTimeout(state.saveFlashTimer)
+  state.saveFlashText = ''
+  const hasStatus = !!el('settings-sync-pill')
+  if (hasStatus) {
+    state.saveError = { message: String(error), retry }
+    updateSyncPill()
+  }
+  // Keep detailed instructions for failures that need a manual fix.
+  if (!hasStatus || !retry) setNotice(error, true)
 }
 
 type ConfigEdit = { key: 'cacheDir' | 'larpExe' | 'gameDir', value: string, gameFile?: string } | { key: 'linux', value: LinuxOptions } | { key: 'rememberWindowState', value: boolean }
 
-function saveConfig(flashLabel?: string, edit?: ConfigEdit): Promise<void> {
+function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Promise<void>): Promise<void> {
   const snapshot = structuredClone(state.config)
+  state.saveError = undefined
   state.savingCount++
   updateSyncPill()
   const write = state.configQueue.then(async () => {
@@ -48,7 +58,12 @@ function saveConfig(flashLabel?: string, edit?: ConfigEdit): Promise<void> {
     .then(() => {
       if (flashLabel) flashSaved(t('Saved · {0}', t(flashLabel)))
     })
-    .catch(reportSaveFailure)
+    .catch(error => {
+      // Paths and runners require their own validation and follow-up effects.
+      // Retry ordinary changes against the latest config, never the old snapshot.
+      const retry = edit ? retryEdit : () => saveConfig(flashLabel ?? t('Settings')).catch(() => undefined)
+      reportSaveFailure(error, retry)
+    })
     .finally(() => {
       state.savingCount = Math.max(0, state.savingCount - 1)
       updateSyncPill()
@@ -69,6 +84,7 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
     return Promise.resolve()
   }
 
+  state.saveError = undefined
   state.savingCount++
   const request = ++state.settingsRequest
   updateSyncPill()
@@ -83,7 +99,14 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
     })
     .catch(error => {
       failed = true
-      reportSaveFailure(error)
+      // Never offer an older batch over an edit that has already superseded it.
+      const retry = request !== state.settingsRequest ? undefined : async () => {
+        if (dataDir !== state.config.paths.dataDir || Object.keys(state.pendingSettingWrites).length) return
+        state.pendingSettingWrites = { ...batch }
+        await flushSettingWrites(flashLabel ?? t('Settings'))
+        views.refreshSettingsViewPreservingFocus()
+      }
+      reportSaveFailure(error, retry)
     })
     .finally(() => {
       state.savingCount = Math.max(0, state.savingCount - 1)

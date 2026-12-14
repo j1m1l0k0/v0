@@ -5,6 +5,7 @@ import { saveConfig } from '../persistence'
 import { el, tx } from '../render'
 import { state } from '../state'
 import { renderSwitch } from '../ui'
+import { views } from '../views'
 
 let savingWindowState: boolean | undefined
 let editingShortcut = false
@@ -34,12 +35,17 @@ export function renderLauncherRows(): string {
     </div>`}`
 }
 
-export async function setWindowPreference(input: HTMLInputElement): Promise<void> {
+export async function setWindowPreference(input: HTMLInputElement, value = input.checked): Promise<void> {
   if (state.updateInstalling || savingWindowState !== undefined) return
-  savingWindowState = input.checked
+  savingWindowState = value
   input.disabled = true
   try {
-    await saveConfig(undefined, { key: 'rememberWindowState', value: input.checked })
+    await saveConfig(undefined, { key: 'rememberWindowState', value }, async () => {
+      // The row may have been rebuilt by search or a background refresh.
+      const current = el<HTMLInputElement>('launcher-rememberWindowState') ?? input
+      await setWindowPreference(current, value)
+      views.refreshSettingsViewPreservingFocus()
+    })
     flashSaved(t('Saved'))
   } catch {
     // The shared queue reports the error and leaves the committed value intact.

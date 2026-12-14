@@ -102,6 +102,8 @@ export default {
   "Game & Launcher": "اللعبة والمشغّل",
   "Also bound to {0}": "إجراءات أخرى للمفتاح نفسه: {0}",
   "Auto keeps the camera free for 1.5 seconds after mouse movement. Press F8 to switch modes.": "في الوضع التلقائي تبقى الكاميرا حرة لمدة 1.5 ثانية بعد تحريك الفأرة. اضغط F8 لتبديل الوضع.",
+  "Save failed": "Save failed",
+  "Wait for shader preparation to finish before changing paths or importing saves.": "Wait for shader preparation to finish before changing paths or importing saves.",
   "Search settings…": "البحث في الإعدادات…",
   "Search settings": "البحث في الإعدادات",
   "Changed": "المعدّلة",

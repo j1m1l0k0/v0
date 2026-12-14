@@ -137,6 +137,28 @@ test('a data folder change refreshes only bindings that follow the default locat
   }
 })
 
+test('first-run confirmation updates the live status before import settles', async () => {
+  const s = fixture()
+  s.tab = 'Play'
+  const live = { textContent: 'Checking…' }
+  s.el = id => id === 'setup-import-status' ? live : null
+  const decision = Promise.withResolvers()
+  s.confirmSaveImport = () => decision.promise
+  const done = s.importSaveSource(automatic)
+  s.requests[0].resolve({ source: 'source', dataDir: 'A' })
+  await tick()
+  assert.equal(live.textContent, 'Checking…')
+  decision.resolve(true)
+  await tick()
+  assert.equal(s.requests[1].command, 'import_save_slots')
+  assert.equal(s.setupBusy, 'saves-import')
+  assert.equal(live.textContent, 'translated Importing saves…')
+  s.requests[1].resolve({ message: 'Imported', slots: 1 })
+  await done
+  assert.equal(s.setupBusy, null)
+  s.requests.at(-1).resolve([])
+})
+
 test('import success and late errors belong only to the original source and destination', async () => {
   const s = fixture()
   const button = { dataset: { source: 'source', destination: 'A' } }

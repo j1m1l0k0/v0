@@ -236,6 +236,9 @@ async function importSaveSource(src: SaveSource): Promise<ImportResult | null> {
       if (!active() || !await confirmSaveImport(preview)) return null
       if (!active() || isBusyProcess() || state.updateInstalling || state.runtimeBusy) return null
       state.setupBusy = 'saves-import'
+      // Update the existing live region after the confirmation dialog closes.
+      const status = el('setup-import-status')
+      if (status) status.textContent = t('Importing saves…')
       redrawSaves()
       const result = await importSaves(preview, src.label)
       state.setupResults[key] = result.message

@@ -18,6 +18,14 @@ function setNotice(text?: unknown, error = false, actions?: NoticeAction[]): voi
   if (recovery) el('notice')?.scrollIntoView({ block: 'nearest' })
 }
 
+function renderNoticeActions(actions?: NoticeAction[]): string {
+  return actions?.length
+    ? `<div class="notice-actions">${actions
+        .map(a => `<button type="button" class="btn sm${a.primary ? ' primary' : ''}" data-action="${esc(a.action)}"><span>${tx(a.label)}</span></button>`)
+        .join('')}</div>`
+    : ''
+}
+
 function renderNotice(): void {
   const host = el('notice')
   if (!host) return
@@ -27,16 +35,14 @@ function renderNotice(): void {
   }
   host.hidden = false
   host.classList.toggle('error', state.notice.error)
-  const actionsHtml = state.notice.actions?.length
-    ? `<div class="notice-actions">${state.notice.actions
-        .map(a => `<button type="button" class="btn sm${a.primary ? ' primary' : ''}" data-action="${esc(a.action)}"><span>${tx(a.label)}</span></button>`)
-        .join('')}</div>`
-    : ''
+  const actionsHtml = renderNoticeActions(state.notice.actions)
   host.innerHTML = `<div class="notice-body"><span>${esc(backendText(state.notice.text))}</span>${actionsHtml}</div>
     <button type="button" class="notice-close" data-action="dismiss-notice" aria-label="${tx('Dismiss notice')}">${icons.close}</button>`
 }
 
 function flashSaved(label: string): void {
+  // A concurrent successful write must not mask a failed part of the same edit.
+  if (state.saveError) return
   state.saveFlashText = label
   window.clearTimeout(state.saveFlashTimer)
   updateSyncPill()
@@ -49,6 +55,26 @@ function flashSaved(label: string): void {
 function updateSyncPill(): void {
   const pill = el('settings-sync-pill')
   if (!pill) return
+  const failure = state.saveError
+  if (failure && !state.savingCount) {
+    // Keep the live region and a focused Retry button stable across chrome updates.
+    if (pill.classList.contains('is-error') && pill.title === backendText(failure.message) &&
+        !!pill.querySelector('button') === !!failure.retry) return
+    pill.hidden = false
+    pill.classList.remove('is-busy', 'is-flash')
+    pill.classList.add('is-error')
+    pill.title = backendText(failure.message)
+    pill.role = 'alert'
+    pill.innerHTML = `<span>${tx('Save failed')}</span>${failure.retry
+      ? `<button type="button" class="link-btn">${tx('Retry')}</button>` : ''}`
+    const retry = pill.querySelector('button')
+    if (retry) retry.onclick = () => {
+      if (!state.updateInstalling) void state.saveError?.retry?.()
+    }
+    return
+  }
+  pill.role = 'status'
+  pill.classList.remove('is-error')
   pill.hidden = state.tab === 'Play' && !state.savingCount && !state.saveFlashText
   if (pill.hidden) return
   if (state.savingCount > 0) {
@@ -78,4 +104,4 @@ function flashCopied(button: HTMLButtonElement, ms: number): void {
   copyFeedback.set(button, { html, timer })
 }
 
-export { flashCopied, flashSaved, renderNotice, setNotice, updateSyncPill }
+export { flashCopied, flashSaved, renderNotice, renderNoticeActions, setNotice, updateSyncPill }

@@ -102,6 +102,8 @@ export default {
   "Game & Launcher": "Oyun ve başlatıcı",
   "Also bound to {0}": "Bu tuşa atanan diğer eylemler: {0}",
   "Auto keeps the camera free for 1.5 seconds after mouse movement. Press F8 to switch modes.": "Otomatik modda, fareyi hareket ettirdikten sonra kamera 1,5 saniye serbest kalır. Mod değiştirmek için F8'e basın.",
+  "Save failed": "Save failed",
+  "Wait for shader preparation to finish before changing paths or importing saves.": "Wait for shader preparation to finish before changing paths or importing saves.",
   "Search settings…": "Ayarlarda ara…",
   "Search settings": "Ayarlarda ara",
   "Changed": "Değişenler",

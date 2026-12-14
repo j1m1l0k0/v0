@@ -149,12 +149,14 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
 }
 
 function showProcessResult(status: DiagnosticStatus): void {
-  // Play owns the structured recovery UI. Shader failures and launches
-  // without a crash record still need the original actionable notice.
+  // Guided setup renders the same diagnosis and recovery inside its shader step.
   if (status.crash) return
+  if (status.kind === 'shaders' && status.failed && state.firstRunPending &&
+      state.tab === 'Play' && state.pathStates.cacheDir.state === 'ok') return
   if (status.failed && status.message) {
     const refined = refineFailureNotice(status)
     setNotice(refined.text, true, refined.actions)
+    if (status.kind === 'shaders' && state.shaderResult) state.shaderResult.notice = state.notice
   } else {
     setNotice(status.message, status.failed)
   }
@@ -405,6 +407,7 @@ export {
   appendLogs,
   logsPage,
   refreshLogs,
+  refineFailureNotice,
   renderLogActions,
   runLogAction,
   setAutoScroll,

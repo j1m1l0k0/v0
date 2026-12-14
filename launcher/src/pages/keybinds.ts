@@ -210,6 +210,7 @@ function persistBindings(label = t('Saved'), reset = false): Promise<void> {
     state.bindingsState = undefined
     views.drawSettingsTabContent()
   }
+  state.saveError = undefined
   state.savingCount++
   updateSyncPill()
   state.bindingsQueue = state.bindingsQueue.then(async () => {

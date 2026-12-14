@@ -27,7 +27,7 @@ import { state } from '../state'
 import { type LogLine, type ProcessKind } from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
-import { firstRunSubtitle, renderFirstRunSetup, showFirstRun } from './first-run'
+import { firstRunSubtitle, renderFirstRunSetup, showFirstRun, updateFirstRunActions } from './first-run'
 
 function resetLiveMetrics(kind: ProcessKind): void {
   state.telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
@@ -292,6 +292,7 @@ function renderPlay(): string {
 const playPage: Page = {
   render: renderPlay, restoreFocus: true,
   update() {
+    if (showFirstRun()) updateFirstRunActions()
     updateFactsBar()
     const quick = el('quick-graphics-body')
     if (quick) quick.classList.toggle('playing', isPlaying())

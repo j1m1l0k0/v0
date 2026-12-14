@@ -104,6 +104,8 @@ export default {
   "Game & Launcher": "遊戲與啟動器",
   "Also bound to {0}": "此鍵也用於：{0}",
   "Auto keeps the camera free for 1.5 seconds after mouse movement. Press F8 to switch modes.": "選「自動」時，移動滑鼠後可自由轉動鏡頭 1.5 秒。按 F8 切換模式。",
+  "Save failed": "Save failed",
+  "Wait for shader preparation to finish before changing paths or importing saves.": "Wait for shader preparation to finish before changing paths or importing saves.",
   "Search settings…": "搜尋設定…",
   "Search settings": "搜尋設定",
   "Changed": "已變更",

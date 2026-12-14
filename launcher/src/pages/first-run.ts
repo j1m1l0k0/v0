@@ -1,8 +1,8 @@
-import { renderRunnerSetup } from '../runner-settings'
+import { renderRunnerSetup, runnerBlocked } from '../runner-settings'
 import type { ImportResult } from '../api/saves'
 import { backendText } from '../backend-text'
 import { icons } from '../controls'
-import { setNotice } from '../feedback'
+import { renderNoticeActions, setNotice } from '../feedback'
 import { t } from '../i18n'
 import { saveConfig } from '../persistence'
 import { shadersReady } from '../preparation'
@@ -10,6 +10,7 @@ import { el, isBusyProcess, tx } from '../render'
 import { state } from '../state'
 import { esc } from '../ui'
 import { views } from '../views'
+import { refineFailureNotice } from './logs'
 import { importSaveSource, refreshSaveSources } from './saves'
 import { saveDate, slotCount } from './saves/confirm'
 import './first-run.css'
@@ -72,6 +73,28 @@ function takeStepError(before: typeof state.notice): string | undefined {
   return notice.text
 }
 
+function setupBlocked(action: string): boolean {
+  if (!state.firstRunPending || state.updateInstalling || state.setupBusy || finishing) return true
+  if (action === 'finish' || action === 'skip') return false
+  if ((action === 'gameDir' || action === 'larpExe') && state.pathStates[action].detail === 'Checking…') return true
+  return isBusyProcess() || state.runtimeBusy || (action === 'prepare' && state.modsBusy)
+}
+
+// Starting a process or opening a picker can lock the controls without remounting Play.
+export function updateFirstRunActions(): void {
+  // A failure received on another page already has a shell notice. Only retire
+  // that exact notice once the recovery actions are mounted here.
+  if (state.shaderResult?.notice && state.shaderResult.notice === state.notice && el('setup-shader-recovery')) setNotice()
+  for (const button of document.querySelectorAll<HTMLButtonElement>('.setup-step [data-onboard]')) {
+    button.disabled = setupBlocked(button.dataset.onboard!)
+  }
+  for (const button of document.querySelectorAll<HTMLButtonElement>('.setup-step [data-runner-action]')) {
+    button.disabled = runnerBlocked()
+  }
+  const source = el<HTMLSelectElement>('setup-source')
+  if (source) source.disabled = setupBlocked('import')
+}
+
 function pathStep(key: SetupPath, current: boolean): string {
   const game = key === 'gameDir'
   const check = state.pathStates[key]
@@ -89,13 +112,13 @@ function pathStep(key: SetupPath, current: boolean): string {
     : error ? '' : `<small>${file ? tx('Choose the game executable or its folder') : game ? tx('Select the folder where the game is installed.') : tx('Choose the VODKA core from your installation.')}</small>`
   if (fixed && !done) {
     return step(2, current ? 'now' : 'later', title, checking ? detail : errorLine(error || t('Check the bundled core and extract the complete archive.')),
-      facts.runtimeDir && !checking ? `<button type="button" class="btn sm" data-runner-action="repair">${tx('Use bundled core')}</button>` : '')
+      facts.runtimeDir && !checking ? `<button type="button" class="btn sm" data-runner-action="repair"${runnerBlocked() ? ' disabled' : ''}>${tx('Use bundled core')}</button>` : '')
   }
   const button = !game && (done || !current || checking) ? '' : `
     <button type="button" class="btn sm${done ? ' ghost' : ' primary'}" id="${game ? 'choose-game' : 'choose-core'}"
-      data-onboard="${key}"${checking || state.setupBusy === 'setup-path' || isBusyProcess() ? ' disabled' : ''}>
+      data-onboard="${key}"${setupBlocked(key) ? ' disabled' : ''}>
       ${done ? tx('Change') : icons.folder + (game ? tx('Choose folder') : tx('Locate core'))}
-    </button>${file ? `<button type="button" class="btn sm" data-runner-action="gameFile">${tx('Choose file')}</button>` : ''}`
+    </button>${file ? `<button type="button" class="btn sm" data-runner-action="gameFile"${runnerBlocked() ? ' disabled' : ''}>${tx('Choose file')}</button>` : ''}`
   return step(game ? 1 : 2, done ? 'done' : current ? 'now' : 'later', title, detail + (error ? errorLine(error) : ''), button)
 }
 
@@ -124,14 +147,15 @@ function savesStep(): string {
     return step(3, 'done', title, `<small role="status">${summary}</small>`)
   }
   const sources = state.saveSources?.filter(src => src.dataDir !== dataDir) ?? []
-  const disabled = state.setupBusy?.startsWith('saves-') ? ' disabled' : ''
-  const skip = `<button type="button" class="btn sm ghost" id="setup-skip" data-onboard="skip"${disabled}>${tx('Skip')}</button>`
-  const later = `<small>${tx('Import later from Saves')}</small>`
+  const disabled = setupBlocked('import') ? ' disabled' : ''
+  const skip = `<button type="button" class="btn sm ghost" id="setup-skip" data-onboard="skip"${setupBlocked('skip') ? ' disabled' : ''}>${tx('Skip')}</button>`
+  const importing = state.setupBusy === 'saves-preview' || state.setupBusy === 'saves-import'
+  const later = importing ? '' : `<small>${tx('Import later from Saves')}</small>`
   const error = importError?.destination === dataDir ? importError.message : state.saveSourcesNotice?.text
   let detail = ''
   let actions = skip
-  if (state.setupBusy === 'saves-preview' || state.setupBusy === 'saves-import') {
-    detail = `<small role="status">${state.setupBusy === 'saves-preview' ? tx('Checking…') : tx('Importing saves…')}</small>`
+  if (importing) {
+    detail = `<small role="status" id="setup-import-status">${state.setupBusy === 'saves-preview' ? tx('Checking…') : tx('Importing saves…')}</small>`
   } else if (sources.length) {
     const description = (src: typeof sources[number]) => tx('{0} · {1} · newest {2}', t(src.label), slotCount(src.slots), saveDate(src.newest))
     detail = sources.length === 1 ? `<small>${description(sources[0])}</small>` : `
@@ -146,7 +170,7 @@ function savesStep(): string {
   } else if (state.saveSources === null) {
     detail = `<small role="status">${tx('Looking for saves…')}</small>`
   } else if (error) {
-    actions += `<button type="button" class="btn sm" data-onboard="retry">${tx('Try again')}</button>`
+    actions += `<button type="button" class="btn sm" data-onboard="retry"${disabled}>${tx('Try again')}</button>`
   } else {
     detail = `<small>${tx('No other saves found.')}</small>`
   }
@@ -161,17 +185,22 @@ function shaderStep(): string {
   const process = state.process?.kind === 'shaders' ? state.process : undefined
   const prepared = shadersReady()
   let detail = `<small>${tx('Recommended to reduce stutter in new areas.')}</small>`
-  if (process?.active) detail = `<small role="status">${tx('Preparation continues after setup.')}</small>`
-  else if (prepareError) detail = errorLine(prepareError)
+  if (process?.active) {
+    const message = current ? tx('Preparation continues after setup.')
+      : tx('Wait for shader preparation to finish before changing paths or importing saves.')
+    detail = `<small role="status">${message}</small>`
+  } else if (prepareError) detail = errorLine(prepareError)
   else if (process?.cancelled) detail = `<small role="status">${esc(backendText(process.message))}</small>`
-  else if (process?.failed) detail = errorLine(process.message)
-  else if (prepared) detail = ''
+  else if (process?.failed) {
+    const failure = refineFailureNotice(process)
+    detail = `<div id="setup-shader-recovery">${errorLine(failure.text)}${renderNoticeActions(failure.actions)}</div>`
+  } else if (prepared) detail = ''
   const later = !prepared && !process?.active
   const actions = current ? `
-    <button type="button" class="btn sm${later ? ' ghost' : ' primary'}" id="setup-finish" data-onboard="finish"${finishing ? ' disabled' : ''}>
+    <button type="button" class="btn sm${later ? ' ghost' : ' primary'}" id="setup-finish" data-onboard="finish"${setupBlocked('finish') ? ' disabled' : ''}>
       ${later ? tx('Later') : tx('Finish setup')}
     </button>
-    ${later ? `<button type="button" class="btn sm primary" id="setup-prepare" data-onboard="prepare" data-process="shaders">
+    ${later ? `<button type="button" class="btn sm primary" id="setup-prepare" data-onboard="prepare" data-process="shaders"${setupBlocked('prepare') ? ' disabled' : ''}>
       ${icons.shaders}${tx('Prepare')}
     </button>` : ''}` : ''
   const status = current || needsCache ? 'now' : 'later'
@@ -203,6 +232,7 @@ export function renderFirstRunSetup(): string {
 async function finishSetup(): Promise<void> {
   if (!state.firstRunPending || finishing || !state.ready) return
   finishing = true
+  views.updateChrome()
   try {
     // A fully auto-detected installation may never have needed a config write.
     if (state.boot.firstRun) await saveConfig()
@@ -213,8 +243,7 @@ async function finishSetup(): Promise<void> {
     // The save queue shows the error. Leave Finish available to retry.
   } finally {
     finishing = false
-    const button = el<HTMLButtonElement>('setup-finish')
-    if (button) button.disabled = false
+    views.updateChrome()
   }
 }
 
@@ -228,9 +257,8 @@ export function firstRunProcessChanged(): void {
 
 export async function runFirstRunAction(button: HTMLButtonElement, pick: PickPath, prepare: Prepare): Promise<void> {
   const action = button.dataset.onboard
-  if (!state.firstRunPending || state.tab !== 'Play' || state.updateInstalling || state.setupBusy || finishing) return
+  if (!action || state.tab !== 'Play' || setupBlocked(action)) return
   if (action === 'gameDir' || action === 'larpExe') {
-    if (isBusyProcess()) return
     pathError = undefined
     state.setupBusy = 'setup-path'
     views.updateChrome()
@@ -263,7 +291,7 @@ export async function runFirstRunAction(button: HTMLButtonElement, pick: PickPat
   } else if (action === 'import' && button.dataset.destination === destination) {
     const source = el<HTMLSelectElement>('setup-source')?.value ?? button.dataset.source
     const src = state.saveSources?.find(item => item.dataDir === source)
-    if (!src || isBusyProcess()) return
+    if (!src) return
     selectedSource = source
     importError = undefined
     const before = state.notice
@@ -278,7 +306,7 @@ export async function runFirstRunAction(button: HTMLButtonElement, pick: PickPat
     redrawSetup(result ? 'setup-prepare' : 'setup-import')
   } else if (saves?.destination === destination) {
     if (action === 'finish') await finishSetup()
-    if (action === 'prepare' && !isBusyProcess()) {
+    if (action === 'prepare') {
       prepareError = undefined
       const before = state.notice
       await prepare('shaders')

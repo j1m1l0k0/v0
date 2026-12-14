@@ -28,6 +28,7 @@ html[dir="rtl"] .guided-setup .setup-step.done .step-copy small {
   text-align: start;
 }
 
+#setup-shader-recovery { display: grid; gap: 4px; }
 .guided-setup .step-copy .bad { color: var(--danger); }
 .guided-setup .later strong { color: var(--fg-muted); }
 .guided-setup .now strong { color: var(--accent); }

@@ -10,6 +10,7 @@
   background: var(--page);
 }
 .settings-tools .search-wrap { max-width: none; min-width: min(180px, 100%); }
+.settings-tools .search-wrap .input { padding-inline-end: 36px; text-overflow: ellipsis; }
 .settings-tools kbd {
   position: absolute;
   inset-inline-end: 10px;
@@ -24,6 +25,13 @@
 .settings-tools #changed-filter[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
 .settings-tools b, .settings-sections b { font-size: 12px; color: var(--accent); font-variant-numeric: tabular-nums; }
 .settings-tools .sync-pill { justify-content: flex-end; padding-inline: 0; }
+.sync-pill.is-error {
+  width: auto;
+  max-width: 100%;
+  color: var(--danger);
+  overflow: visible;
+}
+.sync-pill.is-error .link-btn { color: var(--fg); text-decoration: underline; }
 .settings-layout {
   display: grid;
   grid-template-columns: clamp(146px, 16.5vw, 180px) minmax(0, 1fr);
@@ -129,13 +137,15 @@
 /* The global keyboard legend rule forces LTR. Let logical insets follow
    the search field instead, including in Arabic. */
 html[dir="rtl"] #pane .settings-tools .search-wrap kbd { direction: inherit; }
-.settings-tools .sync-pill:not(.is-flash, .is-busy) { visibility: hidden; }
+.settings-tools .sync-pill:not(.is-flash, .is-busy, .is-error) { visibility: hidden; }
 .settings-group .callout { border-inline-start: none; }
 .settings-shell { container-type: inline-size; }
 @container (max-width: 635px) {
   .settings-tools { gap: 5px; }
   .settings-tools .search-wrap { min-width: 110px; }
-  .settings-tools .sync-pill { width: 96px; }
+  .settings-tools .sync-pill:not(.is-error) { width: 96px; }
+  .settings-tools #reset-tab-btn span { display: none; }
+  .settings-tools #reset-tab-btn { width: 32px; }
   .settings-tools .btn { padding-inline: 6px; }
   .settings-layout { grid-template-columns: 134px minmax(0, 1fr); gap: 12px; }
 }
