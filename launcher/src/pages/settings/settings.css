@@ -23,7 +23,7 @@
 .settings-tools [hidden], .settings-sections [hidden] { display: none; }
 .settings-tools #changed-filter[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
 .settings-tools b, .settings-sections b { font-size: 12px; color: var(--accent); font-variant-numeric: tabular-nums; }
-.settings-tools .sync-pill { justify-content: flex-end; }
+.settings-tools .sync-pill { justify-content: flex-end; padding-inline: 0; }
 .settings-layout {
   display: grid;
   grid-template-columns: clamp(146px, 16.5vw, 180px) minmax(0, 1fr);
@@ -78,6 +78,15 @@
 }
 .settings-group mark { background: var(--accent-soft); color: var(--accent); }
 .settings-group .reload-ini { align-self: end; }
+.settings-group .quick-runtime { grid-column: 1 / -1; }
+.upscaling-preset {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.upscaling-preset .setting-desc { flex: 1 1 180px; }
 .experimental-warning {
   padding: 12px 14px;
   border-radius: var(--r);
@@ -113,7 +122,6 @@
   .settings-group .callout { flex-wrap: wrap; }
 }
 @media (max-width: 860px) {
-  .settings-tools .sync-pill { width: 78px; }
   .settings-tools .btn { padding-inline: 6px; }
   .settings-layout { grid-template-columns: 132px minmax(0, 1fr); }
 }
@@ -127,7 +135,7 @@ html[dir="rtl"] #pane .settings-tools .search-wrap kbd { direction: inherit; }
 @container (max-width: 635px) {
   .settings-tools { gap: 5px; }
   .settings-tools .search-wrap { min-width: 110px; }
-  .settings-tools .sync-pill { width: 82px; }
+  .settings-tools .sync-pill { width: 96px; }
   .settings-tools .btn { padding-inline: 6px; }
   .settings-layout { grid-template-columns: 134px minmax(0, 1fr); gap: 12px; }
 }

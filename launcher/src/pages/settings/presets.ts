@@ -1,47 +1,19 @@
 import { icons } from '../../controls'
+import { upscalingPresetLabel } from '../../graphics-presets'
 import { t } from '../../i18n'
-import { dlssFgStackState, getFieldDimState, isBusyProcess, isNvidiaGpu, settingValue, tx } from '../../render'
-import { vendor } from '../../runtimePlan'
+import { getFieldDimState, isBusyProcess, isNvidiaGpu, settingValue, tx } from '../../render'
 import { state } from '../../state'
 import { esc } from '../../ui'
 
-function renderUpscalingCallout(): string {
+function renderUpscalingPreset(): string {
+  if (state.hardwarePending) return ''
   const nvidia = isNvidiaGpu()
-  const stack = dlssFgStackState()
-
-  if (!nvidia) {
-    return `
-      <div class="callout" role="note">
-        <div class="callout-body">
-          <span class="callout-icon">${icons.info}</span>
-          <p class="callout-text">
-            ${vendor(state.hardware) === 'amd' ? tx('Use FSR on Radeon. DLSS requires an NVIDIA RTX card.') : tx('Try FSR Quality with 2× frame generation on AMD or Intel.')}
-          </p>
-        </div>
-        <div class="callout-actions">
-          <button type="button" class="btn sm primary" data-action="apply-best-preset">${tx('Apply FSR 2× Setup')}</button>
-        </div>
-      </div>`
-  }
-
-  const needsInstall = stack.checked && (!stack.streamlineReady || !stack.mfgReady)
-  return `
-    <div class="callout" role="note">
-      <div class="callout-body">
-        <span class="callout-icon">${icons.spark}</span>
-        <p class="callout-text">
-          ${t('Use DLSS frame generation for smoother motion on RTX cards.')}
-        </p>
-      </div>
-      <div class="callout-actions">
-        ${
-          needsInstall
-            ? `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>${tx('Install DLSS FG + MFG')}</span></button>`
-            : ''
-        }
-        <button type="button" class="btn sm ${needsInstall ? '' : 'primary'}" data-action="apply-best-preset">${tx('Apply RTX preset')}</button>
-      </div>
-    </div>`
+  return `<div class="upscaling-preset">
+    <span class="setting-desc">${esc(upscalingPresetLabel(nvidia))}</span>
+    <button type="button" class="btn sm" data-action="apply-best-preset">
+      ${nvidia ? tx('Apply RTX preset') : tx('Apply FSR 2× Setup')}
+    </button>
+  </div>`
 }
 
 function renderDlssRuntimeCallouts(): string {
@@ -76,4 +48,4 @@ function renderDlssRuntimeCallouts(): string {
 
 // One preset implementation serves Play and Settings.
 export { applyBestPreset } from '../../graphics-presets'
-export { renderDlssRuntimeCallouts, renderUpscalingCallout }
+export { renderDlssRuntimeCallouts, renderUpscalingPreset }

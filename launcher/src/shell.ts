@@ -50,7 +50,6 @@ import {
   el,
   focusPath,
   isBusyProcess,
-  isNvidiaGpu,
   larpRootDir,
   replaceContent,
   selectedRuntimes,
@@ -522,21 +521,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'apply-best-preset':
       applyBestPreset()
       break
-    case 'install-dlss-fg': {
-      const stack = dlssFgStackState()
-      const toInstall = stack.missingIds.length ? stack.missingIds : ['streamline', 'mfg']
-      await installRuntimeIds(toInstall)
-      const installed = dlssFgStackState()
-      if (isNvidiaGpu() && installed.checked && !installed.missingIds.length) {
-        if (!triggerBtn?.dataset.quick) applyBestPreset()
-        else if (!state.config.launch.useMfgUnlocker) {
-          state.config.launch.useMfgUnlocker = true
-          await saveConfig(t('MFG-Unlocker: On'))
-          updateQuickGraphics()
-        }
-      }
+    case 'install-dlss-fg':
+      await installRuntimeIds(dlssFgStackState().missingIds)
       break
-    }
     case 'reload-settings':
       await refreshSettings(true)
       break

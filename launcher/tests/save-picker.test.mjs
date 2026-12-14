@@ -6,7 +6,7 @@ import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the launcher handlers with deferred IPC and no native dialogs or file access.
-const names = ['redrawSaves', 'saveError', 'saveReason', 'backupRow', 'saveDate', 'slotCount', 'saveChangesBlocked', 'changeSaves',
+const names = ['clearSaveSourcesNotice', 'redrawSaves', 'saveError', 'saveReason', 'backupRow', 'saveDate', 'slotCount', 'saveChangesBlocked', 'changeSaves',
   'rememberBackup', 'importSaveSource', 'isBusyProcess', 'refreshSetup', 'refreshPcChecks', 'refreshSaveSources', 'renderSaves', 'setNotice', 'runAction', 'runSaveAction', 'changePath', 'savePath']
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
@@ -258,4 +258,30 @@ test('backup, folder and restore actions use the current inventory and the retur
   assert.equal(s.saveUndo.backupId, 'b2')
   assert.match(s.html, /class="runtime-actions save-undo"[\s\S]*?data-backup="b2"/)
   assert.equal(s.setupBusy, null)
+})
+
+test('inline discovery failure replaces only the startup save notice and offers data folder repair', async () => {
+  for (const unrelated of [false, true]) {
+    const s = fixture()
+    s.tab = 'Play'
+    const startup = s.refreshSaveSources()
+    s.requests.at(-1).reject('Folder unavailable')
+    await startup
+    assert.equal(s.notice, s.saveSourcesNotice)
+    assert.equal(s.notice.text, 'Folder unavailable')
+    s.tab = 'Saves'
+    s.currentSaves = s.listSaveBackups = async () => { throw 'Folder unavailable' }
+    const retry = s.refreshSaveSources()
+    if (unrelated) s.setNotice('Other error', true)
+    s.requests.at(-1).reject('Folder unavailable')
+    await retry
+    assert.equal(s.notice?.text, unrelated ? 'Other error' : undefined)
+    assert.equal(s.saveSourcesNotice, undefined)
+    assert.equal(s.html.match(/Folder unavailable/g)?.length, 1)
+    assert.match(s.html, /data-action="saves-refresh"/)
+    const repair = /data-jump-settings="folders" data-focus-path="dataDir">Choose data folder/
+    assert.match(s.html, repair)
+    s.config.paths.dataDir = ''
+    assert.match(s.renderSaves(), repair)
+  }
 })

@@ -56,7 +56,7 @@ function updateSyncPill(): void {
     pill.innerHTML = `<span class="dot live"></span><span>${tx('Saving…')}</span>`
   } else if (state.saveFlashText) {
     pill.classList.remove('is-busy')
-    pill.innerHTML = `<span class="dot ok"></span><span>${esc(state.saveFlashText)}</span>`
+    pill.innerHTML = `<span class="dot ok"></span><span>${tx('Saved')}</span>`
   } else {
     pill.classList.remove('is-busy')
     pill.innerHTML = `<span class="dot ok"></span><span>${tx('Auto-saved')}</span>`

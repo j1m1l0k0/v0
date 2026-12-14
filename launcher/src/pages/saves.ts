@@ -21,6 +21,11 @@ function redrawSaves(): void {
   if (state.tab === 'Saves') views.renderPane()
 }
 
+function clearSaveSourcesNotice(): void {
+  if (state.saveSourcesNotice && state.notice === state.saveSourcesNotice) setNotice()
+  state.saveSourcesNotice = undefined
+}
+
 // Each section settles independently. A slow discovery must not block recovery.
 async function refreshSaveSources(): Promise<void> {
   const request = ++state.saveSourcesRequest
@@ -50,14 +55,15 @@ async function refreshSaveSources(): Promise<void> {
       setNotice(t('No saves found in that folder. Choose another install or a backup folder.'), true)
       state.saveSourcesNotice = state.notice
     } else {
-      if (state.saveSourcesNotice && state.notice === state.saveSourcesNotice) setNotice()
-      state.saveSourcesNotice = undefined
+      clearSaveSourcesNotice()
     }
   } catch (error) {
     if (!active()) return
     state.saveSources = []
     overview.sourcesError = String(error)
-    if (state.tab !== 'Saves') {
+    if (state.tab === 'Saves') {
+      clearSaveSourcesNotice()
+    } else {
       setNotice(error, true)
       state.saveSourcesNotice = state.notice
     }
@@ -102,13 +108,13 @@ function saveChangesBlocked(): boolean {
 
 function renderSaves(): string {
   const dataDir = state.config.paths.dataDir
-  if (!dataDir) return `<button type="button" class="btn sm" data-jump-settings="game" data-focus-path="dataDir">${tx('Fix in Game & Paths')}</button>`
+  if (!dataDir) return `<button type="button" class="btn sm" data-jump-settings="folders" data-focus-path="dataDir">${tx('Choose data folder')}</button>`
   const overview = state.saveOverview?.dataDir === dataDir ? state.saveOverview : undefined
   if (overview?.currentError && overview.currentError === overview.sourcesError && overview.currentError === overview.backupsError) {
     return `<section class="card save-current" id="saves-heading" tabindex="-1">
       <bdi dir="ltr" class="runtime-detail save-path">${esc(dataDir)}</bdi>
       ${saveError(overview.currentError)}
-      <button type="button" class="btn sm" data-jump-settings="game" data-focus-path="dataDir">${tx('Fix in Game & Paths')}</button>
+      <button type="button" class="btn sm" data-jump-settings="folders" data-focus-path="dataDir">${tx('Choose data folder')}</button>
     </section>`
   }
   const current = overview?.current

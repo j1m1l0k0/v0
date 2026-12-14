@@ -325,10 +325,12 @@ function renderKeybindsTab(): string {
           const warnings = (conflicts.get(action.key) ?? []).map(({ index, others }) => {
             const names = others.map(key => labels.get(key) ?? key).join(', ')
             const token = bound[index]
+            const clear = tx('Clear {0}', t(action.label))
+            const keyLabel = bound.length > 1 ? esc(formatKeyLabel(token)) : ''
             return `<div class="kb-conflict">
-              ${bound.length > 1 ? `<bdi>${esc(formatKeyLabel(token))}</bdi> · ` : ''}${tx('Also {0}', names)} ·
+              ${keyLabel ? `<bdi>${keyLabel}</bdi> · ` : ''}${tx('Also bound to {0}', names)} ·
               <button type="button" class="link-btn" data-kb-remove="${esc(action.key)}" data-kb-index="${index}"
-                aria-label="${tx('Remove {0} from {1}', token, t(action.label))}">${tx('Clear')}</button>
+                ${keyLabel ? `aria-label="${clear} · ${keyLabel}"` : ''}>${clear}</button>
             </div>`
           }).join('')
           const pillsHtml = bound

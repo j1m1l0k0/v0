@@ -193,3 +193,20 @@ test('save feedback follows non-default option labels and retains ordinary Auto 
     assert.deepEqual(app.flashes, [key + ': ' + label])
   }
 })
+
+test('the save flash uses the short label and keeps the full detail in the tooltip', () => {
+  const pill = { classList: { add() {}, remove() {}, toggle() {} } }
+  const state = {
+    el: () => pill, tab: 'Settings', savingCount: 0, tx: String, t: String,
+    saveFlashText: 'Saved · Frame generation: 3×',
+  }
+  const update = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'updateSyncPill')
+  new Script(launcherScript(update.getText())).runInNewContext(state)
+  state.updateSyncPill()
+  assert.match(pill.innerHTML, /<span>Saved<\/span>/)
+  assert.doesNotMatch(pill.innerHTML, /Frame generation/)
+  assert.equal(pill.title, state.saveFlashText)
+  state.saveFlashText = ''
+  state.updateSyncPill()
+  assert.equal(pill.title, 'Changes save automatically')
+})
