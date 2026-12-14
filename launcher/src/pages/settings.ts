@@ -11,7 +11,7 @@ import { esc } from '../ui'
 import { type Page, views } from '../views'
 import { persistBindings } from './keybinds'
 import { renderSection } from './settings/rows'
-import { settingsSections, startOnly } from './settings/sections'
+import { settingsSections } from './settings/sections'
 import { filterRow, highlighted, searchTerms } from './settings/search'
 import { changedSettings } from './settings/defaults'
 import './settings/settings.css'
@@ -162,9 +162,6 @@ export function syncSettingsCounts(): void {
 function decorateRow(row: HTMLElement, key: string): void {
   const label = row.querySelector<HTMLElement>('.setting-label')!
   const cell = row.querySelector<HTMLElement>('.setting-control-cell')
-  if (startOnly.has(key) || (key in state.boot.defaultLaunch && !['autoMinimize', 'prepareMode'].includes(key))) {
-    label.insertAdjacentHTML('afterend', `<span class="next-launch">${tx('Next launch')}</span>`)
-  }
   if (!cell || ['palette', 'version', 'importSaves', 'driverProfile'].includes(key)) return
   const existing = cell.querySelector<HTMLButtonElement>('.revert-btn')
   if (existing) {

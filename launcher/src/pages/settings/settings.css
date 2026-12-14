@@ -71,15 +71,10 @@
 .settings-group .setting-row.is-modified .revert-btn { opacity: 1; visibility: visible; }
 .settings-group .setting-info { overflow-wrap: anywhere; }
 .settings-group .setting-label-row { gap: 5px; }
-.settings-group .next-launch, .settings-group .setting-match {
+.settings-group .setting-match {
   color: var(--fg-muted);
   font-size: 11px;
   font-weight: 550;
-}
-.settings-group .next-launch {
-  background: var(--raise);
-  padding: 2px 5px;
-  border-radius: 4px;
 }
 .settings-group mark { background: var(--accent-soft); color: var(--accent); }
 .settings-group .reload-ini { align-self: end; }

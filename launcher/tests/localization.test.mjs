@@ -156,7 +156,8 @@ test('the Play page keeps preparation results and cancellation available while t
     tx: esc, icons: {}, renderFactsBarInner: () => '', renderFirstRunSetup: () => 'SETUP',
     renderQuickGraphicsInner: () => 'QUICK',
   }
-  runInNewContext(launcherScript(render.getText()), state)
+  const bar = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'actionbar')
+  runInNewContext(launcherScript(render.getText() + '\n' + bar.getText()), state)
   const ok = { state: 'ok' }
   for (const dataDir of [{ state: 'missing' }, ok]) {
     const paths = { gameDir: ok, larpExe: ok, cacheDir: ok, dataDir }
@@ -165,7 +166,12 @@ test('the Play page keeps preparation results and cancellation available while t
     const html = state.renderPlay()
     assert.equal(html.includes('SETUP'), !state.ready)
     assert.equal(html.includes('QUICK'), state.ready)
-    for (const id of ['shader-result', 'shader-drawer', 'shader-compile-limit', 'shader-cancel']) {
+    const footer = state.actionbar()
+    assert.equal(footer.split('data-action="topbar-launch"').length, 2)
+    for (const id of ['shader-progress', 'shader-pct', 'shader-track', 'shader-eta', 'play-after']) {
+      assert.equal(footer.split(`id="${id}"`).length, 2, id)
+    }
+    for (const id of ['shader-result', 'shader-drawer', 'shader-compile-limit']) {
       assert.equal(html.split(`id="${id}"`).length, 2, id)
     }
   }

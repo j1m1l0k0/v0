@@ -1,9 +1,9 @@
 import { backendText } from '../backend-text'
 import { icons, segmentedTitleControls } from '../controls'
 import { updateFrameMetrics } from '../frameMetrics'
+import { graphicsPresets, matchesPreset } from '../graphics-presets'
 import { getLanguage, t } from '../i18n'
 import {
-  baseName,
   compactGpuName,
   displayChoice,
   dlssFgStackState,
@@ -12,8 +12,6 @@ import {
   formatDuration,
   frameGenerationOptions,
   getFieldDimState,
-  isBusyProcess,
-  isIntelGpu,
   isNvidiaGpu,
   renderResolutionSelectHtml,
   renderSegmentedHtml,
@@ -23,16 +21,18 @@ import {
   settingValue,
   tx,
 } from '../render'
+import { playWhenDone, shadersReady } from '../preparation'
 import { ShaderStats } from '../shaderStats'
 import { state } from '../state'
 import { type LogLine, type ProcessKind } from '../types'
-import { esc, renderSwitch } from '../ui'
+import { esc } from '../ui'
 import { type Page, views } from '../views'
 import { updateCrashCard } from './crash-card'
 import { renderFirstRunSetup } from './first-run'
 
 function resetLiveMetrics(kind: ProcessKind): void {
   state.telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
+  if (kind === 'play') state.shaderResult = undefined
   if (kind === 'shaders') {
     state.shaderStats = new ShaderStats()
     state.shaderResult = undefined
@@ -41,38 +41,10 @@ function resetLiveMetrics(kind: ProcessKind): void {
 
 function ingestLogMetrics(line: LogLine): void {
   const text = line.text
-  if (state.process?.active && state.process.kind === 'play' && updateFrameMetrics(state.telemetry, text)) {
-    updateHeroLiveReadout()
-    views.updateTopbarLiveChip()
+  if (state.process?.active && state.process.kind === 'play') {
+    updateFrameMetrics(state.telemetry, text)
   }
   if (state.process?.active && state.process.kind === 'shaders' && state.shaderStats.ingest(text)) updateShaderDrawer()
-
-}
-
-// The Play/Stop button lives in the footer (updateChrome); the Play page only shows live stats.
-function updateHeroButtons(): void {
-  updateHeroLiveReadout()
-}
-
-function updateHeroLiveReadout(): void {
-  const box = el('hero-telemetry')
-  if (!box) return
-  const show = !!state.process?.active && state.process.kind === 'play'
-  box.hidden = !show
-  if (!show) return
-
-  const elapsedEl = el('telemetry-elapsed')
-  const fpsEl = el('telemetry-fps')
-  const msEl = el('telemetry-ms')
-  if (elapsedEl) {
-    elapsedEl.textContent = state.telemetry.startedAt ? formatDuration(Date.now() - state.telemetry.startedAt) : '00:00'
-  }
-  if (fpsEl) {
-    fpsEl.innerHTML = state.telemetry.fps != null ? `${state.telemetry.fps.toFixed(1)}<small>FPS</small>` : '—'
-  }
-  if (msEl) {
-    msEl.innerHTML = state.telemetry.frameMs != null ? `${state.telemetry.frameMs.toFixed(1)}<small>${tx('ms')}</small>` : '—'
-  }
 }
 
 function updateShaderDrawer(): void {
@@ -83,9 +55,8 @@ function updateShaderDrawer(): void {
     if (state.shaderResult) summary.textContent = state.shaderStats.summary(state.shaderResult.interrupted, t, getLanguage())
   }
   const drawer = el('shader-drawer')
-  if (!drawer) return
   const show = !!state.process?.active && state.process.kind === 'shaders'
-  drawer.hidden = !show
+  if (drawer) drawer.hidden = !show
   const limitEl = el('shader-compile-limit')
   if (limitEl) {
     const limit = show ? state.shaderStats.compileLimit : null
@@ -105,7 +76,6 @@ function updateShaderDrawer(): void {
   const cCached = el('shader-c-cached')
   const cPipes = el('shader-c-pipelines')
   const cElapsed = el('shader-c-elapsed')
-  const cancelBtn = el<HTMLButtonElement>('shader-cancel')
 
   const label = el('shader-counter-label')
   if (label) label.textContent = t(state.shaderStats.label)
@@ -123,10 +93,18 @@ function updateShaderDrawer(): void {
       msgEl.textContent = backendText(state.process.message)
     }
   }
-  if (cancelBtn) cancelBtn.disabled = state.stopping
 
   if (pctEl) pctEl.textContent = pct != null ? `${pct}%` : '…'
+  const eta = el('shader-eta')
+  if (eta) {
+    const elapsed = state.telemetry.startedAt ? Date.now() - state.telemetry.startedAt : 0
+    eta.textContent = hasDeterminate && done > 0 && done < total && elapsed > 0
+      ? t('About {0} left', formatDuration(Math.ceil(elapsed * (total - done) / done / 1000) * 1000))
+      : hasDeterminate && done >= total ? t('Finishing…') : t('Estimating…')
+  }
   if (track && fill) {
+    if (pct == null) track.removeAttribute('aria-valuenow')
+    else track.setAttribute('aria-valuenow', String(pct))
     track.classList.toggle('indeterminate', !hasDeterminate)
     fill.style.width = pct != null ? `${pct}%` : '34%'
   }
@@ -142,142 +120,140 @@ function updateShaderDrawer(): void {
   }
 }
 
-function renderMfgBannerOnPlay(): string {
-  if (!isNvidiaGpu()) return ''
-  const stack = dlssFgStackState()
-  const fgVal = settingValue('frame_generation')
-  const fgActive = fgVal !== 'default' && fgVal !== 'off'
-  const genVal = settingValue('frame_generator')
-  const usingDlssFg = fgActive && genVal !== 'fsr' && genVal !== 'xess'
-
-  if (!stack.checked) return ''
-
-  if (stack.streamlineReady && stack.mfgReady) {
-    const enabled = state.config.launch.useMfgUnlocker
-    return `
-      <div class="mfg-inline-bar">
-        <div class="mfg-inline-info">
-          <span class="dot ${enabled ? 'ok' : 'hollow'}"></span>
-          <span>
-            <strong>MFG-Unlocker v1.7.3</strong>
-            <span class="mfg-inline-sub">${
-              enabled
-                ? usingDlssFg
-                  ? t('Active · DLSS Frame Gen unlocked for RTX 20/30/40')
-                  : t('Ready · unlocks DLSS Frame Gen (2×–4×) on RTX 20/30/40')
-                : t('Installed but turned off')
-            }</span>
-          </span>
-        </div>
-        <div class="mfg-inline-actions">
-          ${
-            !usingDlssFg
-              ? `<button type="button" class="btn sm" data-action="apply-best-preset">${tx('Enable DLSS FG 2×')}</button>`
-              : ''
-          }
-          ${renderSwitch('option', 'useMfgUnlocker', 'Toggle built-in MFG-Unlocker', enabled)}
-        </div>
-      </div>`
-  }
-
-  return `
-    <div class="mfg-inline-bar is-missing">
-      <div class="mfg-inline-info">
-        <span class="dot warn"></span>
-        <span>
-          <strong>${tx('Unlock Native DLSS Frame Generation')}</strong>
-          <span class="mfg-inline-sub">${tx('Install Streamline + built-in MFG-Unlocker (RTX 20/30/40) — much cleaner than FSR FG.')}</span>
-        </span>
-      </div>
-      <div class="mfg-inline-actions">
-        <button type="button" class="btn sm primary" data-action="install-dlss-fg">
-          ${icons.download}<span>${tx('Install & Unlock')}</span>
-        </button>
-      </div>
-    </div>`
+function isPlaying(): boolean {
+  return !!state.process?.active && state.process.kind === 'play'
 }
 
-function renderXessBannerOnPlay(): string {
+function playHeading(): [string, string] {
+  if (isPlaying()) return [t('Playing'), t('Changes here apply the next time you start the game. Press F10 in game to change settings now.')]
+  if (state.process?.active && state.process.kind === 'shaders') {
+    return [t('Preparing shaders'), playWhenDone()
+      ? t('The game starts when preparation finishes.')
+      : t('You can change settings while shaders are prepared.')]
+  }
+  if (!state.ready) return [t('Set up VODKA'), t('Select the game folder and vodka.exe.')]
+  if (state.process?.crash) {
+    return [t('The game closed unexpectedly'), t('Open Logs to review the last run.')]
+  }
+  const gpu = compactGpuName(state.hardware?.gpu)
+  const vram = state.hardware?.vramBytes
+  return [t('Ready to play'), vram ? t('{0} · {1} video memory', gpu, formatBytes(vram)) : gpu]
+}
+
+function renderFactsBarInner(): string {
+  const { recommended, pending } = selectedRuntimes()
+  const checked = state.runtimesChecked && !!recommended.length
+  const problems = state.setupChecks.filter(check => check.status === 'bad' || check.status === 'warn').length
+  const gameProblem = state.setupChecks.some(check => check.id === 'gamefiles' && check.status === 'bad')
+  const preparing = state.process?.active && state.process.kind === 'shaders'
+  const ready = shadersReady()
+  const fact = (id: string, dot: string, label: string, action: string): string => `
+    <button type="button" class="fact-item clickable" id="fact-${id}" ${action}>
+      <span class="dot ${dot}"></span><span>${esc(label)}</span>
+    </button>`
+  return [
+    fact('game', gameProblem ? 'warn' : 'ok', t('Game folder'), `data-jump-settings="game" data-focus-path="gameDir" title="${esc(state.config.paths.gameDir)}"`),
+    fact('runtimes', !checked ? 'hollow' : pending.length ? 'warn' : 'ok',
+      !checked ? t('Runtimes') : pending.length ? t('Runtimes · {0} to check', pending.length) : t('Runtimes verified'),
+      'data-tab="Runtimes"'),
+    fact('shaders', preparing ? 'live' : ready ? 'ok' : 'hollow',
+      preparing ? t('Shaders · Preparing') : ready ? t('Shaders ready') : t('Prepare Shaders'),
+      preparing || ready ? 'data-tab="Logs"' : 'popovertarget="launch-menu"'),
+    fact('pc', problems ? 'warn' : state.setupChecks.length ? 'ok' : 'hollow',
+      state.setupChecks.length ? t('PC recommendations · {0}', problems) : t('Review PC recommendations'), 'data-tab="Setup"'),
+  ].join('')
+}
+
+const lastFacts = new WeakMap<HTMLElement, string>()
+
+function updateFactsBar(): void {
+  const bar = el('play-facts')
+  if (!bar) return
+  bar.hidden = state.tab !== 'Play' || !state.ready || isPlaying()
+  if (bar.hidden) return
+  const html = renderFactsBarInner()
+  if (lastFacts.get(bar) !== html) {
+    replaceContent(bar, html)
+    lastFacts.set(bar, html)
+  }
+}
+
+function renderPresetRow(): { hint: string; control: string } {
+  const presets = graphicsPresets()
+  const current = presets.find(matchesPreset)
+  const entry = current ?? presets[0]
+  const buttons = presets.map(item => `
+    <button type="button" class="seg-btn" role="radio" id="graphics-${item.id}" data-action="graphics-preset"
+      data-profile="${item.id}" title="${esc(item.description)}" aria-checked="${item === current}"
+      tabindex="${item === entry ? 0 : -1}"${state.hardwarePending ? ' disabled' : ''}>${tx(item.label)}</button>`).join('')
+  return {
+    hint: state.hardwarePending ? t('Detecting…') : current?.description ?? t('Custom mix'),
+    control: `<div class="segmented" role="radiogroup" aria-label="${tx('Preset')}">${buttons}</div>`,
+  }
+}
+
+function generatorSelect(disabled: boolean): string {
+  const options = segmentedTitleControls.frame_generator.filter(option => option.value !== 'dlss' || isNvidiaGpu())
+  const current = settingValue('frame_generator')
+  return `<div class="select-wrap generator-select">
+    <select class="select-native" id="quick-generator" aria-label="${tx('Frame generator')}" data-setting="frame_generator"${disabled ? ' disabled' : ''}>
+      ${options.map(option => `<option value="${esc(option.value)}"${current === option.value ? ' selected' : ''}>${tx(option.label)}</option>`).join('')}
+    </select><span class="select-chevron">${icons.chevron}</span>
+  </div>`
+}
+
+function runtimeNote(id: 'dlss' | 'xess'): string {
   if (!state.runtimesChecked) return ''
-  const up = settingValue('upscaler')
-  const fg = settingValue('frame_generation')
-  const fgActive = fg !== 'default' && fg !== 'off'
-  const gen = settingValue('frame_generator')
-  const wantsXess = up === 'xess' || (fgActive && gen === 'xess')
-  if (!wantsXess) return ''
-  const missing = state.packages.some(pkg => pkg.id === 'xess' && pkg.status === 'Missing')
-  if (!missing) return ''
-  const unavailable = !state.config.paths.larpExe
-  const disabled = unavailable || state.runtimeBusy || isBusyProcess() || state.updateInstalling
-  return `
-    <div class="mfg-inline-bar is-missing">
-      <div class="mfg-inline-info">
-        <span class="dot warn"></span>
-        <span>
-          <strong>${tx('Intel XeSS 3.0.2 Runtime Required')}</strong>
-          <span class="mfg-inline-sub">${tx('Download verified Intel XeSS SR + Frame Gen + XeLL DLLs in one click.')}</span>
-        </span>
-      </div>
-      <div class="mfg-inline-actions">
-        <button type="button" class="btn sm primary" data-runtime="xess" data-unavailable="${unavailable}"${disabled ? ' disabled' : ''}>
-          ${icons.download}<span>${tx('Install XeSS')}</span>
-        </button>
-      </div>
+  if (id === 'xess') {
+    if (!state.packages.some(pkg => pkg.id === 'xess' && pkg.status === 'Missing')) return ''
+    return `<div class="quick-runtime" role="note">
+      <span>${tx('Install {0} to use this option.', 'Intel XeSS')}</span>
+      <button class="btn sm" type="button" data-runtime="xess" data-unavailable="${!state.config.paths.larpExe}">${tx('Install XeSS')}</button>
     </div>`
+  }
+  const stack = dlssFgStackState()
+  if (!isNvidiaGpu() || !stack.checked || (stack.streamlineReady && stack.mfgReady)) return ''
+  return `<div class="quick-runtime" role="note">
+    <span>${tx('DLSS Frame Generation needs Streamline and MFG-Unlocker on RTX 20/30/40. Until then the game uses FSR.')}</span>
+    <button class="btn sm" type="button" data-action="install-dlss-fg" data-quick="true">${tx('Install & Unlock')}</button>
+  </div>`
 }
 
 function renderQuickGraphicsInner(): string {
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
-  const generatorDisabled = getFieldDimState('frame_generator').disabled
   const gen = settingValue('frame_generator')
-
-  const row = (label: string, hint: string, control: string): string => `
-      <div class="quick-item">
-        <div class="quick-copy">
-          <span class="quick-label">${esc(label)}</span>
-          <small class="quick-hint">${esc(hint)}</small>
-        </div>
-        <div class="quick-pair">${control}</div>
-      </div>`
-
-  return `
-    <div class="quick-grid">
-      ${row(
-        t('Console profile'),
-        t('Series S uses less video memory. Series X shows more detail.'),
-        renderSegmentedHtml('option', 'console', state.config.launch.console, [
-          { value: 'series-s', label: 'Series S' },
-          { value: 'series-x', label: 'Series X' },
-        ]),
-      )}
-      ${row(t('Resolution'), t('Size of the game window.'), renderResolutionSelectHtml('quick-resolution'))}
-      ${row(
-        t('Upscaler'),
-        displayChoice('upscaler_mode') !== settingValue('upscaler_mode') && up !== 'off'
-          ? t('DLAA is unavailable with these settings. Using Quality.')
-          : t('Boosts FPS by rendering fewer pixels.'),
-        renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler) +
-          renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
-      )}
-      ${row(
-        t('Frame generation'),
-        !generatorDisabled && gen === 'xess' && !isIntelGpu()
-          ? t('Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).')
-          : !generatorDisabled && gen === 'fsr'
-            ? t('AMD FSR inserts 1 generated frame (2×) on any GPU.')
-            : t('Adds extra frames for smoother motion.'),
-        renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
-          renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, generatorDisabled),
-      )}
-      ${row(
-        t('FPS cap'),
-        t('Highest frame rate the game runs at.'),
-        renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),
-      )}
-    </div>
-    ${renderXessBannerOnPlay()}
-    ${renderMfgBannerOnPlay()}`
+  const generatorDisabled = getFieldDimState('frame_generator').disabled
+  const preset = renderPresetRow()
+  const wantsXessFg = !generatorDisabled && gen === 'xess'
+  // Launcher writes are loaded on startup. Only the in-game F10 menu
+  // queues changes in the running process, even for When::Now settings.
+  const row = (label: string, hint: string, control: string, note = ''): string => `
+    <div class="quick-item">
+      <div class="quick-copy">
+        <span class="quick-label">${esc(label)}</span>
+        ${hint ? `<small class="quick-hint">${esc(hint)}</small>` : ''}
+      </div>
+      <div class="quick-pair">${control}</div>
+      ${note}
+    </div>`
+  return `<div class="quick-grid">
+    ${row(t('Preset'), preset.hint, preset.control)}
+    ${row(t('Console profile'), t('Series S uses less video memory. Series X shows more detail.'),
+      renderSegmentedHtml('option', 'console', state.config.launch.console, [
+        { value: 'series-s', label: 'Series S' }, { value: 'series-x', label: 'Series X' },
+      ]))}
+    ${row(t('Resolution'), '', renderResolutionSelectHtml('quick-resolution'))}
+    ${row(t('Upscaler'), displayChoice('upscaler_mode') !== settingValue('upscaler_mode') && up !== 'off'
+      ? t('DLAA is unavailable with these settings. Using Quality.') : '',
+      renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler) +
+        renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
+      up === 'xess' && !wantsXessFg ? runtimeNote('xess') : '')}
+    ${row(t('Frame generation'), '',
+      renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) + generatorSelect(generatorDisabled),
+      wantsXessFg ? runtimeNote('xess') : !generatorDisabled && gen === 'dlss' ? runtimeNote('dlss') : '')}
+    ${row(t('FPS cap'), '', renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate))}
+  </div>`
 }
 
 function updateQuickGraphics(): void {
@@ -286,99 +262,42 @@ function updateQuickGraphics(): void {
   views.updateChrome()
 }
 
-function renderFactsBarInner(): string {
-  const gpuShort = compactGpuName(state.hardware?.gpu)
-  const vram = state.hardware?.vramBytes != null ? formatBytes(state.hardware.vramBytes) : ''
-  const gpuLine = vram ? `${gpuShort} · ${vram}` : gpuShort
-  const gameName = state.config.paths.gameDir ? baseName(state.config.paths.gameDir) : t('Not set')
-  const { verified: verifiedCount, recommended, pending } = selectedRuntimes()
-  const totalCount = recommended.length
-  const rtOk = state.runtimesChecked && totalCount > 0 && verifiedCount === totalCount
-  const rtLabel = !state.runtimesChecked
-    ? t('Checking runtimes…')
-    : rtOk
-      ? t('{0}/{1} runtimes verified', verifiedCount, totalCount)
-      : pending.some(p => p.mismatched.length) ? t('Repair required') : t('Missing runtimes: {0}', totalCount - verifiedCount)
-
-  return `
-    <span class="fact-item" title="${esc(state.hardware?.gpu ?? '')}">
-      <span class="dot ok"></span>
-      <span>${esc(gpuLine)}</span>
-    </span>
-    <button type="button" class="fact-item clickable" id="fact-game" data-jump-settings="game" data-focus-path="gameDir" title="${esc(state.config.paths.gameDir)}">
-      ${icons.folder}
-      <span>${esc(gameName)}</span>
-    </button>
-    <button type="button" class="fact-item clickable" id="fact-runtimes" data-tab="Runtimes">
-      <span class="dot ${!state.runtimesChecked ? 'hollow' : rtOk ? 'ok' : 'warn'}"></span>
-      <span>${esc(rtLabel)}</span>
-    </button>`
-}
-
-function updateFactsBar(): void {
-  const bar = el('play-facts')
-  if (bar) replaceContent(bar, renderFactsBarInner())
-}
-
 function renderPlay(): string {
   // Prepare can run before the data folder is ready for Play.
   return `
     <div class="play-stack">
       <section id="crash-card" aria-labelledby="crash-title" hidden></section>
-      ${!state.ready ? renderFirstRunSetup() : `
-      <section class="live-panel" id="hero-telemetry" aria-label="${tx('Live game stats')}" hidden>
-        <div class="live-stat">
-          <span class="live-stat-label">${tx('Frame rate')}</span>
-          <span class="live-stat-val" id="telemetry-fps">—</span>
-        </div>
-        <div class="live-stat">
-          <span class="live-stat-label">${tx('Frame time')}</span>
-          <span class="live-stat-val" id="telemetry-ms">—</span>
-        </div>
-        <div class="live-stat">
-          <span class="live-stat-label">${tx('Session')}</span>
-          <span class="live-stat-val" id="telemetry-elapsed">00:00</span>
-        </div>
-      </section>`}
-        <div class="callout" id="shader-result" hidden>
-          <p class="callout-text" id="shader-result-text" role="status"></p>
-          <button type="button" class="btn sm ghost" data-action="dismiss-shader-result">${tx('Dismiss')}</button>
-        </div>
-        <div class="shader-drawer" id="shader-drawer" aria-label="${tx('Shader preparation')}" hidden>
-          <div class="shader-drawer-top">
-            <div class="shader-drawer-title">
-              <span class="dot live"></span>
-              <span>${tx('Preparing Shaders')}</span>
-              <span class="shader-drawer-msg" id="shader-msg">${tx('Starting…')}</span>
-            </div>
-            <div class="shader-drawer-right">
-              <span class="shader-pct" id="shader-pct">…</span>
-              <button type="button" class="btn sm" id="shader-cancel" data-action="stop-process">${tx('Cancel')}</button>
-            </div>
+      ${!state.ready ? renderFirstRunSetup() : ''}
+      <div class="update-banner" id="update-banner" role="region" aria-label="${tx('VODKA update')}" hidden></div>
+      <div class="callout" id="shader-result" hidden>
+        <p class="callout-text" id="shader-result-text" role="status"></p>
+        <button type="button" class="btn sm ghost" data-action="dismiss-shader-result">${tx('Dismiss')}</button>
+      </div>
+      <div class="shader-drawer" id="shader-drawer" aria-label="${tx('Shader preparation')}" hidden>
+        <div class="shader-drawer-top">
+          <div class="shader-drawer-title">
+            <span class="shader-drawer-msg" id="shader-msg">${tx('Starting…')}</span>
           </div>
-          <div class="progress-track indeterminate" id="shader-track" role="progressbar" aria-label="${tx('Shader preparation progress')}">
-            <div class="progress-fill" id="shader-fill"></div>
-          </div>
-          <p class="callout-text" id="shader-compile-limit" role="status" hidden></p>
-          <dl class="shader-counters">
-            <div class="shader-counter"><dt id="shader-counter-label">${tx('Processed')}</dt><dd id="shader-c-translated">—</dd></div>
-            <div class="shader-counter"><dt>${tx('Cached')}</dt><dd id="shader-c-cached">—</dd></div>
-            <div class="shader-counter"><dt>${tx('Pipelines')}</dt><dd id="shader-c-pipelines">—</dd></div>
-            <div class="shader-counter"><dt>${tx('Elapsed')}</dt><dd id="shader-c-elapsed">00:00</dd></div>
-          </dl>
         </div>
+        <p class="callout-text" id="shader-compile-limit" role="status" hidden></p>
+        <dl class="shader-counters">
+          <div class="shader-counter"><dt id="shader-counter-label">${tx('Processed')}</dt><dd id="shader-c-translated">—</dd></div>
+          <div class="shader-counter"><dt>${tx('Cached')}</dt><dd id="shader-c-cached">—</dd></div>
+          <div class="shader-counter"><dt>${tx('Pipelines')}</dt><dd id="shader-c-pipelines">—</dd></div>
+          <div class="shader-counter"><dt>${tx('Elapsed')}</dt><dd id="shader-c-elapsed">00:00</dd></div>
+        </dl>
+      </div>
 
       ${state.ready ? `<section class="quick-card" aria-label="${tx('Quick graphics settings')}">
         <div class="section-head">
-          <h2 class="section-title">${tx('Quick settings')}</h2>
+          <h2 class="section-title">${tx('Graphics')}</h2>
+          <span id="settings-sync-pill" class="sync-pill" role="status" hidden></span>
           <button type="button" class="link-btn" data-jump-settings="graphics">
             <span>${tx('All settings')}</span>${icons.arrowRight}
           </button>
         </div>
         <div id="quick-graphics-body">${renderQuickGraphicsInner()}</div>
       </section>` : ''}
-
-      <footer class="facts-bar" id="play-facts">${renderFactsBarInner()}</footer>
     </div>`
 }
 
@@ -386,8 +305,10 @@ const playPage: Page = {
   render: renderPlay, restoreFocus: true,
   update() {
     updateCrashCard()
-    updateHeroButtons()
-    updateShaderDrawer()
+    updateFactsBar()
+    const quick = el('quick-graphics-body')
+    if (quick) quick.classList.toggle('playing', isPlaying())
+    if (!state.process?.active || state.process.kind !== 'shaders') updateShaderDrawer()
   },
 }
 
@@ -396,7 +317,7 @@ export {
   playPage,
   resetLiveMetrics,
   updateFactsBar,
-  updateHeroLiveReadout,
+  playHeading,
   updateQuickGraphics,
   updateShaderDrawer,
 }
