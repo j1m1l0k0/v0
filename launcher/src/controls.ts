@@ -499,6 +499,8 @@ export const upscalingTabFields: string[] = [
   'upscaler',
   'upscaler_mode',
   'ray_reconstruction',
+  'neural_rendering',
+  'neural_rendering_scale',
   'upscaler_sharpening',
   'frame_generation',
   'frame_generator',
@@ -543,6 +545,8 @@ export const friendlyDescriptions: Record<string, string> = {
   upscaler: '',
   upscaler_mode: '',
   ray_reconstruction: 'Uses DLSS to reduce noise in reflections and lighting.',
+  neural_rendering: 'Experimental DLSS 5 lighting and detail for RTX 50 cards. Needs an upscaler and NVIDIA\'s signed nvngx_dlssnr.dll in the dlss folder. Costs FPS.',
+  neural_rendering_scale: 'Lower values cost less FPS but keep less fine detail.',
   upscaler_sharpening: '',
   upscaler_sharpener: 'RCAS reduces halos. CAS brings out fine detail.',
   frame_generation: 'Adds extra frames for smoother motion.',
@@ -581,6 +585,7 @@ export const titleSwitchOff: Partial<Record<string, string>> = {
   hdr: 'default',
   first_person: 'off',
   ray_reconstruction: 'off',
+  neural_rendering: 'off',
 }
 
 export const automaticSwitchOptions: SegmentedOption[] = [
@@ -607,6 +612,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
     { value: 'xess', label: 'XeSS' },
+  ],
+  neural_rendering_scale: [
+    { value: 'default', label: '100%', matches: ['default', '100%'] },
+    { value: '75%', label: '75%' },
+    { value: '50%', label: '50%' },
   ],
   upscaler_sharpener: [
     { value: 'default', label: 'RCAS', matches: ['default', 'rcas'] },

@@ -214,6 +214,20 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   const fgOff = fg === 'default' || fg === 'off'
   const gen = settingValue('frame_generator')
 
+  if (key === 'neural_rendering' || key === 'neural_rendering_scale') {
+    // A stale preference must always be switchable off. The runtime checks
+    // the selected adapter, model signature and driver before collecting guides.
+    const enabled = settingValue('neural_rendering') === 'on'
+    if (key === 'neural_rendering' && enabled) return { disabled: false }
+    if (state.boot?.platform?.runnerChoices?.length) {
+      return { disabled: true, offHint: t(friendlyDescriptions.neural_rendering) }
+    }
+    if (!isNvidiaGpu() || !/\bGeForce\s+RTX\s+50[1-9]\d(?:Ti|D)?\b/i.test(state.hardware?.gpu ?? '')) {
+      return { disabled: true, offHint: t(friendlyDescriptions.neural_rendering) }
+    }
+    if (up === 'off') return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
+    if (key === 'neural_rendering_scale' && !enabled) return { disabled: true }
+  }
   if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
   }
