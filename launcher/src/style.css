@@ -2051,7 +2051,7 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 }
 
 /* ============================================================================
- * CONSOLE VIEW
+ * LOGS VIEW
  * ============================================================================ */
 
 .console-shell {
@@ -2106,7 +2106,7 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 
 .log-row {
   display: grid;
-  grid-template-columns: 62px 44px minmax(0, 1fr);
+  grid-template-columns: 62px 10ch minmax(0, 1fr);
   gap: 10px;
   padding: 1px 16px;
   white-space: pre-wrap;
@@ -2118,31 +2118,34 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 }
 
 .log-time {
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   user-select: none;
 }
 
 .log-src {
   font-size: 10.5px;
   letter-spacing: 0.05em;
-  text-transform: uppercase;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   user-select: none;
 }
 
-.log-row[data-source="stderr"] .log-src,
-.log-row[data-source="stderr"] .log-msg {
+.log-row[data-level="warn"] .log-msg {
   color: var(--warn);
 }
 
-.log-row[data-source="launcher"] .log-msg {
-  color: var(--fg-muted);
+.log-row[data-level="error"] .log-msg {
+  color: var(--danger);
+}
+
+.log-msg mark {
+  background: var(--accent);
+  color: var(--accent-fg);
 }
 
 .console-empty {
   padding: 36px 20px;
   text-align: center;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   font-family: var(--font-mono);
   font-size: 12px;
 }

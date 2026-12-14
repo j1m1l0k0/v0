@@ -1496,8 +1496,93 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 }
 
 /* ---------------------------------------------------------------------------
- * Console
+ * Logs
  * ------------------------------------------------------------------------ */
+
+.canvas:not(.is-console) .log-header-actions {
+  display: none;
+}
+
+.canvas.is-console .page-head,
+.crash-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.canvas.is-console .page-head {
+  flex-wrap: wrap;
+}
+
+.console-toolbar .search-wrap {
+  flex: 1 1 155px;
+  min-width: min(155px, 100%);
+  max-width: none;
+}
+
+.console-toolbar .input {
+  width: 100%;
+  min-width: 0;
+  height: 36px;
+}
+
+.log-footer .console-autoscroll {
+  margin-inline-end: auto;
+}
+
+#crash-card {
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
+  background: color-mix(in srgb, var(--danger) 6%, var(--bg-elevated));
+  overflow-wrap: anywhere;
+}
+
+.crash-head h2 {
+  font-size: 16px;
+  line-height: 1.35;
+  font-weight: 750;
+}
+
+#crash-card ol {
+  margin: 6px 0 14px;
+  padding-inline-start: 20px;
+  font-size: 13.5px;
+  line-height: 1.6;
+  user-select: text;
+}
+
+#crash-card code {
+  margin-inline-start: auto;
+  font: 12px var(--font-mono);
+  color: var(--fg-muted);
+  user-select: text;
+}
+
+#diagnostics-toast {
+  position: fixed;
+  z-index: 10;
+  inset-inline: calc(var(--rail-width) + 16px) 16px;
+  bottom: calc(var(--footer-height) + 72px);
+  margin: auto;
+  width: fit-content;
+  max-width: calc(100% - var(--rail-width) - 32px);
+  padding: 10px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r);
+  background: var(--raise);
+  color: var(--fg);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+
+.console-toolbar .seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
 
 .filter-pill-count {
   margin-inline-start: 6px;

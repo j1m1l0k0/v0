@@ -6,7 +6,7 @@ import ts from 'typescript'
 import { launcherScript, modules, statements } from './launcher-source.mjs'
 
 // Run the actual bindings handlers against a simulated read-only game folder.
-const names = ['bindingPaths', 'applyBindings', 'refreshBindings', 'persistBindings']
+const names = ['bindingPaths', 'applyBindings', 'refreshBindings', 'persistBindings', 'showProcessResult']
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
 let statusHandler

@@ -28,6 +28,7 @@ import { state } from '../state'
 import { type LogLine, type ProcessKind } from '../types'
 import { esc, renderSwitch } from '../ui'
 import { type Page, views } from '../views'
+import { updateCrashCard } from './crash-card'
 import { renderFirstRunSetup } from './first-run'
 
 function resetLiveMetrics(kind: ProcessKind): void {
@@ -323,6 +324,7 @@ function renderPlay(): string {
   // Prepare can run before the data folder is ready for Play.
   return `
     <div class="play-stack">
+      <section id="crash-card" aria-labelledby="crash-title" hidden></section>
       ${!state.ready ? renderFirstRunSetup() : `
       <section class="live-panel" id="hero-telemetry" aria-label="${tx('Live game stats')}" hidden>
         <div class="live-stat">
@@ -383,6 +385,7 @@ function renderPlay(): string {
 const playPage: Page = {
   render: renderPlay, restoreFocus: true,
   update() {
+    updateCrashCard()
     updateHeroButtons()
     updateShaderDrawer()
   },

@@ -1,3 +1,4 @@
+import type { DiagnosticStatus } from './api/diagnostics'
 import { type ModList } from './mods'
 import { ShaderStats } from './shaderStats'
 import {
@@ -12,12 +13,10 @@ import {
   type Package,
   type PathCheckState,
   type Paths,
-  type ProcessStatus,
   type RuntimeProgress,
   type SaveSource,
   type SettingsTab,
   type SetupCheck,
-  type StoredLogLine,
   type Tab,
   type UpdateInfo,
   type UpdateProgress,
@@ -37,7 +36,7 @@ class LauncherState {
   hardwarePending = true
   values: Values = {}
   definitions = new Map<string, Definition>()
-  process: ProcessStatus | undefined
+  process: DiagnosticStatus | undefined
   starting = false
   stopping = false
   runtimeBusy = false
@@ -73,7 +72,7 @@ class LauncherState {
     modsDir: { state: 'optional', detail: 'Optional' },
   }
   notice: { text: string; error: boolean; actions?: NoticeAction[] } | undefined
-  logLines: StoredLogLine[] = []
+  logSearch = ''
   logFilter: LogFilter = 'all'
   autoScroll = true
   search = ''

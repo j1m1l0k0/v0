@@ -1,3 +1,4 @@
+import type { DiagnosticLogLine, DiagnosticStatus } from './api/diagnostics'
 import { fovSetting, titleSwitchOff } from './controls'
 import { setNotice } from './feedback'
 import { setLanguage, t } from './i18n'
@@ -11,13 +12,7 @@ import {
   mouseButtonToToken,
   refreshBindings,
 } from './pages/keybinds'
-import {
-  MAX_LOG_LINES,
-  appendConsoleLines,
-  refineFailureNotice,
-  setAutoScroll,
-  updateConsoleFilterCounts,
-} from './pages/logs'
+import { appendLogs, refreshLogs, setAutoScroll, showProcessResult } from './pages/logs'
 import { changeMods, refreshMods, setMod } from './pages/mods'
 import {
   ingestLogMetrics,
@@ -78,14 +73,11 @@ import {
   type Hardware,
   type LaunchOptions,
   type LogFilter,
-  type LogLine,
   type Paths,
   type PresetId,
   type ProcessKind,
-  type ProcessStatus,
   type RuntimeProgress,
   type SettingsTab,
-  type StoredLogLine,
   type UpdateProgress,
 } from './types'
 import { navigationIndex } from './ui'
@@ -176,7 +168,7 @@ function wireEvents(): void {
           b.setAttribute('aria-checked', String(selected))
           b.tabIndex = selected ? 0 : -1
         }
-        appendConsoleLines(state.logLines, true)
+        refreshLogs()
       } else if (button.dataset.preset) {
         const nextPreset = button.dataset.preset as PresetId
         state.config.theme = buildThemeForPreset(nextPreset)
@@ -414,7 +406,7 @@ async function main(): Promise<void> {
   state.definitions = new Map(state.boot.definitions.map(def => [def.key, def]))
 
   await Promise.all([
-    listen<ProcessStatus>('process-status', ({ payload }) => {
+    listen<DiagnosticStatus>('process-status', ({ payload }) => {
       const wasActive = !!state.process?.active
       state.process = payload
       if (state.tab === 'Mods' && wasActive !== state.process.active) renderPane()
@@ -426,12 +418,7 @@ async function main(): Promise<void> {
           state.shaderResult = { interrupted: state.process.cancelled || state.process.failed }
         }
         state.telemetry.startedAt = null
-        if (state.process.failed && state.process.message) {
-          const refined = refineFailureNotice(state.process)
-          setNotice(refined.text, true, refined.actions)
-        } else {
-          setNotice(state.process.message, state.process.failed)
-        }
+        showProcessResult(state.process)
         if (state.process.kind === 'play') {
           void refreshSettings()
           void refreshBindings()
@@ -439,26 +426,9 @@ async function main(): Promise<void> {
       }
       updateChrome()
     }),
-    listen<LogLine[]>('process-log', ({ payload }) => {
-      const ts = formatTimestamp()
-      const currentKind = state.process?.kind
-      const stamped: StoredLogLine[] = payload.map(line => {
-        ingestLogMetrics(line)
-        const looksShader =
-          currentKind === 'shaders' ||
-          /^(?:PROGRESS |programs\s+\d+|containers\s+\d+|DXIL\s+|replaced\s+\d+)/i.test(line.text.trim())
-        return {
-          ...line,
-          category: looksShader ? 'shaders' : 'game',
-          timestamp: ts,
-        }
-      })
-      state.logLines.push(...stamped)
-      if (state.logLines.length > MAX_LOG_LINES) {
-        state.logLines.splice(0, state.logLines.length - MAX_LOG_LINES)
-      }
-      updateConsoleFilterCounts()
-      if (state.tab === 'Logs') appendConsoleLines(stamped)
+    listen<DiagnosticLogLine[]>('process-log', ({ payload }) => {
+      for (const line of payload) ingestLogMetrics(line)
+      appendLogs(payload, formatTimestamp())
     }),
     listen<RuntimeProgress>('runtime-progress', ({ payload }) => {
       state.runtimeProgress = payload
