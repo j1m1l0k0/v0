@@ -94,6 +94,7 @@ export interface Definition {
 }
 
 export interface Bootstrap {
+  startupStatus: import('./api/diagnostics').DiagnosticStatus | null
   appVersion: string
   systemLanguage: string | null
   config: Config

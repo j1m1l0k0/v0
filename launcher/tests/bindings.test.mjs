@@ -3,22 +3,13 @@ import test from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
 import { Script } from 'node:vm'
 import ts from 'typescript'
-import { launcherScript, modules, statements } from './launcher-source.mjs'
+import { launcherScript, statements } from './launcher-source.mjs'
 
 // Run the actual bindings handlers against a simulated read-only game folder.
-const names = ['bindingPaths', 'applyBindings', 'refreshBindings', 'persistBindings', 'showProcessResult']
+const names = ['bindingPaths', 'applyBindings', 'refreshBindings', 'persistBindings', 'showProcessResult', 'handleProcessStatus']
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
-let statusHandler
-function findStatus(node) {
-  if (ts.isCallExpression(node) && node.expression.getText() === 'listen' && node.arguments[0]?.text === 'process-status') {
-    statusHandler = node.arguments[1].getText()
-  }
-  ts.forEachChild(node, findStatus)
-}
-modules.forEach(findStatus)
-assert.ok(statusHandler)
-const script = new Script(launcherScript(handlers.map(node => node.getText()).join('\n') + '\nvar onStatus = ' + statusHandler), { filename: 'launcher:bindings' })
+const script = new Script(launcherScript(handlers.map(node => node.getText()).join('\n')), { filename: 'launcher:bindings' })
 
 function fixture() {
   const paths = { gameDir: 'game', dataDir: 'data', bindings: '' }
@@ -96,7 +87,7 @@ test('Play ending reloads the F10 mapping before an unrelated edit', async () =>
     calls.push([command, structuredClone(args)])
     return { source: { path: 'data/bindings.ini', digest: 'f10' }, bindings: { keys: { A: ['X'] } }, error: null }
   }
-  state.onStatus({ payload: { kind: 'play', active: false } })
+  state.handleProcessStatus({ kind: 'play', active: false })
   await tick()
   state.bindingsState.keys.B = ['C']
   await state.persistBindings()

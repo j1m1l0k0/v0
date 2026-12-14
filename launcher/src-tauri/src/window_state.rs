@@ -221,6 +221,17 @@ fn webview_directory(base: &Path) -> anyhow::Result<std::path::PathBuf> {
 }
 
 pub fn open(app: &AppHandle) -> anyhow::Result<()> {
+    // A failed show can leave a fully initialized hidden webview. Retry it
+    // without attempting to create a second window with the same label.
+    if let Some(window) = app.get_webview_window("main") {
+        window.show()?;
+        app.state::<Launcher>()
+            .session
+            .lock()
+            .unwrap()
+            .retry_shown();
+        return Ok(());
+    }
     let launcher = app.state::<Launcher>().inner().clone();
     let base = &launcher.base;
     let config = &app.config().app.windows[0];
@@ -260,7 +271,6 @@ pub fn open(app: &AppHandle) -> anyhow::Result<()> {
         cache: cache.clone(),
         changed,
     });
-    window.show()?;
     // A bounded wakeup queue coalesces continuous dragging into one write after idle.
     std::thread::spawn(move || {
         while pending.recv().is_ok() {
@@ -268,6 +278,7 @@ pub fn open(app: &AppHandle) -> anyhow::Result<()> {
             flush(&launcher, &cache);
         }
     });
+    window.show()?;
     Ok(())
 }
 

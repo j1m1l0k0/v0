@@ -139,32 +139,10 @@ fn remove_checked(
     path: &Path,
     exe: &Path,
     original: same_file::Handle,
-    before_move: impl FnOnce(),
+    before_verify: impl FnOnce(),
 ) -> Result<Outcome> {
-    let dir = tempfile::Builder::new()
-        .prefix("VODKA-")
-        .tempdir_in(path.parent().unwrap())?;
-    let moved = dir.path().join(platform::NAME);
-    before_move();
-    fs::rename(path, &moved).context("Moving the desktop shortcut for verification")?;
-    // No automatic recursive cleanup after the move. An unexpected file must
-    // survive even when a third writer has already occupied the original name.
-    let dir = dir.keep();
-    let verified = matches!(inspect(&moved, exe), Ok(Some((Entry::QuickPlay, h))) if h == original);
-    drop(original);
-    if !verified || fs::remove_file(&moved).is_err() {
-        let mut recovery = tempfile::TempPath::try_from_path(&moved)?;
-        recovery.disable_cleanup(true);
-        recovery.persist_noclobber(path).with_context(|| {
-            format!(
-                "The desktop changed. The displaced file was kept at {}.",
-                moved.display()
-            )
-        })?;
-        let _ = fs::remove_dir(dir);
-        anyhow::bail!("The desktop shortcut changed or could not be removed. The file was kept.");
-    }
-    let _ = fs::remove_dir(dir);
+    before_verify();
+    platform::remove(path, exe, &original, || {})?;
     Ok(Outcome::Removed)
 }
 
@@ -242,6 +220,55 @@ mod tests {
             assert!(result.is_err());
             assert_eq!(same_file::Handle::from_path(&path).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn removal_preserves_attributes_of_a_read_only_replacement_and_its_hard_link() {
+        let (desktop, exe) = fixture();
+        let path = desktop.path().join(platform::NAME);
+        let replacement = desktop.path().join("incoming");
+        let alias = desktop.path().join("alias");
+        platform::write(&path, &exe, Entry::QuickPlay).unwrap();
+        let (_, original) = inspect(&path, &exe).unwrap().unwrap();
+        fs::write(&replacement, b"keep").unwrap();
+        fs::hard_link(&replacement, &alias).unwrap();
+        let initial = fs::metadata(&alias).unwrap().permissions();
+        let mut read_only = initial.clone();
+        read_only.set_readonly(true);
+        let result = remove_checked(&path, &exe, original, || {
+            fs::rename(&replacement, &path).unwrap();
+            fs::set_permissions(&path, read_only).unwrap();
+        });
+        assert!(result.is_err());
+        assert!(same_file::is_same_file(&path, &alias).unwrap());
+        for file in [&path, &alias] {
+            assert_eq!(fs::read(file).unwrap(), b"keep");
+            assert!(fs::metadata(file).unwrap().permissions().readonly());
+        }
+        fs::set_permissions(alias, initial).unwrap();
+    }
+
+    #[test]
+    fn replacement_at_final_delete_cannot_be_deleted() {
+        let (desktop, exe) = fixture();
+        let path = desktop.path().join(platform::NAME);
+        let replacement = desktop.path().join("incoming");
+        fs::write(&replacement, b"keep").unwrap();
+        platform::write(&path, &exe, Entry::QuickPlay).unwrap();
+        let (_, original) = inspect(&path, &exe).unwrap().unwrap();
+        platform::remove(&path, &exe, &original, || {
+            let moved = fs::rename(&replacement, &path);
+            #[cfg(windows)]
+            assert!(moved.is_err());
+            #[cfg(target_os = "linux")]
+            moved.unwrap();
+        })
+        .unwrap();
+        drop(original);
+        #[cfg(windows)]
+        assert_eq!(fs::read(replacement).unwrap(), b"keep");
+        #[cfg(target_os = "linux")]
+        assert_eq!(fs::read(path).unwrap(), b"keep");
     }
 
     #[test]
