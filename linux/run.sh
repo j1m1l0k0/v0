@@ -10,7 +10,7 @@ game=
 game_dir=
 while (($#)); do
     case $1 in
-        --dry-run|--config|--prepare)
+        --dry-run|--config|--prepare|--prepare-shaders|--translate)
             [[ $mode == play ]] || die 'Choose only one of --dry-run, --config or --prepare.'
             mode=${1#--}
             if [[ $mode == prepare ]]; then
@@ -25,6 +25,7 @@ while (($#)); do
             echo 'Usage: bash linux/run.sh [--print-env] [--dry-run] GAME_EXE_OR_DIR [-- vodka run options...]'
             echo '       bash linux/run.sh [--print-env] --prepare full|balanced|fast GAME_EXE_OR_DIR'
             echo '       bash linux/run.sh [--print-env] --config'
+            echo '       bash linux/run.sh [--print-env] --prepare-shaders|--translate GAME_DIR [-- options...]'
             echo 'Preparation scans the game directory without starting gameplay.'
             echo 'Only --print-env skips Wine/Proton. --dry-run loads the title and stops after import binding.'
             exit 0 ;;
@@ -43,6 +44,10 @@ if [[ $mode == config ]]; then
 else
     game=${game:-${LARP_GAME_EXE:-}}
     [[ -n $game ]] || die 'Pass the game executable or folder, or set LARP_GAME_EXE.'
+    [[ $game != *$'\r'* && $game != *$'\n'* ]] || die 'Invalid game path.'
+    if [[ $mode == prepare-shaders || $mode == translate ]]; then
+        [[ $game == /* ]] || die 'Use an absolute Linux path for the game.'
+    fi
     if [[ -d $game ]]; then
         [[ -f $game/game_scarlett_master.exe ]] || game=$game/game
         game=$game/game_scarlett_master.exe
@@ -51,7 +56,11 @@ else
     [[ ${game,,} == *.exe ]] || die 'Choose the game executable (.exe) or its folder.'
     game=$(linux_path "$game")
     game_dir=$(dirname -- "$game")
-    if [[ $mode == prepare ]]; then
+    export LARP_GAME_DIR
+    LARP_GAME_DIR=$(wine_path "$game_dir")
+    if [[ $mode == prepare-shaders || $mode == translate ]]; then
+        args=("$mode" "$LARP_GAME_DIR" "$@")
+    elif [[ $mode == prepare ]]; then
         # Scan the same directory the Windows launcher uses, including archives
         # alongside the executable, even when passed a parent or the file itself.
         args=(prepare-shaders "$(wine_path "$game_dir")" --prepare-mode "$prepare_mode")
@@ -76,11 +85,17 @@ LARP_SHADER_REPLACE=$(wine_path "$shaders")
 # Explicit optional runtime folders and key bindings use Windows paths
 # inside the CLI. Keep already translated Windows overrides intact.
 extra_paths=()
-for key in LARP_FSR_PATH LARP_DLSS_PATH LARP_STREAMLINE_DIR LARP_XESS_PATH LARP_SDL_PATH LARP_MODS_DIR LARP_MNK_BINDINGS; do
+for key in LARP_FSR_PATH LARP_DLSS_PATH LARP_DLSS_INT8_DIR LARP_STREAMLINE_DIR LARP_XESS_PATH LARP_SDL_PATH LARP_MODS_DIR LARP_MNK_BINDINGS LARP_MFG_UNLOCKER; do
     value=${!key:-}
-    [[ $value == /* ]] || continue
+    [[ -n $value ]] || continue
+    [[ $value != *$'\n'* && $value != *$'\r'* ]] || die "Invalid path for $key"
+    case $value in
+        [a-zA-Z]:[\\/]*|\\\\*) continue ;;
+        /*) ;;
+        *) die "Use an absolute Linux or Windows path for $key." ;;
+    esac
     path=$(linux_path "$value")
-    if [[ $key == LARP_MNK_BINDINGS ]]; then
+    if [[ $key == LARP_MNK_BINDINGS || $key == LARP_MFG_UNLOCKER ]]; then
         extra_paths+=("$(dirname -- "$path")")
     else
         extra_paths+=("$path")

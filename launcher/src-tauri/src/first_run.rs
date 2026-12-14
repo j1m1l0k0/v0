@@ -5,7 +5,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{Reply, config, reply};
+#[cfg(any(test, windows))]
+use crate::config;
+use crate::{Reply, reply};
 use quick_xml::{Reader, events::Event};
 
 // Called under the settings lock before Config::load can migrate a saved config.
@@ -21,15 +23,31 @@ pub async fn inspect_game_dir(path: PathBuf) -> Reply<Option<String>> {
         .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+pub(crate) fn resolve_game_path(path: PathBuf) -> Reply<(PathBuf, PathBuf)> {
+    #[cfg(target_os = "linux")]
+    {
+        let file = reply(crate::platform::Environment::capture().game(&path))?;
+        let folder = file.parent().ok_or("Missing game folder")?.to_owned();
+        Ok((folder, file))
+    }
+    #[cfg(windows)]
+    {
+        reply(config::validate_path("gameDir", &path))?;
+        let file = path.join(config::GAME_EXE);
+        Ok((path, file))
+    }
+}
+
 fn inspect(path: &Path) -> Reply<Option<String>> {
-    reply(config::validate_path("gameDir", path))?;
-    Ok(image_version(path).or_else(|| manifest_version(path)))
+    let (folder, file) = resolve_game_path(path.to_owned())?;
+    Ok(image_version(&file).or_else(|| manifest_version(&folder)))
 }
 
 // Same PE TimeDateStamp and SizeOfImage pair as larp-ultrawide's BUILDS.
 // This is a display hint, not a substitute for the loader's full build check.
 fn image_version(path: &Path) -> Option<String> {
-    let mut exe = File::open(path.join(config::GAME_EXE)).ok()?;
+    let mut exe = File::open(path).ok()?;
     let mut dos = [0; 64];
     exe.read_exact(&mut dos).ok()?;
     if !dos.starts_with(b"MZ") {
@@ -90,6 +108,26 @@ mod tests {
         fs::write(first.config_path, b"{").unwrap();
         let broken = load_bootstrap(&state).unwrap();
         assert!(!broken.first_run && broken.notice.is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inspection_and_selection_agree_on_nested_and_custom_game_files() {
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let standard = game.join(config::GAME_EXE);
+        let custom = game.join("alternate.EXE");
+        fs::write(&standard, []).unwrap();
+        fs::write(&custom, []).unwrap();
+        for (path, file) in [
+            (root.path(), standard.as_path()),
+            (game.as_path(), standard.as_path()),
+            (custom.as_path(), custom.as_path()),
+        ] {
+            assert_eq!(resolve_game_path(path.to_owned()).unwrap(), (game.clone(), file.to_owned()));
+            assert_eq!(inspect(path).unwrap(), None);
+        }
     }
 
     #[test]

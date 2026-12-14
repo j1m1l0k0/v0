@@ -2,6 +2,7 @@ use super::*;
 use serde_json::{json, to_value};
 
 #[test]
+#[cfg(windows)]
 fn windows_catalog_is_ordered_and_lookup_accepts_only_exact_package_ids() {
     let expected = [
         ("agility", "D3D12", "archive", "D3D12Core.dll LICENSE.txt"),
@@ -142,5 +143,32 @@ fn runtime_progress_payload() {
                 "id": "agility", "message": "Verifying archive files", "bytes": 200, "total": total
             })
         );
+    }
+}
+
+#[cfg(target_os="linux")]
+#[test]
+fn linux_runtime_catalog_and_direct_lookup_exclude_agility(){
+ assert!(lookup("agility").is_err());
+ assert!(!list(None).iter().any(|p|p.id=="agility"));
+ assert!(lookup("sdl").is_ok());
+}
+
+#[test]
+fn folder_actions_resolve_only_known_components_within_the_install() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    assert_eq!(component_dir(root, None).unwrap(), root);
+    assert_eq!(component_dir(root, Some("sdl")).unwrap(), root);
+    assert_eq!(component_dir(root, Some("dlss")).unwrap(), root);
+    assert!(component_dir(root, Some("../data")).is_err());
+    fs::create_dir(root.join("dlss")).unwrap();
+    assert_eq!(component_dir(root, Some("dlss")).unwrap(), root.join("dlss"));
+    #[cfg(target_os = "linux")]
+    {
+        let other = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(other.path(), root.join("fsr")).unwrap();
+        assert!(component_dir(root, Some("fsr")).is_err());
+        assert!(component_dir(root, Some("agility")).is_err());
     }
 }

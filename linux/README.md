@@ -4,6 +4,10 @@ The Linux desktop launcher runs natively with Python and Tk. It starts the Windo
 
 You need an x86-64-v3 CPU with AVX2, a current 64-bit Vulkan driver, a supported GPU and your own game files. Check `vulkaninfo --summary` for the hardware GPU before troubleshooting VODKA. A software renderer is unsuitable. The community reported gameplay on NVIDIA with GE-Proton 11-17 in [#204](https://github.com/skuza-oss/vodka/pull/204). That report covers an earlier build. Other drivers, GPUs and releases need testing.
 
+## Optional native launcher preview
+
+The normal entry, `vodka-launcher`, still opens Tk. In candidate archives, run `./vodka-launcher-native` from the extracted directory to try the shared desktop app. It requires a graphical session, WebKitGTK 4.1 and GTK 3 (Ubuntu packages `libwebkit2gtk-4.1-0` and `libgtk-3-0`), desktop fonts and `xdg-utils` or a working desktop portal. Keep Bash, coreutils, grep, curl, cabextract and your chosen runner installed. Use the terminal commands below if the window cannot open. Install updates manually into a new folder. Do not copy prefixes, caches or settings into the install directory.
+
 ## Desktop quick start
 
 1. Install Python 3.10 or newer with Tk, Bash, coreutils, curl, cabextract, [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) and a recent [GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom) or Proton Experimental. On Ubuntu, the Tk package is `python3-tk`. Wayland desktops need a working XWayland session for X11 builds of Tk. See below for plain Wine.
@@ -89,6 +93,12 @@ bash linux/build.sh
 
 The dependency check reports the required Rust toolchain and target if missing. The executable goes to `target/x86_64-pc-windows-msvc/release/vodka.exe`. Keep the same `CARGO_TARGET_DIR` if you override the Cargo output path. The build always puts compiled shaders in `target/shader-replace/`. Run the same setup and launch commands from the checkout root. Run `bash linux/tests/launcher.sh` for offline wrapper tests.
 
-Run `python3 -B linux/launcher.py` from the source root for the desktop UI. Test it with `xvfb-run -a python3 -B -m unittest discover -s linux/tests`. Windows release builders can add `-WithLinux` to `scripts/build-release.ps1` to include the Linux archive and its checksum. To package an existing matching portable build separately, run `python3 -B linux/package.py /path/to/vodka-win64 /path/to/vodka-linux-x86_64.tar.gz` from the matching source checkout.
+Run `python3 -B linux/launcher.py` from the source root for the desktop UI. Test it with `xvfb-run -a python3 -B -m unittest discover -s linux/tests`.
+
+### Building the candidate
+
+Use a clean checkout of the release commit on x86-64 Ubuntu 22.04 with the pinned Rust toolchain, Node 24, pnpm 11.21.0 and the native dependencies listed in `.github/workflows/linux.yml`. Run `bash linux/build-native.sh`. It builds the shared frontend and the native release executable, and prints the build ID, path and SHA-256. To match an existing Windows build, set `VODKA_BUILD_ID` to that build’s ID before running the script.
+
+Transfer the binary and independently recorded digest from a trusted build to the Windows release host. Never source release binaries from untrusted pull request artifacts. Run `scripts/build-release.ps1 -WithLinux -LinuxLauncher <file> -LinuxLauncherSha256 <digest> -BuildId <id>` on the same clean commit. With `-SkipBuild` the executable IDs must still match. The packager checks ELF architecture, embedded commit and version, build identity and SHA-256 before publishing the archive locally. The Windows ZIP and installer contain no candidate. For an existing portable build, `python3 -B linux/package.py /path/to/vodka-win64 /path/to/vodka-linux-x86_64.tar.gz` still produces a Tk-only archive.
 
 Thanks to [HadesX23](https://github.com/skuza-oss/vodka/pull/1103) for the GE-Proton selection improvements and [XiRIseven](https://github.com/skuza-oss/vodka/pull/204) for the Proton launch flow, compiler source, Opus cross-build fixes and NVIDIA testing, [LarpCity](https://github.com/larpcity/larp) for the original Linux scripts, portastorta for independent build testing and theolindqvistcode for the Wine GPU and shader investigations ([#745](https://github.com/skuza-oss/vodka/pull/745), [#746](https://github.com/skuza-oss/vodka/pull/746)).

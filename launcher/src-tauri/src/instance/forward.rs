@@ -33,12 +33,12 @@ impl Identity {
         })
     }
 
-    pub(super) fn publish(&self, dir: &Path) -> Result<File> {
+    pub(super) fn publish(&self, dir: &Path) -> Result<super::Held> {
         let path = dir.join(REQUEST);
         crate::settings::atomic_write(&path, &serde_json::to_vec(self)?)?;
-        let file = File::open(path)?;
+        let file = File::options().read(true).write(true).open(path)?;
         file.try_lock_shared()?;
-        Ok(file)
+        Ok(super::Held::new(file))
     }
 
     pub(super) fn accepts(&self, dir: &Path) -> bool {
@@ -137,7 +137,8 @@ mod tests {
             fs::copy(std::env::current_exe().unwrap(), folder.join("launcher")).unwrap();
         }
         let owner = Identity::resolve(&a.join("launcher"), &a.join("launcher")).unwrap();
-        let mut child = Command::new("launcher")
+        let mut command = Command::new("launcher");
+        command
             .args([
                 "--exact",
                 std::thread::current().name().unwrap(),
@@ -147,9 +148,8 @@ mod tests {
             .env("PATH", &b)
             .env(IPC, dir.path())
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stdout(Stdio::piped());
+        let mut child = crate::tests_contract::start_fixture(|| command.spawn());
         let mut out = BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
         while !line.contains("READY") {

@@ -60,7 +60,9 @@ function updateShaderDrawer(): void {
   if (limitEl) {
     const limit = show ? state.shaderStats.compileLimit : null
     const notice = !limit ? '' : limit.reason === 'commit'
-      ? t('Windows is near its commit limit. Worker limit reduced to {0}.', limit.workers)
+      ? state.boot?.platform?.requiredChecks.includes('setup')
+        ? t('Memory is low. Worker limit reduced to {0}.', limit.workers)
+        : t('Windows is near its commit limit. Worker limit reduced to {0}.', limit.workers)
       : t('Available RAM is low. Worker limit reduced to {0}.', limit.workers)
     limitEl.hidden = !notice
     if (limitEl.textContent !== notice) limitEl.textContent = notice
@@ -208,6 +210,8 @@ function renderQuickGraphicsInner(): string {
   const gen = settingValue('frame_generator')
   const generatorDisabled = getFieldDimState('frame_generator').disabled
   const preset = renderPresetRow()
+  const pins = state.config.linux?.pins
+  const pinned = t('Pinned in Settings → Game & Launcher')
   const wantsXessFg = !generatorDisabled && gen === 'xess'
   // Launcher writes are loaded on startup. Only the in-game F10 menu
   // queues changes in the running process, even for When::Now settings.
@@ -227,15 +231,15 @@ function renderQuickGraphicsInner(): string {
         { value: 'series-s', label: 'Series S' }, { value: 'series-x', label: 'Series X' },
       ]))}
     ${row(t('Resolution'), '', renderResolutionSelectHtml('quick-resolution'))}
-    ${row(t('Upscaler'), displayChoice('upscaler_mode') !== settingValue('upscaler_mode') && up !== 'off'
+    ${row(t('Upscaler'), pins?.upscaler || pins?.upscaler_mode ? pinned : displayChoice('upscaler_mode') !== settingValue('upscaler_mode') && up !== 'off'
       ? t('DLAA is unavailable with these settings. Using Quality.') : '',
       renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler) +
         renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
       up === 'xess' && !wantsXessFg ? runtimeNote('xess') : '')}
-    ${row(t('Frame generation'), '',
+    ${row(t('Frame generation'), pins?.frame_generation ? pinned : '',
       renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) + generatorSelect(generatorDisabled),
       wantsXessFg ? runtimeNote('xess') : runtimeNote('dlss'))}
-    ${row(t('FPS cap'), '', renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate))}
+    ${row(t('FPS cap'), pins?.frame_rate ? pinned : '', renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate))}
   </div>`
 }
 

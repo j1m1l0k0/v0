@@ -1764,7 +1764,7 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   min-width: min(100%, 280px);
 }
 
-/* PC Setup */
+/* System */
 .setup-row .runtime-actions {
   flex-direction: column;
   align-items: flex-end;

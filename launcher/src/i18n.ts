@@ -1,7 +1,7 @@
 import type { Language } from './types'
 
 export const LAUNCHER_LANGUAGES: readonly [Language, string][] = [
-  ['auto', 'System Default'],
+  ['auto', 'Follow system language'],
   ['en', 'English'],
   ['ar', 'العربية'],
   ['zh-CN', '简体中文'],

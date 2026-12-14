@@ -1,7 +1,27 @@
 use super::*;
-use config::{GAME_EXE, Paths};
+use config::GAME_EXE;
+#[cfg(windows)]
+use config::Paths;
 use serde_json::{Value, json, to_value};
 use std::{env, process::Command};
+
+// Another test can fork while fs::copy still has the fixture open for writing.
+// On Linux ETXTBSY lasts only until that unrelated child reaches exec. Retry
+// just the failed spawn, never a test that actually started.
+pub(crate) fn start_fixture<T>(mut start: impl FnMut() -> std::io::Result<T>) -> T {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match start() {
+            Err(error) if cfg!(target_os = "linux")
+                && error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result.unwrap(),
+        }
+    }
+}
 
 // Config discovery reads current_exe, cwd and environment. Run just this test
 // beside fixture files so parallel tests never see a modified environment.
@@ -35,10 +55,8 @@ pub(crate) fn isolated(setup: impl FnOnce(&mut Command, &Path), check: impl FnOn
         }
     }
     setup(&mut child, root);
-    let output = child
-        .args(["--exact", std::thread::current().name().unwrap()])
-        .output()
-        .unwrap();
+    child.args(["--exact", std::thread::current().name().unwrap()]);
+    let output = start_fixture(|| child.output());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("1 passed"),
@@ -48,6 +66,7 @@ pub(crate) fn isolated(setup: impl FnOnce(&mut Command, &Path), check: impl FnOn
 }
 
 #[test]
+#[cfg(windows)]
 fn empty_config_has_the_windows_wire_defaults() {
     let defaults = json!({
         "language": "auto",
@@ -79,6 +98,7 @@ fn empty_config_has_the_windows_wire_defaults() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn initial_paths_distinguish_working_directory_portable_and_base() {
     isolated(
@@ -128,6 +148,7 @@ fn initial_paths_distinguish_working_directory_portable_and_base() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn initial_environment_beats_discovery_but_saved_paths_win_on_reload() {
     isolated(
@@ -173,6 +194,7 @@ fn initial_environment_beats_discovery_but_saved_paths_win_on_reload() {
 }
 
 #[test]
+#[cfg(windows)]
 fn migration_prefers_legacy_sibling_and_persists_repairs() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -315,6 +337,13 @@ fn path_picker_contract_validates_type_extension_and_writable_ancestors() {
             "{key}"
         );
         assert!(check_path(key.into(), "relative".into()).is_err(), "{key}");
+        // Linux can only use the runtime verified beside this launcher.
+        #[cfg(target_os = "linux")]
+        if key == "larpExe" {
+            assert!(check_path(key.into(), valid).is_err());
+            assert!(check_path(key.into(), invalid).is_err());
+            continue;
+        }
         assert!(check_path(key.into(), valid).is_ok(), "{key}");
         assert!(check_path(key.into(), invalid).is_err(), "{key}");
     }

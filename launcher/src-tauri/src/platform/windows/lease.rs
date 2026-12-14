@@ -5,7 +5,7 @@ use std::{
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
-    process::{Child, Command},
+    process::{Child, ChildStdin, Command},
 };
 use windows::Win32::{
     Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_SHARING_VIOLATION, HANDLE},
@@ -14,11 +14,11 @@ use windows::Win32::{
 
 // LockFileEx byte locks belong to the parent process. A deny-share open,
 // in contrast, remains exclusive until the last handle to that open closes.
-pub(super) fn configure(options: &mut OpenOptions) {
+pub(crate) fn configure(options: &mut OpenOptions) {
     options.share_mode(0);
 }
 
-pub(super) fn busy(error: &io::Error) -> bool {
+pub(crate) fn busy(error: &io::Error) -> bool {
     error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32)
 }
 
@@ -41,12 +41,12 @@ fn inheritable(file: &File) -> io::Result<OwnedHandle> {
     }
 }
 
-pub(super) fn spawn(mut command: Command, files: &[File]) -> io::Result<Child> {
+pub(crate) fn spawn<'a>(
+    mut command: Command,
+    files: impl Iterator<Item = &'a File>,
+) -> io::Result<(Child, Option<ChildStdin>)> {
     // Only the duplicate handles are inheritable, and only across spawn.
     // The runner redirects all three standard streams, enabling inheritance.
-    let _handles = files
-        .iter()
-        .map(inheritable)
-        .collect::<io::Result<Vec<_>>>()?;
-    command.spawn()
+    let _handles = files.map(inheritable).collect::<io::Result<Vec<_>>>()?;
+    Ok((command.spawn()?, None))
 }

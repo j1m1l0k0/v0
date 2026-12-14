@@ -12,8 +12,8 @@ fn existing_lock_prefers_write_access_and_can_fall_back_to_read_only() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(LOCK);
     fs::write(&path, b"existing").unwrap();
-    let mut writable = lock_install(dir.path()).unwrap();
-    writable.write_all(b"verified").unwrap();
+    let writable = lock_install(dir.path()).unwrap();
+    (&writable.file).write_all(b"verified").unwrap();
     drop(writable);
     assert_eq!(fs::read(&path).unwrap(), b"verified");
 
@@ -65,14 +65,36 @@ fn surviving_child_excludes_play_update_and_new_owner_after_supervisor_crash() {
     };
     if let Some(role) = std::env::var_os(ROLE) {
         let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
+        #[cfg(target_os = "linux")]
+        if role == "helper" {
+            fs::write(dir.join("helper-ready"), []).unwrap();
+            wait_until(|| dir.join("helper-exit").exists());
+            fs::write(dir.join("helper-finished"), []).unwrap();
+            return;
+        }
         if role == "child" {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::process::CommandExt;
+                // Model a persistent Wine server that leaves the runner group.
+                let mut helper = command("helper", &dir)
+                    .process_group(0)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                std::thread::spawn(move || {
+                    let _ = helper.wait();
+                });
+                wait_until(|| dir.join("helper-ready").exists());
+            }
             fs::write(dir.join("ready"), []).unwrap();
             wait_until(|| dir.join("ping").exists());
             fs::write(dir.join("alive"), []).unwrap();
             wait_until(|| dir.join("exit").exists());
             return;
         }
-        let locks = lock_install_pair(&dir.join("runtime"), &dir.join("launcher/app"))
+        let mut locks = lock_install_pair(&dir.join("runtime"), &dir.join("launcher/app"))
             .unwrap()
             .for_runner(&dir)
             .unwrap();
@@ -105,4 +127,11 @@ fn surviving_child_excludes_play_update_and_new_owner_after_supervisor_crash() {
     fs::write(dir.join("exit"), []).unwrap();
     wait_until(|| play().is_ok());
     assert!(update().is_ok());
+    #[cfg(target_os = "linux")]
+    {
+        // Prove that exclusion ended while the detached helper was still alive.
+        assert!(!dir.join("helper-finished").exists());
+        fs::write(dir.join("helper-exit"), []).unwrap();
+        wait_until(|| dir.join("helper-finished").exists());
+    }
 }

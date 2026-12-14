@@ -36,10 +36,13 @@ function updateMenu(): string {
       aria-label="${tx('VODKA version')}"></button>
     <div class="action-menu" popover id="update-menu" role="group" aria-label="${tx('VODKA update')}">
       <p>${tx('Installed v{0}', state.boot.appVersion)}</p>
+      ${state.boot.platform?.updateMode === 'manual' ? `
+      <p>${tx('Download {0} and extract it into a new folder.', state.boot.platform.archive)}</p>
+      <button type="button" data-action="open-link" data-link="releases">${icons.download}${tx('Open releases')}</button>` : `
       <button type="button" data-action="review-update" id="menu-update" hidden></button>
       <button type="button" data-action="check-update" id="menu-check">${icons.refresh}${tx('Check for updates')}</button>
       <button type="button" data-action="previous-versions" id="menu-versions">${icons.revert}${tx('Other versions')}</button>
-      <p role="status" id="update-result" hidden></p>
+      <p role="status" id="update-result" hidden></p>`}
     </div>`
 }
 
@@ -47,7 +50,7 @@ function drawUpdateUi(): void {
   const close = document.querySelector<HTMLButtonElement>('[data-action="win-close"]')
   if (close) close.disabled = updateLocksClose()
   const info = state.updateInfo
-  const available = info?.updateAvailable ? info : null
+  const available = state.boot.platform?.updateMode !== 'manual' && info?.updateAvailable ? info : null
   const version = state.boot.appVersion
   const rail = el<HTMLButtonElement>('rail-update-btn')
   if (rail) {
@@ -131,6 +134,7 @@ function showCheckResult(text: string, error = false, pending = false): void {
 }
 
 async function checkForUpdates(manual: boolean): Promise<void> {
+  if (state.boot?.platform?.updateMode === 'manual') return
   if (state.updateChecking || state.updateInstalling || (!manual && state.updateInfo)) return
   state.updateChecking = true
   if (manual) showCheckResult(t('Checking…'), false, true)
@@ -157,6 +161,7 @@ function guardRepeat(event: KeyboardEvent): void {
 }
 
 function showUpdate(): void {
+  if (state.boot?.platform?.updateMode === 'manual') return
   const info = state.updateInfo
   if (!info?.updateAvailable || state.updateChecking || updateBusy() || document.querySelector('dialog.version-picker')) return
   const dialog = document.createElement('dialog')
@@ -210,6 +215,7 @@ function updateLocksClose(): boolean {
 // Fetch only on request. Keep the selected tag local to this dialog, separate
 // from the latest-version banner and any in-flight startup update check.
 async function showPreviousVersions(): Promise<void> {
+  if (state.boot?.platform?.updateMode === 'manual') return
   if (updateBusy() || document.querySelector('dialog.version-picker')) return
   const dialog = document.createElement('dialog')
   dialog.className = 'version-picker'
@@ -273,6 +279,7 @@ async function showPreviousVersions(): Promise<void> {
 }
 
 async function installUpdate(version?: string): Promise<void> {
+  if (state.boot?.platform?.updateMode === 'manual') return
   if (state.updateInstalling) return
   if (state.modsBusy || state.setupBusy) {
     setNotice(t('Wait for the current task to finish before updating.'), true)

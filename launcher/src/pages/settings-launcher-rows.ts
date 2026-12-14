@@ -22,7 +22,7 @@ export function renderLauncherRows(): string {
         ${renderSwitch('launcher', 'rememberWindowState', 'Remember window size and maximized state', checked, savingWindowState !== undefined)}
       </div>
     </div>
-    <div class="setting-row" data-row-key="desktopShortcut">
+    ${state.boot?.platform?.shortcut === false ? '' : `<div class="setting-row" data-row-key="desktopShortcut">
       <div class="setting-info">
         <span class="setting-label" id="shortcut-label">${tx('Desktop shortcut')}</span>
         <p class="setting-desc">${tx('One click starts the game with these settings, without opening the launcher.')}</p>
@@ -31,7 +31,7 @@ export function renderLauncherRows(): string {
         <button type="button" class="btn sm" id="shortcut-create" data-shortcut="create"${disabled}>${tx('Create shortcut')}</button>
         <button type="button" class="btn sm ghost" id="shortcut-remove" data-shortcut="remove"${disabled}>${tx('Remove shortcut')}</button>
       </div>
-    </div>`
+    </div>`}`
 }
 
 export async function setWindowPreference(input: HTMLInputElement): Promise<void> {
@@ -64,7 +64,7 @@ function shortcutMessage(result: CreateShortcutResult | RemoveShortcutResult): s
 }
 
 export async function editShortcut(action: string, flush: () => Promise<void>): Promise<void> {
-  if (editingShortcut || state.updateInstalling || (action !== 'create' && action !== 'remove')) return
+  if (state.boot?.platform?.shortcut === false || editingShortcut || state.updateInstalling || (action !== 'create' && action !== 'remove')) return
   const revision = state.updateRevision
   const disable = (disabled: boolean) => {
     editingShortcut = disabled

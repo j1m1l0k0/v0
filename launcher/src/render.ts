@@ -110,7 +110,7 @@ function selectedRuntimes() {
     upscaler: settingValue('upscaler'), generator: settingValue('frame_generator'),
     generation: settingValue('frame_generation'), rr: settingValue('ray_reconstruction'),
     int8: state.config.launch.dlssInt8 !== 'off', unlocker: state.config.launch.useMfgUnlocker,
-  })
+  }, state.boot?.platform?.agility)
 }
 
 function frameGenerationOptions(): SegmentedOption[] {
@@ -127,6 +127,10 @@ function frameGenerationOptions(): SegmentedOption[] {
 }
 
 function larpRootDir(): string {
+  const facts = state.boot?.platform
+  if (facts && (facts.core === state.config.paths.larpExe || !facts.pickers.some(([key]) => key === 'larpExe'))) {
+    return facts.runtimeDir ?? ''
+  }
   return state.config.paths.larpExe.replace(/[\\/][^\\/]+$/, '')
 }
 
@@ -135,10 +139,12 @@ function isBusyProcess(): boolean {
 }
 
 function settingValue(key: string): string {
-  return state.pendingSettingWrites[key] ?? state.values[key] ?? 'default'
+  const pins = state.config?.linux?.pins
+  return pins?.[key as keyof typeof pins] ?? state.pendingSettingWrites[key] ?? state.values[key] ?? 'default'
 }
 
 function isTitleModified(key: string): boolean {
+  if (state.config?.linux?.pins && Object.hasOwn(state.config.linux.pins, key)) return false
   return settingValue(key) !== 'default'
 }
 
@@ -197,6 +203,9 @@ function runtimeNote(id: 'dlss' | 'xess'): string {
 
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): { disabled: boolean; offHint?: string } {
+  if (state.config?.linux?.pins && Object.hasOwn(state.config.linux.pins, key)) {
+    return { disabled: true, offHint: t('Pinned in Settings → Game & Launcher') }
+  }
   if (state.config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar'].includes(key)) {
     return { disabled: true }
   }
@@ -255,7 +264,8 @@ function renderSegmentedHtml(
     options = options.filter(option => option.value !== 'dlss')
     if (current === 'dlss') current = 'default'
   }
-  return renderChoices(kind, key, label ?? key, current, options, disabled)
+  const pinned = !!state.config?.linux?.pins && Object.hasOwn(state.config.linux.pins, key)
+  return renderChoices(kind, key, label ?? key, current, options, disabled || pinned)
 }
 
 function formatSliderReadout(
@@ -311,7 +321,7 @@ function renderResolutionSelectHtml(id: string): string {
   const choices = resDef?.choices ?? ['1280x720', '1600x900', '1920x1080', '2560x1440', '3840x2160']
   const current = state.config.launch.resolution
   const opts: [string, string][] = [
-    ['default', defaultResolutionLabel()],
+    ['default', state.boot?.platform?.runnerChoices.length ? t('Inherit') : defaultResolutionLabel()],
     ...choices.map(c => [c, formatChoiceLabel(c)] as [string, string]),
   ]
   return `
@@ -344,6 +354,7 @@ function choicesFor(key: string, choices: string[]): string[] {
 
 function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   const def = state.definitions.get('upscaler_mode')
+  disabled ||= !!state.config?.linux?.pins.upscaler_mode
   const choices = choicesFor('upscaler_mode', def?.choices ?? ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'])
   const current = displayChoice('upscaler_mode')
   const { console: profile, resolution } = state.config.launch
@@ -557,6 +568,10 @@ function pathIndicator(key: keyof Paths) {
 
 function renderPathSettingRow(key: keyof Paths): string {
   const field = pathFields.find(f => f.key === key)!
+  const facts = state.boot?.platform
+  const fixed = key === 'larpExe' && facts && !facts.pickers.some(([id]) => id === key)
+  const file = key === 'gameDir' && facts?.pickers.some(([id, type]) => id === key && type === 'fileOrDirectory')
+  const help = fixed ? t('The core is bundled with the launcher.') : file ? t('Choose the game executable or its folder') : t(field.help)
   const val = key === 'cacheDir' && state.cacheEdit ? state.cacheEdit.value : state.config.paths[key]
   const status = pathIndicator(key)
   const clearBtn =
@@ -573,16 +588,18 @@ function renderPathSettingRow(key: keyof Paths): string {
             <label class="setting-label" for="path-${field.key}">${tx(field.label)}</label>
             <span class="${status.label}" id="path-state-${field.key}">${esc(status.detail)}</span>
           </div>
-          <p class="setting-desc">${tx(field.help)}</p>
+          <p class="setting-desc">${esc(help)}</p>
         </div>
       </div>
       <div class="path-input-group">
-        <input class="input" id="path-${field.key}" data-path="${field.key}" spellcheck="false"
+        <input class="input" dir="ltr" id="path-${field.key}" ${fixed ? 'readonly' : `data-path="${field.key}"`} spellcheck="false"
           aria-describedby="path-state-${field.key}" aria-invalid="${status.invalid}"
-          value="${esc(val)}" placeholder="${tx(field.help)}" title="${esc(val)}">
+          value="${esc(val)}" placeholder="${esc(help)}" title="${esc(val)}">
         ${clearBtn}
         ${field.key === 'cacheDir' ? `<button type="button" class="btn sm" id="open-cache" data-action="open-cache">${tx('Open shader cache')}</button>` : ''}
-        <button type="button" class="btn sm" id="browse-${field.key}" data-pick="${field.key}">${icons.folder}<span>${tx('Browse')}</span></button>
+        ${file ? `<button type="button" class="btn sm" data-runner-action="gameFile">${tx('Choose file')}</button>` : ''}
+        ${fixed ? (status.invalid && facts.runtimeDir ? `<button type="button" class="btn sm" data-runner-action="repair">${tx('Use bundled core')}</button>` : '')
+          : `<button type="button" class="btn sm" id="browse-${field.key}" data-pick="${field.key}">${icons.folder}<span>${file ? tx('Choose folder') : tx('Browse')}</span></button>`}
       </div>
     </div>`
 }

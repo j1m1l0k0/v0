@@ -9,6 +9,7 @@ mod hardware;
 mod instance;
 mod mods;
 mod pcsetup;
+mod platform;
 mod process;
 mod quick_play;
 mod runtimes;
@@ -65,6 +66,7 @@ fn reply<T>(result: Result<T>) -> Reply<T> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Bootstrap {
+    platform: platform::Capabilities,
     first_run: bool,
     app_version: String,
     system_language: Option<String>,
@@ -107,6 +109,7 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
     Ok(Bootstrap {
+        platform: platform::capabilities(&state.base, &config),
         first_run: first_run && notice.is_none(),
         app_version: updater::CURRENT_VERSION.to_owned(),
         system_language: config::system_language(),
@@ -121,13 +124,13 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
 }
 
 #[tauri::command]
-fn hardware_info() -> hardware::Hardware {
-    hardware::detect()
+async fn hardware_info() -> Reply<hardware::Hardware> {
+    async_runtime::spawn_blocking(hardware::detect).await.map_err(|e|e.to_string())
 }
 
 #[tauri::command]
 fn check_path(key: String, path: PathBuf) -> Reply<()> {
-    reply(validate_path(&key, &path))
+    reply(platform::check_path(&key, &path))
 }
 
 // The mutex serializes saves. A transition to frozen waits for the last
@@ -284,7 +287,7 @@ fn save_config(
     config: Config,
 ) -> Reply<()> {
     let _lock = settings_write(&state.settings_io)?;
-    reply(config.save(&state.base))?;
+    reply(platform::ready(&state.base).and_then(|_| config.save(&state.base)))?;
     memory.set_enabled(config.remember_window_state);
     Ok(())
 }
@@ -345,14 +348,16 @@ fn reset_bindings(
 }
 
 #[tauri::command]
-fn start_process(
+async fn start_process(
     app: AppHandle,
     state: State<'_, Launcher>,
     config: Config,
     kind: process::Kind,
     changes: Values,
 ) -> Reply<()> {
-    launch_process(app, &state, Some(config), kind, changes)
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || launch_process(app, &state, Some(config), kind, changes))
+        .await.map_err(|e| e.to_string())?
 }
 
 fn launch_process(
@@ -388,14 +393,13 @@ fn guarded_start(
 
 #[tauri::command]
 fn stop_process(state: State<'_, Launcher>) -> Reply<()> {
-    let _settings = settings_write(&state.settings_io)?;
     reply(state.runner.stop())
 }
 
 #[tauri::command]
 async fn runtime_status(larp_exe: PathBuf) -> Reply<Vec<runtimes::Status>> {
     async_runtime::spawn_blocking(move || {
-        let root = process::runtime_dir(&larp_exe).ok();
+        let root = platform::validate_runtime(&larp_exe).and_then(|_| process::runtime_dir(&larp_exe)).ok();
         runtimes::list(root.as_deref())
     })
     .await
@@ -430,6 +434,7 @@ async fn install_runtimes(
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply(runtime_operation(&state, &larp_exe, |root| {
+            platform::validate_runtime(&larp_exe)?;
             runtimes::install(&app, root, id.as_deref())
         }))
     })
@@ -448,6 +453,7 @@ async fn import_runtime(
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply(runtime_operation(&state, &larp_exe, |root| {
+            platform::validate_runtime(&larp_exe)?;
             runtimes::import(&app, root, &id, &files)
         }))
     })
@@ -457,6 +463,7 @@ async fn import_runtime(
 
 #[tauri::command]
 async fn check_update() -> Reply<updater::UpdateInfo> {
+    platform::authorize_update()?;
     async_runtime::spawn_blocking(|| reply(updater::check()))
         .await
         .map_err(|error| error.to_string())?
@@ -464,6 +471,7 @@ async fn check_update() -> Reply<updater::UpdateInfo> {
 
 #[tauri::command]
 async fn previous_releases() -> Reply<Vec<updater::UpdateInfo>> {
+    platform::authorize_update()?;
     async_runtime::spawn_blocking(|| reply(updater::previous_releases()))
         .await
         .map_err(|error| error.to_string())?
@@ -476,6 +484,7 @@ async fn install_update(
     larp_exe: PathBuf,
     version: Option<String>,
 ) -> Reply<updater::UpdateInfo> {
+    platform::authorize_update()?;
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply(freeze_for_update(&state, || {
@@ -488,6 +497,7 @@ async fn install_update(
 
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
+    ("releases", "https://github.com/skuza-oss/vodka/releases"),
     ("report-issue", diagnostics::ISSUE_URL),
     ("fluxer", "https://fluxer.gg/KWtkSeP9"),
     ("kofi", "https://ko-fi.com/skuza"),
@@ -549,18 +559,7 @@ fn open_link(name: String) -> Reply<()> {
             .find(|(key, _)| *key == name)
             .map(|(_, url)| *url)
             .context("Unknown link")?;
-        #[cfg(windows)]
-        let explorer = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .context("The Windows folder could not be located")?
-            .join("explorer.exe");
-        #[cfg(not(windows))]
-        let explorer = "xdg-open";
-        process::command(explorer)
-            .arg(url)
-            .spawn()
-            .context("Opening the link in your browser")?;
-        Ok(())
+        platform::open(url.as_ref())
     })())
 }
 
@@ -608,26 +607,8 @@ fn open_mods_folder(state: State<'_, Launcher>, config: Config, kind: String) ->
     reply(open_directory(&dir))
 }
 
-#[cfg(target_os = "linux")]
 fn open_directory(path: &Path) -> Result<()> {
-    process::command("xdg-open")
-        .arg(path)
-        .spawn()
-        .with_context(|| format!("Opening {}", path.display()))?;
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn open_directory(path: &Path) -> Result<()> {
-    let explorer = std::env::var_os("WINDIR")
-        .map(PathBuf::from)
-        .context("The Windows folder could not be located")?
-        .join("explorer.exe");
-    process::command(explorer)
-        .arg(path)
-        .spawn()
-        .with_context(|| format!("Opening {}", path.display()))?;
-    Ok(())
+    platform::open(path.as_os_str())
 }
 
 #[tauri::command]
@@ -663,80 +644,32 @@ fn open_cache_rejects_missing_or_relative_paths_without_creating_them() {
 #[used]
 static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
-#[cfg(windows)]
-fn window_error_message(error: &str, runtime_available: bool) -> String {
-    let mut message = format!("VODKA could not open the launcher window.\n\n{error}");
-    if !runtime_available {
-        message.push_str(
-            "\n\nThe launcher uses Microsoft Edge WebView2 to display its interface. \
-             Windows could not detect the runtime. Install or repair the Evergreen WebView2 Runtime, \
-             then reopen the launcher.\n\nhttps://developer.microsoft.com/en-us/microsoft-edge/webview2/",
-        );
-    }
-    message
-}
-
-#[cfg(windows)]
-fn show_window_error(error: &str) {
-    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-    use windows::core::{HSTRING, w};
-
-    let message = window_error_message(error, tauri::webview_version().is_ok());
-    // The webview failed to open, so there is no parent window or web UI to show this error.
-    unsafe {
-        let _ = MessageBoxW(None, &HSTRING::from(message), w!("VODKA Launcher"), MB_OK | MB_ICONERROR);
-    }
-}
-
-#[cfg(all(test, windows))]
-#[test]
-fn webview_guidance_only_appears_when_runtime_detection_fails() {
-    let missing = window_error_message("window creation failed", false);
-    assert!(missing.contains("window creation failed"));
-    assert!(missing.contains("Evergreen WebView2 Runtime"));
-    let other = window_error_message("access denied", true);
-    assert!(other.contains("access denied"));
-    assert!(!other.contains("WebView2"));
-}
-
 fn startup_failure(app: &AppHandle, error: anyhow::Error) {
     let message = format!("{error:#}");
     eprintln!("{message}");
-    #[cfg(windows)]
-    {
-        show_window_error(&message);
-        app.exit(1);
-    }
-    #[cfg(not(windows))]
-    {
-        use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-        let handle = app.clone();
-        app.dialog().message(message).kind(MessageDialogKind::Error)
-            .show(move |_| handle.exit(1));
-    }
+    platform::startup_error(app, message);
 }
 
 fn setup_launcher(app: &AppHandle) -> Result<()> {
-    let legacy = Path::new("F:/UserData/larp-launcher");
-    let portable = shortcut::launcher_path(app)?
-        .parent()
-        .filter(|dir| portable_directory(dir))
-        .map(Path::to_owned);
-    let base = if let Some(dir) = portable {
-        dir
-    } else if use_legacy_directory(legacy, cfg!(debug_assertions)) {
-        legacy.to_owned()
-    } else {
-        app.path().app_config_dir()?
-    };
+    let base = platform::base_dir(&shortcut::launcher_path(app)?, || Ok(app.path().app_config_dir()?))?;
     app.manage(Launcher::new(base));
     instance::enter(app)?;
-    updater::cleanup_old_launcher();
+    if platform::UPDATES { updater::cleanup_old_launcher(); }
     let play = std::env::args_os().nth(1).is_some_and(|arg| arg == quick_play::ARG);
     quick_play::start(app, play)
 }
 
 fn main() {
+    #[cfg(all(target_os = "linux", not(test)))]
+    if platform::lease::monitor_requested() {
+        platform::lease::monitor().expect("Monitoring the runner lease");
+        return;
+    }
+    // Keep the release identity in stripped ELF binaries under linker GC.
+    #[cfg(target_os = "linux")]
+    std::hint::black_box(concat!(
+        "VODKA-SOURCE:", env!("VODKA_SOURCE_COMMIT"), ":", env!("CARGO_PKG_VERSION"), ";"
+    ));
     std::hint::black_box(BUILD_ID);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -747,17 +680,18 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                if !updater::begin_close() {
-                    api.prevent_close();
-                    return;
-                }
-                let _ = window.state::<Launcher>().runner.stop();
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && (window.state::<Launcher>().runner.busy() || !updater::begin_close())
+            {
+                api.prevent_close();
             }
             window_state::event(window, event);
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            platform::check_setup,
+            platform::install_compiler_ipc,
+            platform::import_launcher_settings,
             hardware_info,
             check_path,
             first_run::inspect_game_dir,
@@ -773,6 +707,8 @@ fn main() {
             stop_process,
             diagnostics::build_diagnostics,
             runtime_status,
+            runtimes::open_runtime_folder,
+            first_run::resolve_game_path,
             install_runtimes,
             import_runtime,
             check_update,
@@ -805,6 +741,7 @@ fn main() {
 
 // Preserve existing installations without selecting a developer-specific drive
 // on a new player's PC just because a folder happens to exist there.
+#[cfg(any(windows, test))]
 fn use_legacy_directory(dir: &Path, debug: bool) -> bool {
     dir.join("launcher-config.json").is_file() || (debug && dir.parent().is_some_and(Path::is_dir))
 }

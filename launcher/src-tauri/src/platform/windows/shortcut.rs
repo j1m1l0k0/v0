@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 
-use super::{ARG, Entry};
+use crate::{quick_play::ARG, shortcut::Entry};
 #[cfg(test)]
 use ::windows::Win32::System::Com::STGM_READ;
 use ::windows::{
@@ -31,8 +31,8 @@ use ::windows::{
 };
 use anyhow::{Context, Result, ensure};
 
-pub(super) const NAME: &str = "VODKA.lnk";
-pub(super) const ALTERNATE: Option<&str> = Some("VODKA (quick play).lnk");
+pub(crate) const NAME: &str = "VODKA.lnk";
+pub(crate) const ALTERNATE: Option<&str> = Some("VODKA (quick play).lnk");
 const PLAY: &str = "Play VODKA";
 
 fn with_link<T>(action: impl FnOnce(&IShellLinkW, &IPersistFile) -> Result<T>) -> Result<T> {
@@ -56,7 +56,7 @@ fn string(buf: &[u16]) -> OsString {
     OsString::from_wide(&buf[..len])
 }
 
-pub(super) fn inspect(path: &Path, exe: &Path) -> Result<Option<Entry>> {
+pub(crate) fn inspect(path: &Path, exe: &Path) -> Result<Option<Entry>> {
     inspect_file(&File::open(path)?, exe)
 }
 
@@ -113,7 +113,7 @@ fn inspect_file(file: &File, exe: &Path) -> Result<Option<Entry>> {
     })
 }
 
-pub(super) fn remove(
+pub(crate) fn remove(
     path: &Path,
     exe: &Path,
     original: &same_file::Handle,
@@ -148,7 +148,7 @@ pub(super) fn remove(
     .context("Removing the desktop shortcut")
 }
 
-pub(super) fn write(path: &Path, exe: &Path, entry: Entry) -> Result<()> {
+pub(crate) fn write(path: &Path, exe: &Path, entry: Entry) -> Result<()> {
     let dir = HSTRING::from(exe.parent().unwrap());
     let target = HSTRING::from(exe);
     with_link(|link, file| {
@@ -168,7 +168,7 @@ pub(super) fn write(path: &Path, exe: &Path, entry: Entry) -> Result<()> {
 }
 
 #[cfg(test)]
-pub(super) fn customize(path: &Path) -> Result<()> {
+pub(crate) fn customize(path: &Path) -> Result<()> {
     with_link(|link, file| {
         // SAFETY: only the test fixture is loaded and saved.
         unsafe {

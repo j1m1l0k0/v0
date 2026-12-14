@@ -16,8 +16,32 @@ const RESTART: &str = "--after-update=";
 const RESERVED: &str = "VODKA is restarting after an update. Try again in a moment.";
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+// Linux flock survives a concurrent fork until the child reaches exec, even
+// for CLOEXEC files. Release an acquired lock explicitly on normal completion
+// so a new operation never mistakes an unrelated fork for a running owner.
+// A process crash still relies on the kernel closing the last descriptor.
+#[derive(Debug)]
+pub(crate) struct Held {
+    file: File,
+    unlock_on_drop: bool,
+}
+
+impl Held {
+    fn new(file: File) -> Self {
+        Self { file, unlock_on_drop: true }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if self.unlock_on_drop {
+            let _ = self.file.unlock();
+        }
+    }
+}
+
 struct Owner {
-    _lock: File,
+    _lock: Held,
     dir: PathBuf,
 }
 
@@ -31,6 +55,7 @@ pub fn lock_runner(app: &AppHandle, root: &Path, launcher: &Path) -> Result<Inst
 
 // A background driver check is optional. It must never queue behind a game
 // or an update, or run the executable while another user is replacing it.
+#[cfg(any(windows, test))]
 pub fn probe<T>(root: &Path, check: impl FnOnce() -> Option<T>) -> Option<T> {
     let _guard = lock_install(root).ok()?;
     check()
@@ -157,7 +182,7 @@ fn register(
         fs::remove_file(dir.join("restart"))?;
     }
     Ok(Owner {
-        _lock: lock,
+        _lock: Held::new(lock),
         dir: dir.to_owned(),
     })
 }
@@ -249,6 +274,7 @@ mod tests {
         assert!(lock_install(root).is_ok());
     }
 
+    #[cfg(windows)]
     #[test]
     fn explicit_fixes_refuse_replacement_even_with_a_missing_runner_or_external_pack() {
         let install = tempfile::tempdir().unwrap();
@@ -310,6 +336,20 @@ mod tests {
             })
             .is_ok()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unrelated_fork_cannot_extend_owner_or_installation_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = register(dir.path(), None, |_| Ok(())).unwrap();
+        let installation = lock_install(dir.path()).unwrap();
+        // Duplicate the open file descriptions just as a concurrent fork does.
+        let _owner_copy = owner._lock.file.try_clone().unwrap();
+        let _install_copy = installation.file.try_clone().unwrap();
+        drop((owner, installation));
+        let _next = register(dir.path(), None, |_| Ok(())).unwrap();
+        let _next_install = lock_install(dir.path()).unwrap();
     }
 
     #[test]

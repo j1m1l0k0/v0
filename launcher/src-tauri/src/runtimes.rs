@@ -423,6 +423,7 @@ fn status(root: &Path, package: &Package) -> Status {
 pub fn list(root: Option<&Path>) -> Vec<Status> {
     PACKAGES
         .iter()
+        .filter(|p| crate::platform::runtime_allowed(p.id))
         .map(|package| {
             if let Some(root) = root {
                 status(root, package)
@@ -573,8 +574,33 @@ fn commit(dir: &Path, staged: Staged<'_>) -> Result<()> {
 fn lookup(id: &str) -> Result<&'static Package> {
     PACKAGES
         .iter()
-        .find(|package| package.id == id)
+        .find(|package| package.id == id && crate::platform::runtime_allowed(id))
         .context("Unknown runtime package")
+}
+
+// IPC accepts package IDs only. Resolve the existing directory again here,
+// including junctions, instead of trusting a path assembled by the webview.
+fn component_dir(root: &Path, id: Option<&str>) -> Result<PathBuf> {
+    let Some(id) = id else { return Ok(root.to_owned()) };
+    let target = root.join(lookup(id)?.folder);
+    if !target.try_exists()? {
+        return Ok(root.to_owned());
+    }
+    ensure!(
+        target.is_dir() && target.canonicalize()?.starts_with(root.canonicalize()?),
+        "Component folder is outside the installation"
+    );
+    Ok(target)
+}
+
+#[tauri::command]
+pub(crate) fn open_runtime_folder(larp_exe: PathBuf, id: Option<String>) -> crate::Reply<()> {
+    crate::reply((|| {
+        crate::platform::validate_runtime(&larp_exe)?;
+        let root = crate::process::runtime_dir(&larp_exe)?;
+        ensure!(root.is_absolute(), "Select an absolute installation path");
+        crate::platform::open(component_dir(&root, id.as_deref())?.as_os_str())
+    })())
 }
 
 fn install_one(
@@ -622,6 +648,7 @@ fn install_one(
 }
 
 pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
+    if let Some(id) = id { lookup(id)?; }
     let client = Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(15))
@@ -637,7 +664,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
         return Ok(());
     }
     let mut errors = Vec::new();
-    for package in PACKAGES {
+    for package in PACKAGES.iter().filter(|p| crate::platform::runtime_allowed(p.id)) {
         let current = status(root, package);
         if current.status.needs_bulk_install()
             && let Err(error) = install_one(app, &client, root, package, &current)

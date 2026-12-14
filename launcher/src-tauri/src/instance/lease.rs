@@ -1,24 +1,18 @@
-//! A runtime operation and its child share the same kernel objects. No PID
-//! registration window, heartbeat or stale record to clean up after a crash.
+//! Keep the runtime and session exclusive while the host supervises a child.
+//! Adapters extend the kernel locks across a launcher crash.
 use anyhow::{Context, Result, bail};
 use std::{
     fs::{File, OpenOptions, TryLockError},
     io,
     path::Path,
-    process::{Child, Command},
+    process::{Child, ChildStdin, Command},
 };
 
 #[cfg(test)]
 mod tests;
 
-#[cfg(windows)]
-mod windows;
-#[cfg(windows)]
-use windows as platform;
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-use linux as platform;
+use super::Held;
+use crate::platform::lease as platform;
 
 const BUSY: &str = "This VODKA installation is already in use. Close the other game or wait for the update to finish.";
 pub(super) const LOCK: &str = ".vodka-install.lock";
@@ -33,7 +27,7 @@ fn open_with(mut open: impl FnMut(bool) -> io::Result<File>) -> io::Result<File>
     }
 }
 
-fn acquire(path: &Path) -> Result<File> {
+fn acquire(path: &Path) -> Result<Held> {
     let file = open_with(|write| {
         let mut options = OpenOptions::new();
         platform::configure(&mut options);
@@ -51,23 +45,28 @@ fn acquire(path: &Path) -> Result<File> {
         ))?,
     };
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(Held::new(file)),
         Err(TryLockError::WouldBlock) => bail!(BUSY),
         Err(TryLockError::Error(error)) => Err(error).context("Cannot lock the VODKA installation. Network shares may require write access to the lock file."),
     }
 }
 
 // Never unlink a lock file. Another process may already have it open.
-pub fn lock_install(root: &Path) -> Result<File> {
+pub fn lock_install(root: &Path) -> Result<Held> {
     acquire(&root.join(LOCK))
 }
 
-pub(super) fn user_session(dir: &Path) -> Result<File> {
+pub(super) fn user_session(dir: &Path) -> Result<Held> {
     acquire(&dir.join("running.lock"))
 }
 
 #[derive(Debug)]
-pub struct Installation(Vec<File>);
+pub struct Installation {
+    locks: Vec<Held>,
+    // Only the Linux monitor needs a channel. Replacing it after a retry
+    // lets the previous monitor exit once the preceding group has stopped.
+    monitor: Option<ChildStdin>,
+}
 
 pub fn lock_install_pair(root: &Path, launcher: &Path) -> Result<Installation> {
     let folder = launcher.parent().context("Missing launcher folder")?;
@@ -79,16 +78,33 @@ pub(super) fn lock_roots(root: &Path, folder: &Path) -> Result<Installation> {
     if !same_file::is_same_file(root, folder)? {
         files.push(lock_install(folder)?);
     }
-    Ok(Installation(files))
+    Ok(Installation {
+        locks: files,
+        monitor: None,
+    })
 }
 
 impl Installation {
     pub(super) fn for_runner(mut self, dir: &Path) -> Result<Self> {
-        self.0.push(user_session(dir)?);
+        self.locks.push(user_session(dir)?);
         Ok(self)
     }
 
-    pub fn spawn(&self, command: Command) -> io::Result<Child> {
-        platform::spawn(command, &self.0)
+    pub fn spawn(&mut self, command: Command) -> io::Result<Child> {
+        let (child, monitor) = platform::spawn(command, self.locks.iter().map(|held| &held.file))?;
+        self.monitor = monitor;
+        // If a wait fails or the worker unwinds before confirmed exit, let
+        // the monitor keep the kernel locks until the group really stops.
+        for held in &mut self.locks {
+            held.unlock_on_drop = self.monitor.is_none();
+        }
+        Ok(child)
+    }
+
+    pub fn reaped(&mut self) {
+        self.monitor.take();
+        for held in &mut self.locks {
+            held.unlock_on_drop = true;
+        }
     }
 }

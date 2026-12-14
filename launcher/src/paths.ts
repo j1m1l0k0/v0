@@ -18,12 +18,14 @@ async function refreshReady(): Promise<void> {
   const allKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings', 'shaderReplace']
   const snapshot = allKeys.map(k => state.config.paths[k])
 
+  const game = state.config.linux?.gameFile || state.config.paths.gameDir
   const results = await Promise.allSettled(
     allKeys.map((key, i) => key === 'gameDir' && snapshot[i] && (!state.ready || state.firstRunPending)
-      ? invoke<string | null>('inspect_game_dir', { path: snapshot[i] })
-      : invoke<void>('check_path', { key, path: snapshot[i] })),
+      ? invoke<string | null>('inspect_game_dir', { path: game })
+      : invoke<void>('check_path', { key, path: key === 'gameDir' ? game : snapshot[i] })),
   )
 
+  if (game !== (state.config.linux?.gameFile || state.config.paths.gameDir)) return
   if (allKeys.some((k, i) => state.config.paths[k] !== snapshot[i])) return
 
   const wasReady = state.ready
@@ -107,7 +109,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
     }
     if (edit !== state.cacheEdit || revision !== state.updateRevision) return false
   }
-  if (value === (edit ? state.config.paths.cacheDir : previous)) {
+  if (!(key === 'gameDir' && state.config.linux?.gameFile) && value === (edit ? state.config.paths.cacheDir : previous)) {
     if (edit) {
       syncInput(value)
       await refreshReady()
@@ -117,7 +119,12 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
   }
   let saved = false
   try {
-    await invoke<void>('check_path', { key, path: value })
+    let gameFile: string | undefined
+    if (key === 'gameDir' && state.config.linux) {
+      const resolved = await invoke<[string, string]>('resolve_game_path', { path: value })
+      value = resolved[0]
+      gameFile = resolved[1]
+    } else await invoke<void>('check_path', { key, path: value })
     if (revision === state.updateRevision && (key === 'dataDir' || key === 'bindings' || key === 'gameDir')) {
       await flushPendingWrites()
     }
@@ -164,7 +171,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
         if (!state.cacheEdit) syncInput(state.config.paths.cacheDir)
       }
     } else if (key === 'larpExe' || key === 'gameDir') {
-      await saveConfig(label, { key, value })
+      await saveConfig(label, { key, value, gameFile })
       if (key === 'gameDir') invalidateBindings()
     } else await saveConfig(label)
     saved = true
@@ -198,7 +205,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
 }
 
 async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<boolean | undefined> {
-  if (state.updateInstalling) return
+  if (state.updateInstalling || (key === 'larpExe' && state.boot?.platform && !state.boot.platform.pickers.some(([id]) => id === key))) return
   const revision = state.updateRevision
   const before = key === 'cacheDir' ? state.cacheEdit : undefined
   const field = pathFields.find(f => f.key === key)
@@ -214,7 +221,7 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<boolean | und
   })
   if (key === 'cacheDir' && state.cacheEdit !== before) return
   if (revision !== state.updateRevision || typeof chosen !== 'string') return
-  if (chosen === current && (key === 'gameDir' || key === 'larpExe')) {
+  if (chosen === current && !state.config.linux?.gameFile && (key === 'gameDir' || key === 'larpExe')) {
     await refreshReady()
     return state.pathStates[key].state === 'ok'
   }

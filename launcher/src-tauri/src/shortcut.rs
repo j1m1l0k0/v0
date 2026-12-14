@@ -1,25 +1,15 @@
 //! Only explicit UI commands can change the fixed desktop entry. The shortcut
 //! targets this launcher, so moving settings or changing them needs no rewrite.
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{fs, path::Path};
+#[cfg(test)]
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, async_runtime};
 
-use crate::{Launcher, Reply, begin_operation, quick_play::ARG, reply};
-
-#[cfg(any(target_os = "linux", test))]
-mod linux;
-#[cfg(windows)]
-mod windows;
-
-#[cfg(target_os = "linux")]
-use linux as platform;
-#[cfg(windows)]
-use windows as platform;
+use crate::{Launcher, Reply, begin_operation, platform::shortcut as platform, reply};
+pub(crate) use crate::platform::instance::launcher_path;
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,19 +21,11 @@ pub enum Outcome {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Entry {
+pub(crate) enum Entry {
+    // Only the Windows installer provides an existing launcher shortcut.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     Launcher,
     QuickPlay,
-}
-
-pub fn launcher_path(app: &AppHandle) -> std::io::Result<PathBuf> {
-    // The executable inside an AppImage is mounted in a temporary location.
-    #[cfg(target_os = "linux")]
-    if let Some(file) = app.env().appimage {
-        return Ok(PathBuf::from(file));
-    }
-    let _ = app;
-    std::env::current_exe()
 }
 
 #[tauri::command]
@@ -185,9 +167,9 @@ mod tests {
         let dir = desktop.path();
         let path = dir.join(platform::NAME);
         for custom in [false, true] {
-            windows::write(&path, &exe, Entry::Launcher).unwrap();
+            platform::write(&path, &exe, Entry::Launcher).unwrap();
             if custom {
-                windows::customize(&path).unwrap();
+                platform::customize(&path).unwrap();
             }
             let original = fs::read(&path).unwrap();
             assert_eq!(edit(dir, &exe, true).unwrap(), Outcome::Absent);
