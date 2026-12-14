@@ -414,8 +414,10 @@ fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
     if facts.vendor != 0x10de {
         return None;
     }
-    let code = command(exe).current_dir(root).arg("nvprofile").status().ok()?.code();
-    Some(nvprofile_check(code))
+    crate::instance::probe(exe.parent()?, || {
+        let code = command(exe).current_dir(root).arg("nvprofile").status().ok()?.code();
+        Some(nvprofile_check(code))
+    })
 }
 
 fn nvprofile_check(code: Option<i32>) -> Check {
@@ -904,6 +906,7 @@ fn setup_fix<'a>(id: &str, exe: &'a Path) -> Result<SetupFix<'a>> {
 
 /// Applies the system fix of check `id` (the preset is the frontend's).
 pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
+    let _installation = crate::instance::lock_setup(id, root, config)?;
     match setup_fix(id, &config.paths.larp_exe)? {
         SetupFix::Pagefile => {
             let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
