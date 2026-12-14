@@ -487,16 +487,6 @@ fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Vec<pcsetup::SaveSou
 }
 
 #[tauri::command]
-fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) -> Reply<String> {
-    let (_operation, _settings) =
-        begin_operation(&state, "Another launcher operation is in progress")?;
-    if state.runner.busy() {
-        return Err("Stop the current operation before importing saves.".into());
-    }
-    reply(save_import::import_saves(&source, &data_dir))
-}
-
-#[tauri::command]
 fn open_link(name: String) -> Reply<()> {
     reply((|| {
         let url = COMMUNITY_LINKS
@@ -560,6 +550,16 @@ fn open_mods_folder(state: State<'_, Launcher>, config: Config, kind: String) ->
     reply(open_directory(&dir))
 }
 
+#[cfg(target_os = "linux")]
+fn open_directory(path: &Path) -> Result<()> {
+    process::command("xdg-open")
+        .arg(path)
+        .spawn()
+        .with_context(|| format!("Opening {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
 fn open_directory(path: &Path) -> Result<()> {
     let explorer = std::env::var_os("WINDIR")
         .map(PathBuf::from)
@@ -712,7 +712,14 @@ fn main() {
             pc_checks,
             pc_fix,
             find_saves,
-            import_saves,
+            save_import::commands::import_saves,
+            save_import::commands::current_saves,
+            save_import::commands::list_save_backups,
+            save_import::commands::backup_saves,
+            save_import::commands::restore_saves,
+            save_import::commands::preview_save_import,
+            save_import::commands::import_save_slots,
+            save_import::commands::open_saves_folder,
         ])
         .run(tauri::generate_context!())
         .expect("LARP Launcher failed to start");

@@ -516,6 +516,10 @@ impl CloseGate {
 
 static CLOSE_GATE: CloseGate = CloseGate(std::sync::Mutex::new(false));
 
+pub(crate) fn begin_file_transaction() -> Result<std::sync::MutexGuard<'static, bool>> {
+    CLOSE_GATE.begin_install()
+}
+
 pub fn begin_close() -> bool {
     CLOSE_GATE.begin_close()
 }
@@ -621,7 +625,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         Err(error) => return Err(error),
     };
 
-    let transaction = CLOSE_GATE.begin_install()?;
+    let transaction = begin_file_transaction()?;
     emit_progress(
         app,
         "installing",
@@ -629,6 +633,8 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         0,
         None,
     );
+    crate::save_import::before_update(base, &info.latest_version)
+        .context("Backing up saves before installing the update")?;
     target.apply(&install_dir, package, |exe| {
         emit_progress(
             app,
