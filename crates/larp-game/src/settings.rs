@@ -33,8 +33,7 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
-    /// Native experimental Frame Warp & Async Reprojection (`larp_gpu::framewarp`):
-    /// 0 off (default), 1 auto (NVIDIA Reflex 2 / Native), 2 nvidia, 3 native, 4 async.
+    /// Experimental NVIDIA Reflex 2 Frame Warp: 0 off (default), 1 on.
     FrameWarp,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
@@ -51,7 +50,7 @@ pub enum Target {
     /// (`larp_gpu::dlss::nr`, experimental): 0 off, 1 on.
     NeuralRendering,
     /// The size its model works at, each side as a part of the picture's
-    /// (`larp_gpu::dlss::nr::ask_scale`): 1, 0.75 or 0.5.
+    /// (`larp_gpu::dlss::nr::ask_scale`): 1, 0.75, 0.5 or 0.25.
     NeuralRenderingScale,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
@@ -289,7 +288,7 @@ pub struct Setting {
 }
 
 impl Setting {
-    /// Parsed and preserved in settings.ini, never listed by either settings UI.
+    /// Omitted from F10 and its generated settings.ini template. The launcher can opt in.
     pub const fn ini_only(&self) -> bool {
         matches!(self.target, Target::FrameWarp)
     }
@@ -535,7 +534,7 @@ pub const SETTINGS: &[Setting] = &[
         label: "Neural Rendering resolution",
         about: "Sets the model resolution. Lower settings reduce GPU work and fine detail. The display resolution stays the same.",
         target: Target::NeuralRenderingScale,
-        choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5)],
+        choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("25%", 0.25)],
         when: When::Now,
         env: None,
     },
@@ -956,6 +955,15 @@ mod tests {
         }
         assert!(mode.choices.iter().any(|c| c.text == "native" && c.value == 1.0));
         assert!(mode.choices.iter().any(|c| c.text == "quality" && c.value == 2.0 / 3.0));
+    }
+
+    #[test]
+    fn neural_rendering_is_opt_in_and_defaults_to_full_resolution() {
+        assert_eq!(Target::NeuralRendering.layer_default(), Some("off"));
+        let def = SETTINGS.iter().find(|s| s.key == "neural_rendering_scale").unwrap();
+        assert_eq!(def.target, Target::NeuralRenderingScale);
+        assert_eq!(def.target.layer_default(), Some("100%"));
+        assert_eq!(def.choices, &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("25%", 0.25)]);
     }
 
     #[test]

@@ -202,6 +202,25 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FSR_PATH",
     "LARP_XESS_PATH",
     "LARP_LATEWARP_PATH",
+    // CPU scheduling, audio, streaming and promoted-stage cache knobs.
+    "LARP_DISABLE_ECOQOS",
+    "LARP_PROMOTED_STAGE_CACHE",
+    "LARP_TEXEVENT_THREADS",
+    "LARP_XMA_SIMD",
+    "LARP_SUBRENDER_LPT",
+    "LARP_SUBRENDER_FAST_POP",
+    "LARP_SUBRENDER_A2_FIRST",
+    "LARP_SUBRENDER_BOOST_PRIORITY",
+    "LARP_LPT_HOIST_DEP",
+    "LARP_LPT_DYNAMIC_POP",
+    "LARP_LIGHTING_SPLIT",
+    "LARP_LIGHTING_SPLIT_3WAY",
+    "LARP_LIGHTING_SPLIT_4WAY",
+    "LARP_LIGHTING_3WAY_SYNC",
+    "LARP_LIGHTING_BOOST",
+    "LARP_LIGHTING_PROF",
+    "LARP_P11_SPLIT",
+    "LARP_RT_PHASE_BOOST",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -939,6 +958,14 @@ mod tests {
             "LARP_TRANSITION_RUNS", "LARP_COALESCE_LIST_BARRIERS",
             "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH",
             "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS",
+            "LARP_DISABLE_ECOQOS", "LARP_PROMOTED_STAGE_CACHE",
+            "LARP_TEXEVENT_THREADS", "LARP_XMA_SIMD",
+            "LARP_SUBRENDER_LPT", "LARP_SUBRENDER_FAST_POP", "LARP_SUBRENDER_A2_FIRST",
+            "LARP_SUBRENDER_BOOST_PRIORITY",
+            "LARP_LPT_HOIST_DEP", "LARP_LPT_DYNAMIC_POP",
+            "LARP_LIGHTING_SPLIT", "LARP_LIGHTING_SPLIT_3WAY", "LARP_LIGHTING_SPLIT_4WAY",
+            "LARP_LIGHTING_3WAY_SYNC", "LARP_LIGHTING_BOOST", "LARP_LIGHTING_PROF",
+            "LARP_P11_SPLIT", "LARP_RT_PHASE_BOOST",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));

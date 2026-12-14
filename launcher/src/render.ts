@@ -229,6 +229,12 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   const fgOff = fg === 'default' || fg === 'off'
   const gen = settingValue('frame_generator')
 
+  // Keep a saved preference switchable off even if its requirements no longer hold.
+  if (key === 'frame_warp' && settingValue(key) !== 'on') {
+    if (!fgOff) return { disabled: true, offHint: t('Turn off Frame Generation to use Frame Warp.') }
+    if (!isNvidiaGpu()) return { disabled: true, offHint: t(friendlyDescriptions.frame_warp) }
+    if (up === 'off') return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
+  }
   if (key === 'neural_rendering' || key === 'neural_rendering_scale') {
     // A stale preference must always be switchable off. The runtime checks
     // the selected adapter, model signature and driver before collecting guides.

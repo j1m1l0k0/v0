@@ -3,7 +3,7 @@ import { createContext, Script } from 'node:vm'
 import test from 'node:test'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
-import { segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
+import { friendlyDescriptions, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
 import { vendor } from '../src/runtimePlan.ts'
 
 // Evaluate the real launcher handlers without booting Tauri (same pattern as rollback.test.mjs).
@@ -28,7 +28,7 @@ function launcher(hardware, saved) {
       ['frame_generation', { label: 'Frame generation' }], ['frame_generator', { key: 'frame_generator', label: 'Frame generator' }],
       ['hdr', { label: 'HDR' }], ['display_mode', { label: 'Display mode' }], ['texture_detail', { label: 'Texture detail' }],
     ]),
-    segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
+    friendlyDescriptions, segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
     vendor, hardware, hardwarePending: true,
     flushSettingWrites(message) {
       state.flashes.push(message)
@@ -275,5 +275,48 @@ test('Neural Rendering is opt-in on eligible native RTX GPUs with an upscaler an
     assert.equal(dim(rtx, { upscaler, neural_rendering: 'on' })('neural_rendering_scale'), true)
   }
   assert.equal(titleSwitchOff.neural_rendering, 'off')
-  assert.deepEqual(segmentedTitleControls.neural_rendering_scale.map(o => o.value), ['default', '75%', '50%'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_scale.map(o => o.value), ['default', '75%', '50%', '25%'])
+  const app = launcher(rtx, { neural_rendering: 'on' })
+  app.saveTitleSetting('neural_rendering_scale', '25%')
+  assert.deepEqual(app.batch, { neural_rendering_scale: '25%' })
+  assert.equal(app.settingValue('neural_rendering'), 'on')
+})
+
+test('Frame Warp requires Frame Generation off but a saved conflict can be cleared', () => {
+  for (const frame_generator of ['dlss', 'fsr', 'xess', 'default']) {
+    const settings = { upscaler: 'dlss', frame_generator, frame_generation: '2x' }
+    const app = launcher(nvidia, { ...settings, frame_warp: 'off' })
+    app.config = { launch: {} }
+    const blocked = app.getFieldDimState('frame_warp')
+    assert.equal(blocked.disabled, true, frame_generator)
+    assert.match(blocked.offHint, /turn off Frame Generation/i)
+
+    const saved = launcher(nvidia, { ...settings, frame_warp: 'on' })
+    saved.config = { launch: {} }
+    assert.equal(saved.getFieldDimState('frame_warp').disabled, false, frame_generator)
+    saved.saveTitleSetting('frame_warp', titleSwitchOff.frame_warp)
+    assert.deepEqual(saved.batch, { frame_warp: 'off' })
+    assert.equal(saved.getFieldDimState('frame_warp').disabled, true, frame_generator)
+
+    for (const off of ['off', 'default']) {
+      app.saveTitleSetting('frame_generation', off)
+      assert.equal(app.getFieldDimState('frame_warp').disabled, false, frame_generator)
+    }
+  }
+})
+
+test('Frame Warp is an NVIDIA switch that can always be turned off', () => {
+  assert.equal(titleSwitchOff.frame_warp, 'off')
+  for (const gpu of [nvidia, amd, intel, undefined]) {
+    for (const upscaler of ['default', 'dlss', 'fsr', 'xess', 'off']) {
+      const app = launcher(gpu, { upscaler })
+      app.config = { launch: {} }
+      assert.equal(app.getFieldDimState('frame_warp').disabled, gpu !== nvidia || upscaler === 'off')
+      app.saveTitleSetting('frame_warp', 'on')
+      assert.deepEqual(app.batch, { frame_warp: 'on' })
+      assert.equal(app.getFieldDimState('frame_warp').disabled, false)
+      app.saveTitleSetting('frame_warp', titleSwitchOff.frame_warp)
+      assert.deepEqual(app.batch, { frame_warp: 'off' })
+    }
+  }
 })

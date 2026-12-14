@@ -85,6 +85,33 @@ test('DLSS preview follows the output resolution on both profiles', () => {
   assert.equal(renderDimensions('series-s', 'default', 'performance', 'off', true), '')
 })
 
+test('rendering thread choices save numeric overrides and return to Auto', async () => {
+  const key = 'subrenderWorkers'
+  const field = launchFields.find(f => f.key === key)
+  assert.deepEqual(field.choices.map(([id]) => id), ['0', '5', '6', '7', '8'])
+  const names = ['renderLaunchFieldRow', 'getFieldDimState', 'launchChoiceLabel', 'isLaunchModified',
+    'handleLaunchInput', 'setLaunchOptionValue']
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const config = { launch: { [key]: 0 } }
+  const state = {
+    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, dualsenseFields,
+    getLanguage, t, esc, tx: (...args) => esc(t(...args)), icons: {}, HTMLInputElement: class {},
+    isNvidiaGpu: () => false, settingValue: () => 'default', refreshSettingsViewPreservingFocus() {},
+    saveConfig: async () => {},
+  }
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    for (const value of ['5', '6', '7', '8', '0']) {
+      state.handleLaunchInput({ value, reportValidity: () => true }, key)
+      assert.equal(config.launch[key], Number(value))
+      assert.equal(state.isLaunchModified(key), value !== '0')
+      const label = t(value === '0' ? 'Auto' : value)
+      assert.ok(state.renderLaunchFieldRow(field).includes(`<option value="${value}" selected>${esc(label)}</option>`), code)
+    }
+  }
+})
+
 test('PlayStation input uses one localized select and preserves effects while SDL is selected', async () => {
   const [input, ...effects] = dualsenseFields
   assert.equal(input, 'dsInput')

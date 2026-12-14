@@ -404,11 +404,12 @@ pub(super) fn build(
         child.env("LARP_OWNED", owned.join(","));
     }
 
+    if launch.subrender_workers == 0 {
+        child.env_remove("LARP_SUBRENDER_WORKERS");
+    } else {
+        child.env("LARP_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
+    }
     child
-        .env(
-            "LARP_SUBRENDER_WORKERS",
-            launch.subrender_workers.to_string(),
-        )
         .env(
             "LARP_LAZY_PIPELINES",
             if launch.lazy_pipelines { "1" } else { "0" },

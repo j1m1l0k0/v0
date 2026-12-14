@@ -27,10 +27,13 @@ pub struct Definition {
     launch_only: bool,
 }
 
+// Frame Warp is hidden in F10 but editable in the launcher.
+fn launcher_settings() -> impl Iterator<Item = &'static title::Setting> {
+    SETTINGS.iter().filter(|def| !def.ini_only() || def.target == title::Target::FrameWarp)
+}
+
 pub fn definitions() -> Vec<Definition> {
-    SETTINGS
-        .iter()
-        .filter(|def| !def.ini_only())
+    launcher_settings()
         .map(|def| Definition {
             key: def.key,
             label: def.label,
@@ -75,9 +78,7 @@ fn parse(text: &str) -> Values {
         .lines()
         .filter_map(entry)
     {
-        if let Some(def) = SETTINGS
-            .iter()
-            .find(|def| !def.at_launch() && !def.ini_only() && def.key == key)
+        if let Some(def) = launcher_settings().find(|def| !def.at_launch() && def.key == key)
             && let Some(value) = parse_value(def, value)
         {
             if value == DEFAULT {
@@ -133,7 +134,7 @@ fn comment_only(line: &str) -> Option<String> {
 }
 
 fn rewrite(text: &str, changes: &Values) -> Result<String> {
-    let defs: HashMap<_, _> = SETTINGS.iter().filter(|def| !def.ini_only()).map(|def| (def.key, def)).collect();
+    let defs: HashMap<_, _> = launcher_settings().map(|def| (def.key, def)).collect();
     for (key, value) in changes {
         let def = defs
             .get(key.as_str())
@@ -216,8 +217,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
     }
 
     for (page, section) in [(Page::Picture, "picture"), (Page::Untested, "untested")] {
-        let additions: Vec<_> = SETTINGS
-            .iter()
+        let additions: Vec<_> = launcher_settings()
             .filter_map(|def| {
                 let value = changes.get(def.key)?;
                 (def.page == page && value != DEFAULT && !written.contains(def.key))
@@ -289,13 +289,25 @@ mod tests {
     }
 
     #[test]
-    fn ini_only_warp_is_preserved_but_unavailable_to_the_launcher() {
-        let text = "[picture]\nframe_warp = on ; local experiment\n";
-        assert!(definitions().iter().all(|d| d.key != "frame_warp"));
-        assert!(!parse(text).contains_key("frame_warp"));
-        let changes = Values::from([("reflex".into(), "on".into())]);
-        assert!(rewrite(text, &changes).unwrap().contains("frame_warp = on ; local experiment"));
-        assert!(rewrite(text, &Values::from([("frame_warp".into(), "on".into())])).is_err());
+    fn frame_warp_and_neural_scale_round_trip_in_picture_settings() {
+        let warp = "frame_warp";
+        let scale = "neural_rendering_scale";
+        let def = definitions().into_iter().find(|d| d.key == warp).unwrap();
+        assert_eq!(def.default_detail, Some("off"));
+        assert_eq!(def.choices, ["off", "on"]);
+        assert_eq!(parse("neural_rendering_scale = 0.25")[scale], "25%");
+        let changes = Values::from([(warp.into(), "on".into()), (scale.into(), "25%".into())]);
+        let text = rewrite("", &changes).unwrap();
+        assert!(text.starts_with("[picture]"));
+        assert_eq!(parse(&text), changes);
+        let text = text.replace("frame_warp = on", "frame_warp = on ; local experiment");
+        let reset = Values::from([(warp.into(), "off".into()), (scale.into(), DEFAULT.into())]);
+        let saved = rewrite(&text, &reset).unwrap();
+        assert!(saved.contains("frame_warp = off ; local experiment"));
+        assert_eq!(parse(&saved), Values::from([(warp.into(), "off".into())]));
+        for (key, invalid) in [(warp, "boost"), (scale, "20%")] {
+            assert!(rewrite("", &Values::from([(key.into(), invalid.into())])).is_err());
+        }
     }
 
     #[test]
