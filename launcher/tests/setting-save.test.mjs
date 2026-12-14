@@ -193,3 +193,23 @@ test('save feedback follows non-default option labels and retains ordinary Auto 
     assert.deepEqual(app.flashes, [key + ': ' + label])
   }
 })
+
+test('Neural Rendering is opt-in on RTX 50 with an upscaler and stale preferences can be disabled', () => {
+  const rtx = { ...nvidia, gpu: 'NVIDIA GeForce RTX 5070 Ti' }
+  const dim = (gpu, saved = {}) => {
+    const app = launcher(gpu, saved)
+    app.config = { launch: {} }
+    app.friendlyDescriptions = { neural_rendering: 'Experimental DLSS 5' }
+    return key => app.getFieldDimState(key).disabled
+  }
+  for (const gpu of [amd, intel, { ...nvidia, gpu: 'NVIDIA GeForce RTX 4090' }, undefined]) {
+    assert.equal(dim(gpu)('neural_rendering'), true)
+    assert.equal(dim(gpu, { neural_rendering: 'on' })('neural_rendering'), false)
+  }
+  assert.equal(dim(rtx)('neural_rendering'), false)
+  assert.equal(dim(rtx)('neural_rendering_scale'), true)
+  assert.equal(dim(rtx, { upscaler: 'off' })('neural_rendering'), true)
+  assert.equal(dim(rtx, { neural_rendering: 'on', upscaler: 'fsr' })('neural_rendering_scale'), false)
+  assert.equal(titleSwitchOff.neural_rendering, 'off')
+  assert.deepEqual(segmentedTitleControls.neural_rendering_scale.map(o => o.value), ['default', '75%', '50%'])
+})

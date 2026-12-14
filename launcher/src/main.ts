@@ -416,6 +416,17 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   const fgOff = fg === 'default' || fg === 'off'
   const gen = settingValue('frame_generator')
 
+  if (key === 'neural_rendering' || key === 'neural_rendering_scale') {
+    // A stale preference must always be switchable off. The runtime checks
+    // the selected adapter, model signature and driver before collecting guides.
+    const enabled = settingValue('neural_rendering') === 'on'
+    if (key === 'neural_rendering' && enabled) return { disabled: false }
+    if (!isNvidiaGpu() || !/\bGeForce\s+RTX\s+50[1-9]\d(?:Ti|D)?\b/i.test(hardware?.gpu ?? '')) {
+      return { disabled: true, offHint: t(friendlyDescriptions.neural_rendering) }
+    }
+    if (up === 'off') return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
+    if (key === 'neural_rendering_scale' && !enabled) return { disabled: true }
+  }
   if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
   }
@@ -3904,7 +3915,7 @@ function selectTab(next: Tab, focus = false): void {
  * Named Actions
  * ============================================================================ */
 
-async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {
+async function runAction(name: string, triggerBtn?: HTMLButtonElement, clickCount = 1): Promise<void> {
   switch (name) {
     case 'mods-refresh':
       await refreshMods()
@@ -4141,6 +4152,8 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await checkForUpdates(true)
       break
     case 'install-update':
+      // A double-click that checks or reopens the offer must not also install it.
+      if (clickCount > 1) return
       await installUpdate()
       break
     case 'dismiss-update':
@@ -4179,9 +4192,12 @@ function drawUpdateUi(): void {
   const close = document.querySelector<HTMLButtonElement>('[data-action="win-close"]')
   if (close) close.disabled = updateLocksClose()
   const version = boot?.appVersion || '0.2.0'
+  const offerInstall = Boolean(updateInfo?.updateAvailable) && !updateDismissed
+  const busy = isBusyProcess() || runtimeBusy || modsBusy || !!setupBusy
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
   if (railBtn) {
-    railBtn.disabled = updateChecking || updateInstalling
+    railBtn.dataset.action = offerInstall ? 'install-update' : 'check-update'
+    railBtn.disabled = updateChecking || updateInstalling || (offerInstall && busy)
     railBtn.classList.toggle('has-update', Boolean(updateInfo?.updateAvailable))
     if (updateInstalling) {
       railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">${tx('Updating…')}</span>`
@@ -4189,7 +4205,9 @@ function drawUpdateUi(): void {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${tx('Checking…')}</span>`
     } else if (updateInfo?.updateAvailable) {
       railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">${tx('Update v{0}', updateInfo.latestVersion)}</span>`
-      railBtn.title = t('VODKA v{0} is available — click to install', updateInfo.latestVersion)
+      railBtn.title = offerInstall && !busy
+        ? t('VODKA v{0} is available — click to install', updateInfo.latestVersion)
+        : t('VODKA v{0} is available', updateInfo.latestVersion)
     } else {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${tx('Check updates')}</span>`
       railBtn.title = t('VODKA v{0} — check for updates (GitHub, mirror git.gtahub.st)', version)
@@ -4198,7 +4216,7 @@ function drawUpdateUi(): void {
 
   const banner = el('update-banner')
   if (!banner) return
-  const show = updateInstalling || (Boolean(updateInfo?.updateAvailable) && !updateDismissed)
+  const show = updateInstalling || offerInstall
   banner.hidden = !show
   if (!show) return
 
@@ -4228,7 +4246,6 @@ function drawUpdateUi(): void {
 
   if (updateInfo?.updateAvailable) {
     const sizeText = updateInfo.assetSize ? ` · ${formatBytes(updateInfo.assetSize)}` : ''
-    const busy = isBusyProcess() || runtimeBusy || modsBusy || !!setupBusy
     banner.innerHTML = `
       <div class="update-banner-head">
         <div class="update-banner-copy">
@@ -4444,7 +4461,7 @@ function wireEvents(): void {
         const canvas = el('canvas')
         if (canvas) canvas.scrollTop = 0
       } else if (button.dataset.action) {
-        await runAction(button.dataset.action, button)
+        await runAction(button.dataset.action, button, event.detail)
       } else if (button.dataset.pick) {
         await pickPath(button.dataset.pick as keyof Paths | 'mfgUnlocker')
       } else if (button.dataset.clearPath) {
@@ -4639,6 +4656,15 @@ function wireEvents(): void {
     event => {
       capturedButton = null
       if (updateInstalling || (event.target instanceof Element && event.target.closest('dialog.version-picker'))) return
+      if (
+        event.repeat &&
+        (event.key === 'Enter' || event.key === ' ') &&
+        event.target instanceof Element &&
+        event.target.closest('.rail [data-action="check-update"], .rail [data-action="install-update"]')
+      ) {
+        event.preventDefault()
+        return
+      }
       if (capturingBind) {
         if (event.key !== 'Escape' && event.target instanceof Element && event.target.closest('#notice button')) return
         event.preventDefault()
