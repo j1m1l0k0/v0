@@ -86,13 +86,13 @@ function getTopbarSubtitle(): string {
         ? t('Changes save automatically')
         : t('Select the game folder and vodka.exe.')
     case 'System':
-      return t('Check your PC for common problems.')
+      return ''
     case 'Settings':
       return t('Saves automatically. Restart the game to apply changes.')
     case 'Mods':
       return t('Changes apply the next time you play.')
     case 'Saves':
-      return t('LarpCity saves')
+      return t('VODKA backs up your saves before every import or update.')
     case 'Logs':
       return logSubtitle()
   }
@@ -213,6 +213,11 @@ function updateChrome(): void {
   const metaEl = el('topbar-meta')
   if (titleEl) titleEl.innerHTML = getPageTitleHtml()
   if (metaEl) metaEl.textContent = getTopbarSubtitle()
+  const recheck = el<HTMLButtonElement>('setup-recheck')
+  if (recheck) {
+    recheck.hidden = state.tab !== 'System'
+    recheck.disabled = state.setupLoading || !!state.setupBusy || state.runtimeLoading || state.runtimeBusy
+  }
   updateTopbarLiveChip()
   updatePaletteTrigger()
 
@@ -228,7 +233,7 @@ function updateChrome(): void {
         : t('Play')
     quickLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${esc(label)}</span>`
     quickLaunch.classList.toggle('is-running', isRunning)
-    quickLaunch.disabled = state.stopping || state.starting || state.runtimeBusy || state.updateInstalling || (!isRunning && !state.ready)
+    quickLaunch.disabled = state.stopping || state.starting || state.runtimeBusy || state.updateInstalling || (!isRunning && (!state.ready || !!state.setupBusy))
     quickLaunch.title = !isRunning && !state.ready ? t('Finish setup on the Play page first') : ''
   }
 
@@ -239,16 +244,16 @@ function updateChrome(): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
     const kind = btn.dataset.process as ProcessKind
     const valid = pathsReady(kind, state.pathStates)
-    btn.disabled = isBusyProcess() || state.runtimeBusy || state.updateInstalling || !valid
+    btn.disabled = isBusyProcess() || state.runtimeBusy || !!state.setupBusy || state.updateInstalling || !valid
     if (kind === 'shaders') {
       btn.title = valid ? t("Translate and cache the game's shaders ahead of play") : t('Finish setup on the Play page first')
     }
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
-    btn.disabled = isBusyProcess() || state.runtimeBusy || state.updateInstalling || btn.dataset.unavailable === 'true'
+    btn.disabled = isBusyProcess() || state.runtimeBusy || !!state.setupBusy || state.updateInstalling || btn.dataset.unavailable === 'true'
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="install-dlss-fg"]')) {
-    btn.disabled = isBusyProcess() || state.runtimeBusy || state.updateInstalling || !state.config.paths.larpExe
+    btn.disabled = isBusyProcess() || state.runtimeBusy || !!state.setupBusy || state.updateInstalling || !state.config.paths.larpExe
   }
 }
 
@@ -412,7 +417,7 @@ function renderPane(): void {
 }
 
 async function launchProcess(kind: ProcessKind): Promise<void> {
-  if (isBusyProcess() || state.runtimeBusy || state.modsBusy || state.updateInstalling) return
+  if (isBusyProcess() || state.setupBusy || state.runtimeBusy || state.modsBusy || state.updateInstalling) return
   if (!pathsReady(kind, state.pathStates)) return
   state.starting = true
   updateChrome()
@@ -670,6 +675,10 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         el('saves-heading')?.scrollIntoView({ block: 'start' })
       }
       break
+    case 'saves-refresh':
+    case 'saves-backup':
+    case 'saves-restore':
+    case 'saves-open':
     case 'saves-browse':
     case 'saves-import':
       await runSaveAction(name, triggerBtn)
@@ -972,6 +981,7 @@ function mountShell(): void {
               <header class="page-head">
                 <h1 class="page-title" id="topbar-title">${tx('Play')}</h1>
                 <p class="page-meta" id="topbar-meta"></p>
+                <button type="button" class="btn sm" id="setup-recheck" data-action="setup-recheck" hidden>${icons.refresh}<span>${tx('Recheck all')}</span></button>
               </header>
               <div class="update-banner" id="update-banner" role="region" aria-label="${tx('VODKA update')}" hidden></div>
               <div class="notice" id="notice" role="status" hidden></div>

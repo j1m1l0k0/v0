@@ -165,7 +165,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
       state.values = {}
       await refreshSettings()
       if (previous) {
-        setNotice(t('Data folder changed. Existing saves in "{0}" were not moved — use PC Setup → Import Saves if you want to copy them here.', previous))
+        setNotice(t('Data folder changed. Your saves remain in "{0}". Open Saves to import them here.', previous))
       }
     }
     if (reloadBindings) await refreshBindings()

@@ -288,7 +288,7 @@ function wireEvents(): void {
     'keydown',
     event => {
       state.capturedButton = null
-      if (state.updateInstalling || (event.target instanceof Element && event.target.closest('dialog.version-picker'))) return
+      if (state.updateInstalling || (event.target instanceof Element && event.target.closest('dialog'))) return
       if (state.capturingBind) {
         if (event.key !== 'Escape' && event.target instanceof Element && event.target.closest('#notice button')) return
         event.preventDefault()
@@ -433,6 +433,7 @@ async function main(): Promise<void> {
           setNotice(state.process.message, state.process.failed)
         }
         if (state.process.kind === 'play') {
+          if (state.tab === 'Saves') void refreshSaveSources()
           void refreshSettings()
           void refreshBindings()
         }
