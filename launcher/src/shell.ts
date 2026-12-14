@@ -1,10 +1,11 @@
-import { actionbar, updateActionbar, updateTopbarLiveChip } from './actionbar'
+import { actionbar, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip } from './actionbar'
 import { applyGraphicsPreset } from './graphics-presets'
 import { setPlayWhenDone } from './preparation'
 import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, showPreviousVersions, showUpdate, updateLocksClose, updateMenu } from './updates'
 import { icons, pathsReady } from './controls'
 import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback'
 import { setLanguage, t } from './i18n'
+import { updateCrashCard } from './pages/crash-card'
 import { refreshBindings } from './pages/keybinds'
 import { logsPage, renderLogActions, runLogAction } from './pages/logs'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
@@ -17,6 +18,7 @@ import {
   refreshSettingsViewPreservingFocus,
   resetActiveSettingsTab,
   resetSetting,
+  selectSettingsSection,
   syncSettingsCounts,
   settingsPage,
 } from './pages/settings'
@@ -26,7 +28,6 @@ import {
   refreshRuntimes,
   runSetupAction,
   systemPage,
-  updateSetupBadge,
 } from './pages/system'
 import {
   CORE_TOKEN_KEYS,
@@ -48,7 +49,6 @@ import { refreshSettings, saveConfig, scheduleColorSave } from './persistence'
 import {
   dlssFgStackState,
   el,
-  focusPath,
   isBusyProcess,
   isNvidiaGpu,
   larpRootDir,
@@ -115,6 +115,24 @@ function updatePaletteTrigger(): void {
   }
 }
 
+function updateSystemBadge(): void {
+  const badge = el('nav-badge-system')
+  const tab = el('tab-System')
+  if (!badge || !tab) return
+  const checks = state.setupChecks.filter(check => check.status === 'bad' || check.status === 'warn').length
+  const runtimes = state.runtimesChecked ? selectedRuntimes().pending.length : 0
+  badge.hidden = checks + runtimes === 0
+  badge.textContent = String(checks + runtimes)
+  if (badge.hidden) {
+    tab.title = t('System')
+    tab.removeAttribute('aria-description')
+  } else {
+    const detail = t('PC checks needing attention · {0} · Runtimes pending · {1}', checks, runtimes)
+    tab.title = t('System') + ' · ' + detail
+    tab.setAttribute('aria-description', detail)
+  }
+}
+
 function updateChrome(): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('.rail-nav [role="tab"][data-tab]')) {
     const selected = btn.dataset.tab === state.tab
@@ -122,16 +140,7 @@ function updateChrome(): void {
     btn.tabIndex = selected ? 0 : -1
   }
 
-  const runtimesBadge = el('nav-badge-runtimes')
-  if (runtimesBadge) {
-    const missing = selectedRuntimes().pending.length
-    if (!state.runtimesChecked || state.packages.length === 0 || missing === 0) {
-      runtimesBadge.hidden = true
-    } else {
-      runtimesBadge.hidden = false
-      runtimesBadge.textContent = String(missing)
-    }
-  }
+  updateSystemBadge()
 
   const consoleDot = el('nav-dot-console')
   if (consoleDot) consoleDot.hidden = !state.process?.active
@@ -149,6 +158,7 @@ function updateChrome(): void {
   }
   updatePaletteTrigger()
 
+  updateCrashCard()
   pages[state.tab].page.update?.()
   updateSyncPill()
   drawUpdateUi()
@@ -404,7 +414,7 @@ function selectTab(destination: string, focus = false): void {
     if (canvas) canvas.scrollTop = 0
     if (state.tab === 'Settings' || state.tab === 'Play') void refreshSettings()
     if (state.tab === 'System') {
-      void refreshPcChecks()
+      void refreshPcChecks().then(updateSystemBadge)
       if (!state.runtimeBusy) void refreshRuntimes()
     }
     if (state.tab === 'Saves') void refreshSaveSources()
@@ -433,6 +443,11 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'dismiss-notice':
       setNotice()
       break
+    case 'view-crash':
+      state.capturingBind = null
+      selectTab('Play')
+      el('crash-card')?.focus()
+      break
     case 'notice-open-setup':
       state.capturingBind = null
       selectTab('Setup', true)
@@ -450,13 +465,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await pickPath('gameDir')
       break
     case 'notice-open-graphics':
-      state.capturingBind = null
-      state.search = ''
-      state.changedOnly = false
-      state.settingsTab = 'graphics'
-      if (state.tab === 'Settings') drawSettingsTabContent()
-      else selectTab('Settings')
-      el('category-graphics')?.focus()
+      selectSettingsSection('graphics', selectTab)
       break
     case 'prepare-play':
       if (!state.ready || isBusyProcess()) return
@@ -471,7 +480,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await stopProcess()
       break
     case 'rail-status':
-      if (state.process?.active || state.process?.failed) selectTab('Logs')
+      if (state.runtimeBusy) {
+        const id = state.runtimeProgress?.id
+        selectTab('System', true)
+        const row = (id && el('progress-' + id)?.closest('.runtime-row')) || el('runtime-section')
+        row?.scrollIntoView({ block: 'center' })
+      } else if (state.process?.active || state.process?.failed) selectTab('Logs')
       else selectTab('Play')
       break
     case 'open-palette':
@@ -603,15 +617,11 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'setup-fix':
     case 'setup-apply-all':
       await runSetupAction(name, triggerBtn)
+      updateSystemBadge()
       break
     case 'show-saves':
       if (state.pathStates.dataDir.state !== 'ok') {
-        state.search = ''
-        state.changedOnly = false
-        state.settingsTab = 'folders'
-        if (state.tab !== 'Settings') selectTab('Settings')
-        else drawSettingsTabContent()
-        focusPath('dataDir')
+        selectSettingsSection('folders', selectTab, 'dataDir')
       } else {
         selectTab('Saves')
         el('saves-heading')?.focus()
@@ -683,9 +693,7 @@ function mountShell(): void {
                 ${item.icon}
                 <span class="nav-label">${tx(item.label)}</span>
                 <span class="nav-meta">
-                  ${id === 'System' ? `
-                    <span class="nav-pill" id="nav-badge-setup" title="${tx('PC Setup')}" hidden>0</span>
-                    <span class="nav-pill" id="nav-badge-runtimes" title="${tx('Runtimes')}" hidden>0</span>` : ''}
+                  ${id === 'System' ? '<span class="nav-pill" id="nav-badge-system" aria-hidden="true" hidden>0</span>' : ''}
                   ${id === 'Logs' ? '<span class="dot live" id="nav-dot-console" hidden></span>' : ''}
                 </span>
               </button>`,
@@ -750,7 +758,8 @@ function mountShell(): void {
       const button = (event.target as Element).closest('button')
       if (button && button.id !== 'menu-check') {
         menu.hidePopover()
-        el(menu.id === 'update-menu' ? 'rail-update-btn' : 'topbar-launch')?.focus({ preventScroll: true })
+        if (button.id === 'prepare-play' && event.detail === 0) requestPlayAfterFocus()
+        el(menu.id === 'update-menu' ? 'rail-update-btn' : 'launch-more')?.focus({ preventScroll: true })
       }
     }
   }
@@ -771,7 +780,6 @@ async function changeLanguage(value: string): Promise<void> {
   mountShell()
   renderPane()
   renderNotice()
-  updateSetupBadge()
   void syncWindowMaxState()
   const canvas = el('canvas')
   if (canvas) canvas.scrollTop = scroll
@@ -807,5 +815,6 @@ export {
   syncWindowMaxState,
   updateChrome,
   updatePaletteTrigger,
+  updateSystemBadge,
   updateTopbarLiveChip,
 }

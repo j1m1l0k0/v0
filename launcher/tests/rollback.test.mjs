@@ -7,7 +7,7 @@ import { launcherScript, statements } from './launcher-source.mjs'
 
 // Run the actual event handlers without booting Tauri, making network calls,
 // opening native dialogs, or starting a process. Replace only their host APIs.
-const names = ['showCheckResult', 'releaseSummary', 'showUpdate', 'dismissUpdate', 'guardRepeat', 'updateBusy', 'showPreviousVersions', 'installUpdate', 'isBusyProcess', 'checkForUpdates', 'updateLocksClose',
+const names = ['drawUpdateUi', 'showCheckResult', 'releaseSummary', 'showUpdate', 'dismissUpdate', 'guardRepeat', 'updateBusy', 'showPreviousVersions', 'installUpdate', 'isBusyProcess', 'checkForUpdates', 'updateLocksClose',
   'setUpdateEditingLocked', 'pickPath', 'changePath', 'savePath', 'flushPendingWrites', 'saveConfig', 'reportSaveFailure']
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
@@ -15,7 +15,7 @@ const script = new Script(launcherScript("const laterKey = 'vodka.updateLater'\n
 const releases = [{ latestVersion: '0.6.2', assetSize: 123 }, { latestVersion: '0.5.5' }]
 const core = 'F:\\fixture\\vodka.exe'
 
-function fixture() {
+function fixture(renderMenu = false) {
   const requests = [], notices = []
   const regions = Array.from({ length: 5 }, () => ({ inert: false }))
   const state = {
@@ -65,6 +65,7 @@ function fixture() {
     },
   }
   script.runInNewContext(state)
+  if (!renderMenu) state.drawUpdateUi = () => {}
   return state
 }
 
@@ -258,6 +259,8 @@ test('forward review guards double clicks, held keys, concurrent work and repeat
   const dialog = s.dialog
   assert.match(dialog.innerHTML, /Fix a display issue/)
   assert.match(dialog.innerHTML, /settings, saves and shader cache are kept/)
+  assert.match(dialog.innerHTML, /will verify the download against the SHA-256 checksum/)
+  assert.doesNotMatch(dialog.innerHTML, /Verified with SHA-256/)
   let repeats = 0
   for (const key of ['Enter', ' ', 'Escape']) dialog.onkeydown({ key, repeat: true, preventDefault() { repeats++ } })
   assert.equal(repeats, 2)
@@ -276,6 +279,31 @@ test('forward review guards double clicks, held keys, concurrent work and repeat
   assert.equal(s.requests[0].command, 'install_update')
   assert.equal(s.requests[0].args.version, null)
   s.requests[0].resolve({})
+})
+
+test('manual checking keeps the trigger focusable, ignores duplicates and shows both versions', async () => {
+  const s = fixture(true)
+  const button = () => ({ classList: { toggle() {} }, setAttribute(key, value) { this[key] = value } })
+  const rail = button(), check = button()
+  const elements = { 'menu-check': check, 'rail-update-btn': rail, 'update-result': button(), 'update-menu': { matches: () => true } }
+  s.boot = { appVersion: '0.7.1' }
+  s.icons.download = '<svg/>'
+  s.el = id => elements[id]
+  for (const error of [false, true]) {
+    const before = s.requests.length
+    const pending = s.checkForUpdates(true)
+    assert.equal(check['aria-disabled'], 'true')
+    assert.ok(!check.disabled)
+    await s.checkForUpdates(true)
+    assert.equal(s.requests.length, before + 1)
+    if (error) s.requests.at(-1).reject('offline')
+    else s.requests.at(-1).resolve({ updateAvailable: true, latestVersion: '0.7.2' })
+    await pending
+    assert.equal(check['aria-disabled'], 'false')
+    assert.ok(!check.disabled)
+    assert.match(rail['aria-label'], /0\.7\.1.*0\.7\.2/)
+    assert.match(rail.innerHTML, /compact-update.*<svg\/>.*0\.7\.2/)
+  }
 })
 
 test('Later survives reload only for that release and manual checks always give feedback', async () => {

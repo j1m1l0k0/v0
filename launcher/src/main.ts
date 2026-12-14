@@ -26,7 +26,7 @@ import {
 } from './pages/play'
 import { refreshSaveSources } from './pages/saves'
 import {
-  clearSettingsFilters,
+  selectSettingsSection,
   drawSettingsTabContent,
   flushPendingWrites,
   handleSettingsShortcut,
@@ -52,7 +52,7 @@ import {
 } from './palette'
 import { changePath, pickPath, refreshReady } from './paths'
 import { refreshSettings, saveConfig, saveTitleSetting } from './persistence'
-import { el, focusPath, formatTimestamp } from './render'
+import { el, formatTimestamp } from './render'
 import { beginPreparation, finishPreparation } from './preparation'
 import { applyUiScale, writeUiScale } from './scale'
 import {
@@ -72,6 +72,7 @@ import {
   syncWindowMaxState,
   updateChrome,
   updatePaletteTrigger,
+  updateSystemBadge,
   updateTopbarLiveChip,
 } from './shell'
 import { state } from './state'
@@ -121,23 +122,11 @@ function wireEvents(): void {
         return
       } else if (handleBindingClick(button)) {
         return
-      } else if (button.dataset.jumpSettings) {
-        state.capturingBind = null
-        clearSettingsFilters()
-        state.settingsTab = button.dataset.focusPath ? 'folders' : button.dataset.jumpSettings as SettingsTab
-        selectTab('Settings')
-        if (button.dataset.focusPath) focusPath(button.dataset.focusPath)
-        else el('category-' + state.settingsTab)?.focus()
+      } else if (button.dataset.jumpSettings || button.dataset.settingsTab) {
+        selectSettingsSection((button.dataset.jumpSettings || button.dataset.settingsTab) as SettingsTab, selectTab, button.dataset.focusPath)
       } else if (button.dataset.tab) {
         state.capturingBind = null
         selectTab(button.dataset.tab, button.getAttribute('role') !== 'tab')
-      } else if (button.dataset.settingsTab) {
-        state.capturingBind = null
-        clearSettingsFilters()
-        state.settingsTab = button.dataset.settingsTab as SettingsTab
-        drawSettingsTabContent()
-        const canvas = el('canvas')
-        if (canvas) canvas.scrollTop = 0
       } else if (button.dataset.onboard) {
         await runFirstRunAction(button, pickPath, launchProcess)
       } else if (button.dataset.shortcut) {
@@ -333,6 +322,7 @@ function wireEvents(): void {
         return
       }
 
+      if (event.key === 'Escape' && document.querySelector('.action-menu:popover-open')) return
       if (handleSettingsShortcut(event)) return
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault()
@@ -427,6 +417,7 @@ async function refreshSetup(): Promise<void> {
     renderPane()
   }
   const checks = refreshPcChecks().then(() => {
+    updateSystemBadge()
     if (state.firstRunPending) redraw()
     else if (state.tab === 'Play') updateFactsBar()
   })

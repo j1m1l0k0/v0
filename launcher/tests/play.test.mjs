@@ -11,8 +11,9 @@ const names = ['applyGraphicsPreset', 'applyBestPreset', 'applyPreset', 'upscali
   'showFirstRun', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
   'matchesPreset', 'graphicsSnapshot', 'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
-  'playHeading', 'statusText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState']
-const variables = ['TITLE_CASE', 'profiles', 'snapshotKey', 'snapshot', 'activeInputs', 'preparedInputs', 'launchAfter']
+  'playHeading', 'statusText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
+  'requestPlayAfterFocus', 'renderFactsBarInner']
+const variables = ['TITLE_CASE', 'profiles', 'snapshotKey', 'snapshot', 'activeInputs', 'preparedInputs', 'launchAfter', 'focusAfterStart']
 const parts = statements.filter(node =>
   (ts.isFunctionDeclaration(node) && names.includes(node.name?.text)) ||
   (ts.isVariableStatement(node) && variables.includes(node.declarationList.declarations[0].name.getText())))
@@ -27,6 +28,7 @@ function fixture(nvidia = true) {
     ready: true, hardwarePending: false, values: { frame_rate: '40' }, pendingSettingWrites: {},
     config: { launch: { console: 'series-s', resolution: '1920x1080' }, paths: { cacheDir: 'cache' } },
     shaderStats: new ShaderStats(), telemetry: { startedAt: 1000 }, Date: { now: () => 11000 },
+    setupChecks: [], selectedRuntimes: () => ({ pending: [], recommended: [] }),
     isNvidiaGpu: () => nvidia, compactGpuName: () => 'GPU', refreshSettingsViewPreservingFocus() {},
     el: id => elements[id], icons: { play: 'play', stop: 'stop' }, esc: String, tx: String,
     t: (key, ...values) => key.replace(/\{(\d+)\}/g, (_, index) => values[index]),
@@ -96,12 +98,16 @@ test('individual changes clear the preset and the Settings shortcut remains limi
 test('Play when done is consumed once and only a successful current run establishes readiness', () => {
   const s = fixture()
   assert.equal(s.shadersReady(), false)
+  assert.equal(s.playHeading()[0], 'Play')
+  assert.match(s.renderFactsBarInner(), /Shaders · Not checked/)
   s.beginPreparation()
   s.setPlayWhenDone(true)
   s.process = { kind: 'shaders', active: false }
   s.shaderStats.ingest('prepared 5/5 shaders (3 cached, 2 newly translated, 3 pipelines, 0 skipped)')
   assert.equal(s.finishPreparation(), true)
   assert.equal(s.shadersReady(), true)
+  assert.equal(s.playHeading()[0], 'Ready to play')
+  assert.match(s.renderFactsBarInner(), /Shaders ready/)
   assert.equal(s.playWhenDone(), false)
   assert.equal(s.finishPreparation(), false)
   s.values.depth_of_field = 'off'
@@ -128,7 +134,7 @@ test('cancelling, failure, compatibility, incomplete output and changed paths ne
 test('footer has no idle status, can cancel with missing data, and estimates remaining time off Play', () => {
   const s = fixture()
   assert.equal(s.statusText(), '')
-  assert.equal(s.playHeading()[0], 'Ready to play')
+  assert.equal(s.playHeading()[0], 'Play')
   s.firstRunPending = true
   assert.deepEqual([...s.playHeading()], ['Set up VODKA', 'VODKA finds most things on its own.'])
   assert.equal(s.statusText(), '')
@@ -153,9 +159,47 @@ test('footer has no idle status, can cancel with missing data, and estimates rem
   assert.equal(s.playHeading()[1], 'Changes here apply the next time you start the game. Press F10 in game to change settings now.')
   assert.equal(s.statusText(), 'Running · 10000')
   s.process = { kind: 'play', active: false, failed: true, crash: {} }
-  assert.equal(s.playHeading()[0], 'The game closed unexpectedly')
+  assert.deepEqual([...s.playHeading()], ['The game closed unexpectedly', ''])
   s.process.crash = null
-  assert.equal(s.playHeading()[0], 'Ready to play')
+  assert.equal(s.playHeading()[0], 'Play')
+})
+
+test('first run keeps a secondary menu and keyboard preparation focuses the checkbox only once', () => {
+  for (const moved of [false, true]) {
+    const s = fixture()
+    const doc = s.document = { body: {} }
+    for (const id of ['topbar-launch', 'launch-more', 'prepare-play', 'shader-progress', 'play-after-label', 'play-after']) {
+      s.elements[id] = { classList: { toggle(key, on) { this[key] = on } }, focus() { doc.activeElement = this } }
+    }
+    s.ready = false
+    s.updateActionbar()
+    assert.equal(s.elements['topbar-launch'].disabled, true)
+    assert.equal(s.elements['launch-more'].disabled, false)
+    assert.equal(s.elements['launch-more'].classList.primary, false)
+    s.ready = true
+    s.requestPlayAfterFocus()
+    s.starting = true
+    s.updateActionbar()
+    s.setPlayWhenDone(true)
+    s.starting = false
+    s.updateActionbar()
+    const before = doc.activeElement = moved ? {} : doc.body
+    s.process = { active: true, kind: 'shaders' }
+    s.updateActionbar()
+    assert.equal(doc.activeElement, moved ? before : s.elements['play-after'])
+    doc.activeElement = doc.body
+    s.updateActionbar()
+    assert.equal(doc.activeElement, doc.body)
+  }
+})
+
+test('busy footer identifies the package and percentage regardless of prior failures', () => {
+  const s = fixture()
+  s.process = { active: false, failed: true }
+  s.runtimeBusy = true
+  s.packages = [{ id: 'fsr', title: 'AMD FidelityFX FSR' }]
+  s.runtimeProgress = { id: 'fsr', message: 'Downloading', bytes: 6, total: 10 }
+  assert.equal(s.statusText(), 'Installing · AMD FidelityFX FSR · 60%')
 })
 
 test('inline downloads require a known missing runtime and never offer DLSS on another GPU', () => {
