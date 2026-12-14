@@ -318,6 +318,24 @@ pub struct Status {
     mismatched: Vec<&'static str>,
 }
 
+impl Status {
+    pub(crate) fn verification(&self) -> String {
+        let state = match self.status {
+            State::Verified => "verified",
+            State::Missing => "missing",
+            State::Installed => "unverified",
+        };
+        let mut summary = format!("{}: {state}", self.id);
+        if !self.missing.is_empty() {
+            summary.push_str(&format!(" (missing: {})", self.missing.join(", ")));
+        }
+        if !self.mismatched.is_empty() {
+            summary.push_str(&format!(" (hash mismatch or unreadable: {})", self.mismatched.join(", ")));
+        }
+        summary
+    }
+}
+
 #[derive(Clone, Serialize)]
 struct Progress<'a> {
     id: &'static str,
