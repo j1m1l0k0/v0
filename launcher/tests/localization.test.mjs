@@ -153,6 +153,7 @@ test('the Play page keeps preparation results and cancellation available while t
   const render = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'renderPlay')
   const state = {
     tx: esc, icons: {}, renderFactsBarInner: () => '', renderFirstRunSetup: () => 'SETUP',
+    showFirstRun: () => !state.ready || state.firstRunPending,
     renderQuickGraphicsInner: () => 'QUICK',
   }
   runInNewContext(launcherScript(render.getText()), state)
@@ -168,6 +169,9 @@ test('the Play page keeps preparation results and cancellation available while t
       assert.equal(html.split(`id="${id}"`).length, 2, id)
     }
   }
+  state.firstRunPending = true
+  assert.match(state.renderPlay(), /SETUP/)
+  assert.doesNotMatch(state.renderPlay(), /QUICK|play-facts/)
 })
 
 test('the Prepare drawer localizes memory limits separately from progress and clears them between runs', async () => {

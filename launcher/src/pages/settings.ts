@@ -50,6 +50,7 @@ import { type LaunchOptions } from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
 import { persistBindings, refreshBindings, renderKeybindsTab } from './keybinds'
+import { renderLauncherRows } from './settings-launcher-rows'
 
 function renderUpscalingCallout(): string {
   const nvidia = isNvidiaGpu()
@@ -284,6 +285,7 @@ function drawSettingsTabContent(): void {
             </button>
           </div>
         </div>
+        ${renderLauncherRows()}
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
       </div>
       <div class="adv-section">

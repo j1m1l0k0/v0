@@ -1560,7 +1560,8 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   user-select: text;
 }
 
-#diagnostics-toast {
+#diagnostics-toast,
+#shortcut-toast {
   position: fixed;
   z-index: 10;
   inset-inline: calc(var(--rail-width) + 16px) 16px;

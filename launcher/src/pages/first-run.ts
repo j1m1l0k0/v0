@@ -1,63 +1,262 @@
+import type { ImportResult } from '../api/saves'
 import { backendText } from '../backend-text'
 import { icons } from '../controls'
+import { setNotice } from '../feedback'
 import { t } from '../i18n'
-import { tx } from '../render'
+import { saveConfig } from '../persistence'
+import { el, isBusyProcess, tx } from '../render'
 import { state } from '../state'
 import { esc } from '../ui'
+import { views } from '../views'
+import { importSaveSource, refreshSaveSources } from './saves'
+import { saveDate, slotCount } from './saves/confirm'
+import './first-run.css'
 
-function renderFirstRunSetup(): string {
-  const step1Done = state.pathStates.gameDir.state === 'ok'
-  const step2Done = state.pathStates.larpExe.state === 'ok'
-  const extraIssue =
-    state.pathStates.dataDir.detail === 'Checking…' ? ''
-    : state.pathStates.dataDir.state !== 'ok'
-      ? t('Data directory: {0}', backendText(state.pathStates.dataDir.detail))
-      : state.pathStates.cacheDir.state !== 'ok'
-        ? t('Cache directory: {0}', backendText(state.pathStates.cacheDir.detail))
-        : ''
+type SetupPath = 'gameDir' | 'larpExe'
+type Step = 'done' | 'now' | 'later'
+type PickPath = (key: SetupPath) => Promise<boolean | undefined>
+type Prepare = (kind: 'shaders') => Promise<void>
 
-  return `
-    <section class="onboarding-card" aria-label="${tx('First-time setup')}">
-      <ol class="setup-steps">
-        <li class="setup-step ${step1Done ? 'done' : 'now'}">
-          <span class="step-num">${step1Done ? icons.check : '1'}</span>
-          <div class="step-copy">
-            <strong>${tx('Choose your game folder')}</strong>
-            <small class="${state.pathStates.gameDir.state === 'error' ? 'bad' : ''}">${esc(
-              step1Done ? state.config.paths.gameDir : state.pathStates.gameDir.state === 'error' ? backendText(state.pathStates.gameDir.detail) : t('Folder containing game_scarlett_master.exe'),
-            )}</small>
-          </div>
-          <button type="button" id="choose-game" class="btn ${step1Done ? 'sm' : 'primary sm'}" data-pick="gameDir">
-            ${icons.folder}<span>${step1Done ? t('Change') : t('Choose Folder')}</span>
-          </button>
-        </li>
-        <li class="setup-step ${step2Done ? 'done' : step1Done ? 'now' : ''}">
-          <span class="step-num">${step2Done ? icons.check : '2'}</span>
-          <div class="step-copy">
-            <strong>${tx('Locate vodka.exe')}</strong>
-            <small class="${state.pathStates.larpExe.state === 'error' ? 'bad' : ''}">${esc(
-              step2Done ? state.config.paths.larpExe : state.pathStates.larpExe.state === 'error' ? backendText(state.pathStates.larpExe.detail) : t('Found automatically when placed beside the launcher'),
-            )}</small>
-          </div>
-          <button type="button" id="choose-core" class="btn ${step2Done ? 'sm' : step1Done ? 'primary sm' : 'sm'}" data-pick="larpExe">
-            ${icons.folder}<span>${step2Done ? t('Change') : t('Browse')}</span>
-          </button>
-        </li>
-      </ol>
-      ${
-        extraIssue
-          ? `<div class="setup-extra-issue">
-              <span class="dot warn"></span>
-              <span>${esc(extraIssue)}</span>
-              <button type="button" class="link-btn" data-jump-settings="game"
-                data-focus-path="${state.pathStates.dataDir.state !== 'ok' ? 'dataDir' : 'cacheDir'}">${tx('Fix in Game & Paths')}</button>
-            </div>`
-          : ''
-      }
-      <button type="button" class="link-btn review-pc" id="review-pc" data-tab="Setup">
-        ${icons.setup}<span>${tx('Review PC recommendations')}</span>
-      </button>
-    </section>`
+let saves: { destination: string; result: ImportResult | null } | undefined
+let pathError: { key: SetupPath; message: string } | undefined
+let importError: { destination: string; message: string } | undefined
+let prepareError: string | undefined
+let selectedSource: string | undefined
+let finishing = false
+
+// The two optional steps remain visible after path validation enables Play.
+export function showFirstRun(): boolean {
+  return !state.ready || state.firstRunPending
 }
 
-export { renderFirstRunSetup }
+export function firstRunReady(): boolean {
+  return state.ready
+}
+
+export function firstRunSubtitle(): string {
+  return t('VODKA finds most things on its own.')
+}
+
+export function firstRunPlayHint(): string {
+  return t('Finish setup to play')
+}
+
+function redrawSetup(focus?: string): void {
+  if (state.tab !== 'Play') return
+  views.renderPane()
+  if (focus && document.activeElement === document.body) el(focus)?.focus()
+}
+
+function step(number: number, status: Step, title: string, detail: string, actions = ''): string {
+  return `<li class="setup-step ${status}"${status === 'now' ? ' aria-current="step"' : ''}>
+    <span class="step-num" aria-hidden="true">${status === 'done' ? icons.check : number}</span>
+    <div class="step-copy">
+      <strong>${esc(title)}</strong>
+      ${detail}
+    </div>
+    ${actions ? `<div class="setup-actions">${actions}</div>` : ''}
+  </li>`
+}
+
+function errorLine(message: string): string {
+  return `<small class="bad" role="alert">${esc(backendText(message))}</small>`
+}
+
+// Keep recovery actions and unrelated notices in the shell. Show a plain error once.
+function takeStepError(before: typeof state.notice): string | undefined {
+  const notice = state.notice
+  if (state.tab !== 'Play' || !notice?.error || notice === before || notice.actions?.length) return
+  setNotice()
+  return notice.text
+}
+
+function pathStep(key: SetupPath, current: boolean): string {
+  const game = key === 'gameDir'
+  const check = state.pathStates[key]
+  const done = check.state === 'ok'
+  const checking = check.detail === 'Checking…'
+  const path = state.config.paths[key]
+  const title = game ? t('Choose your game folder') : done ? t('VODKA core found') : t('VODKA core')
+  const error = pathError?.key === key ? pathError.message : check.state === 'error' ? check.detail : ''
+  const detail = done
+    ? `<small><bdi dir="ltr" class="save-path">${esc(path)}</bdi>${check.version ? ' · ' + tx('Version {0}', check.version) : ''}</small>`
+    : checking ? `<small>${tx('Checking…')}</small>`
+    : error ? '' : `<small>${game ? tx('Select the folder where the game is installed.') : tx('Choose the VODKA core from your installation.')}</small>`
+  const button = !game && (done || !current || checking) ? '' : `
+    <button type="button" class="btn sm${done ? ' ghost' : ' primary'}" id="${game ? 'choose-game' : 'choose-core'}"
+      data-onboard="${key}"${checking || state.setupBusy === 'setup-path' || isBusyProcess() ? ' disabled' : ''}>
+      ${done ? tx('Change') : icons.folder + (game ? tx('Choose folder') : tx('Locate core'))}
+    </button>`
+  return step(game ? 1 : 2, done ? 'done' : current ? 'now' : 'later', title, detail + (error ? errorLine(error) : ''), button)
+}
+
+function pathIssue(key: 'dataDir' | 'cacheDir'): string {
+  const check = state.pathStates[key]
+  if (check.state === 'ok' || check.detail === 'Checking…') return ''
+  const description = key === 'dataDir' ? t('Data directory: {0}', backendText(check.detail)) : t('Cache directory: {0}', backendText(check.detail))
+  return `<div class="setup-extra-issue">${errorLine(description)}
+    <button type="button" class="link-btn" data-jump-settings="game" data-focus-path="${key}">${tx('Fix in Settings')}</button>
+  </div>`
+}
+
+function savesStep(): string {
+  const dataDir = state.config.paths.dataDir
+  const title = t('Bring your saves')
+  if (!state.ready) return step(3, 'later', title, `<small>${tx('Optional')}</small>` + pathIssue('dataDir'))
+  if (saves?.destination === dataDir) {
+    const result = saves.result
+    const summary = result
+      ? tx('Imported {0}.', slotCount(result.slots)) + (result.backupId ? ' ' + tx('A backup was kept.') : '')
+      : tx('Skipped. Import later from Saves.')
+    return step(3, 'done', title, `<small role="status">${summary}</small>`)
+  }
+  const sources = state.saveSources?.filter(src => src.dataDir !== dataDir) ?? []
+  const disabled = state.setupBusy?.startsWith('saves-') ? ' disabled' : ''
+  const skip = `<button type="button" class="btn sm ghost" id="setup-skip" data-onboard="skip"${disabled}>${tx('Skip')}</button>`
+  const later = `<small>${tx('Import later from Saves')}</small>`
+  const error = importError?.destination === dataDir ? importError.message : state.saveSourcesNotice?.text
+  let detail = ''
+  let actions = skip
+  if (state.setupBusy === 'saves-preview' || state.setupBusy === 'saves-import') {
+    detail = `<small role="status">${state.setupBusy === 'saves-preview' ? tx('Checking…') : tx('Importing saves…')}</small>`
+  } else if (sources.length) {
+    const description = (src: typeof sources[number]) => tx('{0} · {1} · newest {2}', t(src.label), slotCount(src.slots), saveDate(src.newest))
+    detail = sources.length === 1 ? `<small>${description(sources[0])}</small>` : `
+      <select class="select-native" id="setup-source" aria-label="${tx('Save source')}"${disabled}>
+        ${sources.map(src => `<option value="${esc(src.dataDir)}"${src.dataDir === selectedSource ? ' selected' : ''}>${description(src)} · ${esc(src.dataDir)}</option>`).join('')}
+      </select>`
+    actions += `<button type="button" class="btn sm primary" id="setup-import" data-onboard="import" data-destination="${esc(dataDir)}"
+      data-source="${esc(sources[0].dataDir)}"${disabled}>${tx('Import…')}</button>`
+  } else if (state.saveSources === null) {
+    detail = `<small role="status">${tx('Looking for saves…')}</small>`
+  } else if (error) {
+    actions += `<button type="button" class="btn sm" data-onboard="retry">${tx('Try again')}</button>`
+  } else {
+    detail = `<small>${tx('No other saves found.')}</small>`
+  }
+  return step(3, 'now', title, detail + later + (error ? errorLine(error) : ''), actions)
+}
+
+function shaderStep(): string {
+  const current = state.ready && saves?.destination === state.config.paths.dataDir
+  const process = state.process?.kind === 'shaders' ? state.process : undefined
+  const prepared = !!state.shaderResult && !state.shaderResult.interrupted && !process?.active
+  let detail = `<small>${tx('Recommended to reduce stutter in new areas.')}</small>`
+  if (process?.active) detail = `<small role="status">${tx('Preparation continues after setup.')}</small>`
+  else if (prepareError) detail = errorLine(prepareError)
+  else if (process?.failed || process?.cancelled) detail = errorLine(process.message)
+  else if (prepared) detail = ''
+  const later = !prepared && !process?.active
+  const actions = current ? `
+    <button type="button" class="btn sm${later ? ' ghost' : ' primary'}" id="setup-finish" data-onboard="finish"${finishing ? ' disabled' : ''}>
+      ${later ? tx('Later') : tx('Finish setup')}
+    </button>
+    ${later ? `<button type="button" class="btn sm primary" id="setup-prepare" data-onboard="prepare" data-process="shaders">
+      ${icons.shaders}${tx('Prepare')}
+    </button>` : ''}` : ''
+  return step(4, prepared ? 'done' : current ? 'now' : 'later', t('Prepare shaders'), detail + pathIssue('cacheDir'), actions)
+}
+
+function pcNote(): string {
+  const issue = state.setupChecks.find(check => check.status === 'bad') ?? state.setupChecks.find(check => check.status === 'warn')
+  return `<div class="setup-pc-note" role="note">
+    ${icons.setup}
+    <span>${issue ? tx('{0} · Review later in System.', t(issue.title)) : tx('PC recommendations are optional.')}</span>
+    <button type="button" class="btn sm" id="review-pc" data-tab="System">${tx('Review')}</button>
+  </div>`
+}
+
+export function renderFirstRunSetup(): string {
+  return `<section class="onboarding-card guided-setup" aria-label="${tx('Set up VODKA')}">
+    <ol class="setup-steps">
+      ${pathStep('gameDir', true)}
+      ${pathStep('larpExe', state.pathStates.gameDir.state === 'ok')}
+      ${savesStep()}
+      ${shaderStep()}
+    </ol>
+    ${pcNote()}
+  </section>`
+}
+
+async function finishSetup(): Promise<void> {
+  if (!state.firstRunPending || finishing || !state.ready) return
+  finishing = true
+  try {
+    // A fully auto-detected installation may never have needed a config write.
+    if (state.boot.firstRun) await saveConfig()
+    state.firstRunPending = false
+    saves = undefined
+    redrawSetup('topbar-launch')
+  } catch {
+    // The save queue shows the error. Leave Finish available to retry.
+  } finally {
+    finishing = false
+    const button = el<HTMLButtonElement>('setup-finish')
+    if (button) button.disabled = false
+  }
+}
+
+export function firstRunProcessChanged(): void {
+  prepareError = undefined
+  if (state.process?.kind === 'play' && state.process.active) void finishSetup()
+  else redrawSetup()
+}
+
+export async function runFirstRunAction(button: HTMLButtonElement, pick: PickPath, prepare: Prepare): Promise<void> {
+  const action = button.dataset.onboard
+  if (!state.firstRunPending || state.tab !== 'Play' || state.updateInstalling || state.setupBusy || finishing) return
+  if (action === 'gameDir' || action === 'larpExe') {
+    if (isBusyProcess()) return
+    pathError = undefined
+    state.setupBusy = 'setup-path'
+    views.updateChrome()
+    try {
+      const before = state.notice
+      if (await pick(action) === false) {
+        const message = takeStepError(before)
+        if (message) pathError = { key: action, message }
+      }
+    } catch (error) {
+      pathError = { key: action, message: String(error) }
+    } finally {
+      state.setupBusy = null
+      redrawSetup(state.ready ? state.saveSources?.length ? 'setup-import' : 'setup-skip'
+        : state.pathStates.gameDir.state === 'ok' ? 'choose-core' : 'choose-game')
+    }
+    return
+  }
+  if (!state.ready) return
+  const destination = state.config.paths.dataDir
+  if (action === 'skip') {
+    saves = { destination, result: null }
+    redrawSetup('setup-prepare')
+  } else if (action === 'retry') {
+    importError = undefined
+    await refreshSaveSources()
+    redrawSetup('setup-import')
+  } else if (action === 'import' && button.dataset.destination === destination) {
+    const source = el<HTMLSelectElement>('setup-source')?.value ?? button.dataset.source
+    const src = state.saveSources?.find(item => item.dataDir === source)
+    if (!src || isBusyProcess()) return
+    selectedSource = source
+    importError = undefined
+    const before = state.notice
+    const result = await importSaveSource(src)
+    if (destination !== state.config.paths.dataDir) return
+    if (result) saves = { destination, result }
+    else {
+      const message = takeStepError(before)
+      if (message) importError = { destination, message }
+    }
+    redrawSetup(result ? 'setup-prepare' : 'setup-import')
+  } else if (saves?.destination === destination) {
+    if (action === 'finish') await finishSetup()
+    if (action === 'prepare' && !isBusyProcess()) {
+      prepareError = undefined
+      const before = state.notice
+      await prepare('shaders')
+      prepareError = takeStepError(before)
+      redrawSetup('setup-finish')
+    }
+  }
+}

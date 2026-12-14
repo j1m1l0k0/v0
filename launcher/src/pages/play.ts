@@ -29,7 +29,7 @@ import { type LogLine, type ProcessKind } from '../types'
 import { esc, renderSwitch } from '../ui'
 import { type Page, views } from '../views'
 import { updateCrashCard } from './crash-card'
-import { renderFirstRunSetup } from './first-run'
+import { renderFirstRunSetup, showFirstRun } from './first-run'
 
 function resetLiveMetrics(kind: ProcessKind): void {
   state.telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
@@ -321,11 +321,12 @@ function updateFactsBar(): void {
 }
 
 function renderPlay(): string {
+  const setup = showFirstRun()
   // Prepare can run before the data folder is ready for Play.
   return `
     <div class="play-stack">
       <section id="crash-card" aria-labelledby="crash-title" hidden></section>
-      ${!state.ready ? renderFirstRunSetup() : `
+      ${setup ? renderFirstRunSetup() : `
       <section class="live-panel" id="hero-telemetry" aria-label="${tx('Live game stats')}" hidden>
         <div class="live-stat">
           <span class="live-stat-label">${tx('Frame rate')}</span>
@@ -368,7 +369,7 @@ function renderPlay(): string {
           </dl>
         </div>
 
-      ${state.ready ? `<section class="quick-card" aria-label="${tx('Quick graphics settings')}">
+      ${!setup ? `<section class="quick-card" aria-label="${tx('Quick graphics settings')}">
         <div class="section-head">
           <h2 class="section-title">${tx('Quick settings')}</h2>
           <button type="button" class="link-btn" data-jump-settings="graphics">
@@ -378,7 +379,7 @@ function renderPlay(): string {
         <div id="quick-graphics-body">${renderQuickGraphicsInner()}</div>
       </section>` : ''}
 
-      <footer class="facts-bar" id="play-facts">${renderFactsBarInner()}</footer>
+      ${setup ? '' : `<footer class="facts-bar" id="play-facts">${renderFactsBarInner()}</footer>`}
     </div>`
 }
 

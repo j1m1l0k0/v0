@@ -3,6 +3,8 @@ import { fovSetting, titleSwitchOff } from './controls'
 import { setNotice } from './feedback'
 import { setLanguage, t } from './i18n'
 import { type ModChange } from './mods'
+import { firstRunProcessChanged, runFirstRunAction } from './pages/first-run'
+import { editShortcut, setWindowPreference } from './pages/settings-launcher-rows'
 import {
   commitCapturedKey,
   domKeyToToken,
@@ -25,6 +27,7 @@ import {
 import { refreshSaveSources } from './pages/saves'
 import {
   drawSettingsTabContent,
+  flushPendingWrites,
   handleLaunchInput,
   refreshSettingsViewPreservingFocus,
   setLaunchOptionValue,
@@ -127,8 +130,13 @@ function wireEvents(): void {
         drawSettingsTabContent()
         const canvas = el('canvas')
         if (canvas) canvas.scrollTop = 0
+      } else if (button.dataset.onboard) {
+        await runFirstRunAction(button, pickPath, launchProcess)
+      } else if (button.dataset.shortcut) {
+        await editShortcut(button.dataset.shortcut, flushPendingWrites)
       } else if (button.dataset.action) {
         await runAction(button.dataset.action, button)
+        if (button.dataset.action.startsWith('setup-') && state.firstRunPending && state.tab === 'Play') renderPane()
       } else if (button.dataset.pick) {
         await pickPath(button.dataset.pick as keyof Paths | 'mfgUnlocker')
       } else if (button.dataset.clearPath) {
@@ -191,6 +199,8 @@ function wireEvents(): void {
       void changeMods(() => setMod(action, checked))
     } else if (target.dataset.autoscroll && target instanceof HTMLInputElement) {
       setAutoScroll(target.checked)
+    } else if (target.dataset.launcher === 'rememberWindowState' && target instanceof HTMLInputElement) {
+      void setWindowPreference(target)
     } else if (target.dataset.launcherLanguage) {
       void changeLanguage(target.value).catch(error => setNotice(error, true))
     } else if (target.dataset.path) {
@@ -395,12 +405,17 @@ function wireEvents(): void {
 }
 
 async function refreshSetup(): Promise<void> {
-  await Promise.all([refreshPcChecks(), refreshSaveSources()])
+  const redraw = () => {
+    if (state.firstRunPending && state.tab === 'Play') renderPane()
+  }
+  await Promise.all([refreshPcChecks().then(redraw), refreshSaveSources().then(redraw)])
 }
 
 async function main(): Promise<void> {
   state.boot = await invoke<Bootstrap>('bootstrap')
   state.config = state.boot.config
+  state.config.rememberWindowState ??= true
+  state.firstRunPending = state.boot.firstRun
   await setLanguage(state.config.language, state.boot.systemLanguage).catch(() => setLanguage('en', null))
   mountShell()
   state.definitions = new Map(state.boot.definitions.map(def => [def.key, def]))
@@ -425,6 +440,7 @@ async function main(): Promise<void> {
           void refreshBindings()
         }
       }
+      if (state.firstRunPending && wasActive !== state.process.active) firstRunProcessChanged()
       updateChrome()
     }),
     listen<DiagnosticLogLine[]>('process-log', ({ payload }) => {
