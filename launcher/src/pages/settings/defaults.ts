@@ -22,6 +22,8 @@ export function changedSettings(sections: Section[]): Set<string> {
         if (state.config.language !== 'auto') changed.add(key)
       } else if (key === 'uiScale') {
         if (readUiScale() !== 'auto') changed.add(key)
+      } else if (key === 'rememberWindowState') {
+        if (state.config.rememberWindowState === false) changed.add(key)
       } else if (key === 'bindings' || key === 'shaderReplace') {
         // Required install paths have no factory value. Optional overrides do.
         if (state.config.paths[key]) changed.add(key)
@@ -97,7 +99,10 @@ export async function resetSetting(key: string, hooks: ResetHooks): Promise<void
     await hooks.changePath(key, '')
     return
   }
-  if (key === 'uiScale') {
+  if (key === 'rememberWindowState') {
+    await saveConfig(undefined, { key, value: true })
+    flashSaved(t('Saved'))
+  } else if (key === 'uiScale') {
     writeUiScale('auto')
     await applyUiScale()
     flashSaved(t('Saved'))

@@ -40,6 +40,7 @@ test('each editable launcher, title, path and binding setting has exactly one se
     ...[...launchFields, ...pathFields, ...definitions].map(f => f.key),
     ...actions, ...Object.keys(bindingDefaults),
     'theme', 'palette', 'language', 'uiScale', 'version', 'importSaves', 'driverProfile',
+    'rememberWindowState', 'desktopShortcut',
   ]
   const keys = sections.flatMap(s => s.keys)
   assert.equal(keys.length, new Set(keys).size)
@@ -172,6 +173,8 @@ test('Changed combines live edits, optional paths, bindings and raw settings wit
   state.readUiScale = () => '1.3'
   state.hasCustomTokenOverrides = () => true
   assert.deepEqual(changed(), ['bvh_quality', 'console', 'draw_scale', 'language', 'theme', 'uiScale'])
+  state.config.rememberWindowState = false
+  assert.deepEqual(changed(), ['bvh_quality', 'console', 'draw_scale', 'language', 'rememberWindowState', 'theme', 'uiScale'])
 })
 
 test('section reset requires confirmation, cannot run through filters and only resets that section', async () => {

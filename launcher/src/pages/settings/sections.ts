@@ -15,7 +15,7 @@ export function settingsSections(definitions: Iterable<Definition>): Section[] {
     effects: postfxFields,
     keybinds: [...Object.keys(bindingDefaults), ...keybindGroups.flatMap(group => group.actions.map(action => action.key))],
     controller: dualsenseFields,
-    game: ['language', 'uiScale', 'theme', 'palette', 'version', ...gameTabLaunchFields],
+    game: ['language', 'uiScale', 'theme', 'palette', 'version', 'rememberWindowState', 'desktopShortcut', ...gameTabLaunchFields],
     folders: [...gameTabPathKeys, 'importSaves', 'driverProfile'],
     advanced: [...advancedEngineFields, ...advancedOverrideFields, 'shaderReplace'],
     experimental: [...definitions].filter(def => def.advanced).map(def => def.key),

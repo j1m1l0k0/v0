@@ -19,7 +19,9 @@ async function refreshReady(): Promise<void> {
   const snapshot = allKeys.map(k => state.config.paths[k])
 
   const results = await Promise.allSettled(
-    allKeys.map((key, i) => invoke<void>('check_path', { key, path: snapshot[i] })),
+    allKeys.map((key, i) => key === 'gameDir' && snapshot[i] && (!state.ready || state.firstRunPending)
+      ? invoke<string | null>('inspect_game_dir', { path: snapshot[i] })
+      : invoke<void>('check_path', { key, path: snapshot[i] })),
   )
 
   if (allKeys.some((k, i) => state.config.paths[k] !== snapshot[i])) return
@@ -34,6 +36,7 @@ async function refreshReady(): Promise<void> {
         state.pathStates[key] = { state: 'optional', detail: key === 'shaderReplace' ? 'Auto' : 'Optional' }
       } else {
         state.pathStates[key] = { state: 'ok', detail: field.optional ? 'Active' : 'Ready' }
+        if (key === 'gameDir' && res.value) state.pathStates[key].version = res.value
       }
     } else {
       const reason = String(res.reason ?? 'Invalid path')
@@ -45,7 +48,8 @@ async function refreshReady(): Promise<void> {
   })
 
   state.ready = pathsReady('play', state.pathStates)
-  if (state.tab === 'Play' && (wasReady !== state.ready || !state.ready)) {
+  if (!state.ready) state.firstRunPending = true
+  if (state.tab === 'Play' && (wasReady !== state.ready || state.firstRunPending)) {
     views.renderPane()
   } else if (state.tab === 'Play') {
     updateFactsBar()
@@ -125,21 +129,26 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
     // Without a chosen file, the bindings file follows the game and data folders.
     const reloadBindings = key === 'bindings' || key === 'gameDir' ||
       (key === 'dataDir' && state.config.paths.bindings !== state.bindingsSource?.path)
-    if (reloadBindings) {
+    const invalidateBindings = () => {
       state.bindingsRevision++
       state.bindingsState = undefined
       state.bindingsSource = undefined
       state.bindingsLoading = false
       state.capturingBind = null
     }
+    if (reloadBindings && key !== 'gameDir') invalidateBindings()
     if (key === 'mfgUnlocker') state.config.launch.mfgUnlocker = value
-    else if (!edit && key !== 'larpExe') state.config.paths[key] = value
+    else if (!edit && key !== 'larpExe' && key !== 'gameDir') state.config.paths[key] = value
     if (key === 'dataDir') {
       state.saveSourcesRequest++
       state.saveSources = null
       if (state.tab === 'Saves') {
         views.renderPane()
         void refreshSaveSources()
+      } else if (state.firstRunPending) {
+        void refreshSaveSources().then(() => {
+          if (state.tab === 'Play' && state.firstRunPending) views.renderPane()
+        })
       }
     }
     syncInput(value)
@@ -154,8 +163,9 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
         state.cacheWrite = undefined
         if (!state.cacheEdit) syncInput(state.config.paths.cacheDir)
       }
-    } else if (key === 'larpExe') {
+    } else if (key === 'larpExe' || key === 'gameDir') {
       await saveConfig(label, { key, value })
+      if (key === 'gameDir') invalidateBindings()
     } else await saveConfig(label)
     saved = true
     if (edit && (edit !== state.cacheEdit || revision !== state.updateRevision)) return false
@@ -187,22 +197,28 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
   }
 }
 
-async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
+async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<boolean | undefined> {
   if (state.updateInstalling) return
   const revision = state.updateRevision
   const before = key === 'cacheDir' ? state.cacheEdit : undefined
   const field = pathFields.find(f => f.key === key)
   const ext = key === 'mfgUnlocker' ? 'dll' : field?.ext
+  const locatingCore = key === 'larpExe' && state.firstRunPending
   const current = key === 'mfgUnlocker' ? state.config.launch.mfgUnlocker : state.config.paths[key]
   const chosen = await open({
-    title: t('Select {0}', t(field?.label ?? 'MFG-Unlocker DLL')),
+    title: locatingCore ? t('Locate core') : t('Select {0}', t(field?.label ?? 'MFG-Unlocker DLL')),
     directory: !ext,
     multiple: false,
     defaultPath: current || undefined,
-    filters: ext ? [{ name: t('{0} files', ext.toUpperCase()), extensions: [ext] }] : undefined,
+    filters: ext && !locatingCore ? [{ name: t('{0} files', ext.toUpperCase()), extensions: [ext] }] : undefined,
   })
   if (key === 'cacheDir' && state.cacheEdit !== before) return
-  if (revision === state.updateRevision && typeof chosen === 'string') await changePath(key, chosen)
+  if (revision !== state.updateRevision || typeof chosen !== 'string') return
+  if (chosen === current && (key === 'gameDir' || key === 'larpExe')) {
+    await refreshReady()
+    return state.pathStates[key].state === 'ok'
+  }
+  return changePath(key, chosen)
 }
 
 export { changePath, pickPath, refreshReady }

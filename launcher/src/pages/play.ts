@@ -28,7 +28,7 @@ import { type LogLine, type ProcessKind } from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
 import { updateCrashCard } from './crash-card'
-import { renderFirstRunSetup } from './first-run'
+import { firstRunSubtitle, renderFirstRunSetup, showFirstRun } from './first-run'
 
 function resetLiveMetrics(kind: ProcessKind): void {
   state.telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
@@ -51,7 +51,7 @@ function updateShaderDrawer(): void {
   const result = el('shader-result')
   const summary = el('shader-result-text')
   if (result && summary) {
-    result.hidden = !state.shaderResult || !!state.process?.active
+    result.hidden = !state.shaderResult || !!state.process?.active || (state.firstRunPending && state.shaderResult.interrupted)
     if (state.shaderResult) summary.textContent = state.shaderStats.summary(state.shaderResult.interrupted, t, getLanguage())
   }
   const drawer = el('shader-drawer')
@@ -88,7 +88,7 @@ function updateShaderDrawer(): void {
     if (hasDeterminate) {
       msgEl.textContent = t('Translating shaders · {0} / {1}', done.toLocaleString(getLanguage()), total.toLocaleString(getLanguage()))
     } else if (!state.process.message || /^preparing shaders$/i.test(state.process.message.trim()) || /^starting/i.test(state.process.message.trim())) {
-      msgEl.textContent = t('Scanning game shader archives (~1–2 min on first pass)…')
+      msgEl.textContent = state.firstRunPending ? t('Scanning game shader archives…') : t('Scanning game shader archives (~1–2 min on first pass)…')
     } else {
       msgEl.textContent = backendText(state.process.message)
     }
@@ -126,12 +126,12 @@ function isPlaying(): boolean {
 
 function playHeading(): [string, string] {
   if (isPlaying()) return [t('Playing'), t('Changes here apply the next time you start the game. Press F10 in game to change settings now.')]
+  if (showFirstRun()) return [t('Set up VODKA'), firstRunSubtitle()]
   if (state.process?.active && state.process.kind === 'shaders') {
     return [t('Preparing shaders'), playWhenDone()
       ? t('The game starts when preparation finishes.')
       : t('You can change settings while shaders are prepared.')]
   }
-  if (!state.ready) return [t('Set up VODKA'), t('Select the game folder and vodka.exe.')]
   if (state.process?.crash) {
     return [t('The game closed unexpectedly'), t('Open Logs to review the last run.')]
   }
@@ -169,7 +169,7 @@ const lastFacts = new WeakMap<HTMLElement, string>()
 function updateFactsBar(): void {
   const bar = el('play-facts')
   if (!bar) return
-  bar.hidden = state.tab !== 'Play' || !state.ready || isPlaying()
+  bar.hidden = state.tab !== 'Play' || showFirstRun() || isPlaying()
   if (bar.hidden) return
   const html = renderFactsBarInner()
   if (lastFacts.get(bar) !== html) {
@@ -263,11 +263,12 @@ function updateQuickGraphics(): void {
 }
 
 function renderPlay(): string {
+  const setup = showFirstRun()
   // Prepare can run before the data folder is ready for Play.
   return `
     <div class="play-stack">
       <section id="crash-card" aria-labelledby="crash-title" hidden></section>
-      ${!state.ready ? renderFirstRunSetup() : ''}
+      ${setup ? renderFirstRunSetup() : ''}
       <div class="update-banner" id="update-banner" role="region" aria-label="${tx('VODKA update')}" hidden></div>
       <div class="callout" id="shader-result" hidden>
         <p class="callout-text" id="shader-result-text" role="status"></p>
@@ -288,7 +289,7 @@ function renderPlay(): string {
         </dl>
       </div>
 
-      ${state.ready ? `<section class="quick-card" aria-label="${tx('Quick graphics settings')}">
+      ${!setup ? `<section class="quick-card" aria-label="${tx('Quick graphics settings')}">
         <div class="section-head">
           <h2 class="section-title">${tx('Graphics')}</h2>
           <span id="settings-sync-pill" class="sync-pill" role="status" hidden></span>

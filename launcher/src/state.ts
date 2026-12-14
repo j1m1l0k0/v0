@@ -63,6 +63,7 @@ class LauncherState {
   saveFlashText = ''
   saveFlashTimer: number | undefined
   ready = false
+  firstRunPending = false
   pathStates: Record<keyof Paths, PathCheckState> = {
     gameDir: { state: 'missing', detail: 'Checking…' },
     larpExe: { state: 'missing', detail: 'Checking…' },

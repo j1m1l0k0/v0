@@ -11,6 +11,7 @@ import { renderUiScaleControl } from '../../scale'
 import { state } from '../../state'
 import { esc } from '../../ui'
 import { renderKeybindsTab } from '../keybinds'
+import { renderLauncherRows } from '../settings-launcher-rows'
 import { renderDlssRuntimeCallouts, renderUpscalingCallout } from './presets'
 import type { Section } from './sections'
 
@@ -105,6 +106,7 @@ function gameRows(): string {
           </button>
         </div>
       </div>
+      ${renderLauncherRows()}
       ${gameTabLaunchFields.map(renderFieldByKey).join('')}
     </div>`
 }

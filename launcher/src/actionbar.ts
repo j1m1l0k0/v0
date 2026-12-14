@@ -1,5 +1,6 @@
 import { backendText } from './backend-text'
-import { icons, pathFields, pathsReady } from './controls'
+import { icons, pathsReady } from './controls'
+import { firstRunPlayHint, firstRunReady } from './pages/first-run'
 import { t } from './i18n'
 import { updateShaderDrawer } from './pages/play'
 import { playWhenDone, shadersReady } from './preparation'
@@ -49,10 +50,7 @@ function statusText(): string {
   if (state.starting) return t('Starting…')
   if (state.runtimeBusy) return state.runtimeProgress?.message
     ? t('Installing · {0}', backendText(state.runtimeProgress.message)) : t('Installing runtimes…')
-  if (!state.ready) {
-    const missing = pathFields.filter(field => !field.optional && state.pathStates[field.key].state !== 'ok')
-    return t('Missing: {0}', missing.map(field => t(field.shortLabel)).join(', '))
-  }
+  if (!firstRunReady()) return firstRunPlayHint()
   return ''
 }
 
@@ -77,8 +75,8 @@ function updateActionbar(): void {
     : state.starting ? t('Starting…') : t('Play')
   main.innerHTML = `${active ? icons.stop : icons.play}<span>${esc(label)}</span>`
   main.classList.toggle('is-running', active)
-  main.disabled = state.stopping || state.starting || (!active && (blocked || !state.ready))
-  main.title = !active && !state.ready ? t('Finish setup on the Play page first') : ''
+  main.disabled = state.stopping || state.starting || (!active && (blocked || !firstRunReady()))
+  main.title = !active && !firstRunReady() ? firstRunPlayHint() : ''
 
   const more = el<HTMLButtonElement>('launch-more')!
   more.hidden = active

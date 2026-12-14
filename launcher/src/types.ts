@@ -77,6 +77,7 @@ export interface Theme {
 }
 
 export interface Config {
+  rememberWindowState: boolean
   paths: Paths
   launch: LaunchOptions
   theme: Theme
@@ -95,6 +96,7 @@ export interface Definition {
 
 export interface Bootstrap {
   startupStatus: import('./api/diagnostics').DiagnosticStatus | null
+  firstRun: boolean
   appVersion: string
   systemLanguage: string | null
   config: Config
@@ -167,6 +169,7 @@ export interface RuntimeProgress {
 }
 
 export interface PathCheckState {
+  version?: string
   state: 'ok' | 'missing' | 'optional' | 'error'
   detail: string
 }

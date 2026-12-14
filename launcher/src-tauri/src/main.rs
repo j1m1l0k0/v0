@@ -4,6 +4,7 @@ mod bindings;
 mod config;
 mod cpu;
 mod diagnostics;
+mod first_run;
 mod hardware;
 mod instance;
 mod mods;
@@ -64,6 +65,7 @@ fn reply<T>(result: Result<T>) -> Reply<T> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Bootstrap {
+    first_run: bool,
     app_version: String,
     system_language: Option<String>,
     config: Config,
@@ -98,15 +100,18 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
             settings_write(&state.settings_io)?
         }
     };
+    let config_path = state.base.join("launcher-config.json");
+    let first_run = first_run::no_config(&config_path);
     let (config, notice) = match Config::load(&state.base) {
         Ok(config) => (config, None),
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
     Ok(Bootstrap {
+        first_run: first_run && notice.is_none(),
         app_version: updater::CURRENT_VERSION.to_owned(),
         system_language: config::system_language(),
         config,
-        config_path: state.base.join("launcher-config.json"),
+        config_path,
         default_launch: LaunchOptions::default(),
         single_key_actions: bindings::SINGLE_KEY_ACTIONS,
         definitions: settings::definitions(),
@@ -755,6 +760,7 @@ fn main() {
             bootstrap,
             hardware_info,
             check_path,
+            first_run::inspect_game_dir,
             save_config,
             shortcut::create_desktop_shortcut,
             shortcut::remove_desktop_shortcut,

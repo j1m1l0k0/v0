@@ -8,6 +8,7 @@ import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the actual page logic, mocking only the host, storage and queues.
 const names = ['applyGraphicsPreset', 'applyBestPreset', 'applyPreset', 'upscalingPreset', 'graphicsPresets',
+  'showFirstRun', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
   'matchesPreset', 'graphicsSnapshot', 'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
   'playHeading', 'statusText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState']
@@ -16,7 +17,7 @@ const parts = statements.filter(node =>
   (ts.isFunctionDeclaration(node) && names.includes(node.name?.text)) ||
   (ts.isVariableStatement(node) && variables.includes(node.declarationList.declarations[0].name.getText())))
 assert.equal(parts.length, names.length + variables.length)
-const script = launcherScript(parts.map(node => node.getText()).join('\n'))
+const script = launcherScript(parts.map(node => node.getText().replace(/^export /, '')).join('\n'))
 
 function fixture(nvidia = true) {
   const elements = {}
@@ -128,7 +129,12 @@ test('footer has no idle status, can cancel with missing data, and estimates rem
   const s = fixture()
   assert.equal(s.statusText(), '')
   assert.equal(s.playHeading()[0], 'Ready to play')
+  s.firstRunPending = true
+  assert.deepEqual([...s.playHeading()], ['Set up VODKA', 'VODKA finds most things on its own.'])
+  assert.equal(s.statusText(), '')
+  s.firstRunPending = false
   s.ready = false
+  assert.equal(s.statusText(), 'Finish setup to play')
   s.process = { kind: 'shaders', active: true }
   for (const id of ['topbar-launch', 'launch-more', 'prepare-play', 'shader-progress', 'play-after-label', 'play-after', 'shader-pct', 'shader-eta']) {
     s.elements[id] = { classList: { toggle() {} } }
