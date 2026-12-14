@@ -92,7 +92,7 @@
   --accent-fg: #18181b;
   --ok: #7ea68d;
   --warn: #c2a46e;
-  --danger: #c2787c;
+  --danger: #c67d81;
 }
 
 :root[data-theme="chalk"] {

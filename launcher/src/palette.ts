@@ -124,7 +124,7 @@ export const PALETTE_PRESETS: PalettePreset[] = [
       'accent-fg': '#18181b',
       ok: '#7ea68d',
       warn: '#c2a46e',
-      danger: '#c2787c',
+      danger: '#c67d81',
     },
   },
   {
