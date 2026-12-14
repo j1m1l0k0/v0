@@ -7,10 +7,13 @@ mod hardware;
 mod mods;
 mod pcsetup;
 mod process;
+mod quick_play;
 mod runtimes;
 mod save_import;
 mod settings;
+mod shortcut;
 mod updater;
+mod window_state;
 
 use std::{
     fs,
@@ -30,6 +33,7 @@ struct Launcher {
     operations: Arc<Mutex<()>>,
     pc_checks: Arc<Mutex<()>>,
     settings_io: Arc<Mutex<bool>>,
+    startup_error: Arc<Mutex<Option<String>>>,
     runner: process::Runner,
 }
 
@@ -40,6 +44,7 @@ impl Launcher {
             operations: Arc::default(),
             pc_checks: Arc::default(),
             settings_io: Arc::default(),
+            startup_error: Arc::default(),
             runner: process::Runner::default(),
         }
     }
@@ -99,7 +104,7 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
         default_launch: LaunchOptions::default(),
         single_key_actions: bindings::SINGLE_KEY_ACTIONS,
         definitions: settings::definitions(),
-        notice,
+        notice: state.startup_error.lock().unwrap().take().or(notice),
     })
 }
 
@@ -261,9 +266,15 @@ fn updater_runtime_install_keeps_operations_exclusive_and_settings_available() {
 }
 
 #[tauri::command]
-fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
+fn save_config(
+    state: State<'_, Launcher>,
+    memory: State<'_, window_state::Memory>,
+    config: Config,
+) -> Reply<()> {
     let _lock = settings_write(&state.settings_io)?;
-    reply(config.save(&state.base))
+    reply(config.save(&state.base))?;
+    memory.set_enabled(config.remember_window_state);
+    Ok(())
 }
 
 #[tauri::command]
@@ -641,6 +652,15 @@ fn webview_guidance_only_appears_when_runtime_detection_fails() {
     assert!(!other.contains("WebView2"));
 }
 
+fn open_launcher(app: &AppHandle) -> tauri::Result<()> {
+    let result = window_state::open(app);
+    #[cfg(windows)]
+    if let Err(error) = &result {
+        show_window_error(error);
+    }
+    result
+}
+
 fn main() {
     std::hint::black_box(BUILD_ID);
     tauri::Builder::default()
@@ -648,7 +668,7 @@ fn main() {
         .setup(|app| {
             updater::cleanup_old_launcher();
             let legacy = Path::new("F:/UserData/larp-launcher");
-            let portable = std::env::current_exe()
+            let portable = shortcut::launcher_path(app.handle())
                 .ok()
                 .and_then(|exe| exe.parent().map(Path::to_owned))
                 .filter(|dir| portable_directory(dir));
@@ -659,18 +679,13 @@ fn main() {
             } else {
                 app.path().app_config_dir()?
             };
-            let webview_data = base.join("webview");
-            fs::create_dir_all(&webview_data)?;
+            fs::create_dir_all(base.join("webview"))?;
             app.manage(Launcher::new(base));
-            let window = &app.config().app.windows[0];
-            let result = tauri::WebviewWindowBuilder::from_config(app, window)?
-                .data_directory(webview_data)
-                .build();
-            #[cfg(windows)]
-            if let Err(error) = &result {
-                show_window_error(error);
+            if std::env::args_os().nth(1).is_some_and(|arg| arg == quick_play::ARG) {
+                quick_play::start(app.handle());
+            } else {
+                open_launcher(app.handle())?;
             }
-            result?;
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -681,12 +696,15 @@ fn main() {
                 }
                 let _ = window.state::<Launcher>().runner.stop();
             }
+            window_state::event(window, event);
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             hardware_info,
             check_path,
             save_config,
+            shortcut::create_desktop_shortcut,
+            shortcut::remove_desktop_shortcut,
             load_settings,
             save_settings,
             load_bindings,

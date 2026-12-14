@@ -208,6 +208,8 @@ pub struct Config {
     pub theme: Theme,
     #[serde(default = "default_language")]
     pub language: String,
+    #[serde(rename = "rememberWindowState")]
+    pub remember_window_state: bool,
 }
 
 impl Default for Config {
@@ -217,6 +219,7 @@ impl Default for Config {
             launch: LaunchOptions::default(),
             theme: Theme::default(),
             language: default_language(),
+            remember_window_state: true,
         }
     }
 }
@@ -284,14 +287,26 @@ impl Config {
         }
     }
 
-    pub fn load(base: &Path) -> Result<Self> {
+    // Window restoration needs the preference before bootstrap. Leave migrations
+    // to the normal load path, under the launcher's settings lock.
+    pub fn read_saved(base: &Path) -> Result<Option<Self>> {
         let path = base.join("launcher-config.json");
         match fs::read(&path) {
             Ok(bytes) => {
                 // serde_json rejects a UTF-8 byte order mark, which Windows editors add.
                 let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-                let mut config: Self = serde_json::from_slice(json)
-                    .with_context(|| format!("Reading {}", path.display()))?;
+                serde_json::from_slice(json)
+                    .map(Some)
+                    .with_context(|| format!("Reading {}", path.display()))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("Opening {}", path.display())),
+        }
+    }
+
+    pub fn load(base: &Path) -> Result<Self> {
+        match Self::read_saved(base)? {
+            Some(mut config) => {
                 let beside = env::current_exe()
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
@@ -318,8 +333,7 @@ impl Config {
                 }
                 Ok(config)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::initial(base)),
-            Err(error) => Err(error).with_context(|| format!("Opening {}", path.display())),
+            None => Ok(Self::initial(base)),
         }
     }
 
