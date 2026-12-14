@@ -15,14 +15,21 @@ use tauri::{AppHandle, Emitter, Manager};
 pub(crate) mod crash;
 
 use crate::{
-    config::{self, Config, GAME_EXE, PlayStationInput},
+    config::{self, Config, PlayStationInput},
     settings::{self, DEFAULT, SETTINGS, Values},
 };
 
+#[cfg(all(test,windows))]
+use crate::config::GAME_EXE;
 mod diagnose;
 use diagnose::*;
 mod environment;
 use environment::*;
+#[cfg(windows)]
+pub(crate) use environment::is_managed_larp_env;
+#[cfg(target_os="linux")]
+pub(crate) use environment::dry_check;
+use crate::platform::LaunchContext;
 mod evidence;
 use evidence::*;
 mod output;

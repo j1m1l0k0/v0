@@ -423,6 +423,7 @@ fn status(root: &Path, package: &Package) -> Status {
 pub fn list(root: Option<&Path>) -> Vec<Status> {
     PACKAGES
         .iter()
+        .filter(|p| crate::platform::runtime_allowed(p.id))
         .map(|package| {
             if let Some(root) = root {
                 status(root, package)
@@ -573,7 +574,7 @@ fn commit(dir: &Path, staged: Staged<'_>) -> Result<()> {
 fn lookup(id: &str) -> Result<&'static Package> {
     PACKAGES
         .iter()
-        .find(|package| package.id == id)
+        .find(|package| package.id == id && crate::platform::runtime_allowed(id))
         .context("Unknown runtime package")
 }
 
@@ -622,6 +623,7 @@ fn install_one(
 }
 
 pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
+    if let Some(id) = id { lookup(id)?; }
     let client = Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(15))
@@ -637,7 +639,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
         return Ok(());
     }
     let mut errors = Vec::new();
-    for package in PACKAGES {
+    for package in PACKAGES.iter().filter(|p| crate::platform::runtime_allowed(p.id)) {
         let current = status(root, package);
         if current.status.needs_bulk_install()
             && let Err(error) = install_one(app, &client, root, package, &current)

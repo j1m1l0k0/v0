@@ -478,8 +478,8 @@ const OPTIONAL_OVERRIDES: &[&str] = &["LARP_D3D12_DRED", "LARP_DUALSENSE", "LARP
 fn prepare_command_literal_keys() -> Vec<String> {
     let source = include_str!("environment.rs");
     let start = source
-        .find("fn prepare_command_for_adapter(")
-        .expect("command builder in process.rs");
+        .find("fn build(")
+        .expect("command builder in environment.rs");
     // (up to its closing brace, the first line that is only `}`, whatever the line endings)
     let mut keys = Vec::new();
     let mut closed = false;

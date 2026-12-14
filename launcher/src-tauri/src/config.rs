@@ -189,6 +189,8 @@ pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
+    #[cfg(target_os="linux")]
+    pub(crate) linux: crate::platform::Options,
     pub paths: Paths,
     pub launch: LaunchOptions,
     pub theme: Theme,
@@ -199,6 +201,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            #[cfg(target_os="linux")]
+            linux: Default::default(),
             paths: Paths::default(),
             launch: LaunchOptions::default(),
             theme: Theme::default(),
@@ -254,7 +258,10 @@ impl Config {
                 }
                 Ok(config)
             }
-            None => Ok(Self::initial(base)),
+            None => {
+                crate::platform::ready(base)?;
+                Ok(Self::initial(base))
+            },
         }
     }
 
@@ -266,6 +273,8 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        #[cfg(target_os="linux")]
+        self.linux.overrides()?;
         let options = &self.launch;
         ensure!(
             matches!(options.console.as_str(), "series-x" | "series-s"),

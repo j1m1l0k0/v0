@@ -14,14 +14,8 @@ pub(super) fn append_action_args(child: &mut Command, config: &Config, kind: Kin
     match kind {
         Kind::Play => {} // Already built by prepare_command.
         Kind::Shaders => {
-            child
-                .arg(if translate {
-                    "translate"
-                } else {
-                    "prepare-shaders"
-                })
-                .arg(&config.paths.game_dir)
-                .args(prepare_args(&config.launch.prepare_mode));
+            crate::platform::prepare(child,config,translate);
+            child                .args(prepare_args(&config.launch.prepare_mode));
         }
         Kind::Profile => {
             child.arg("nvprofile");
@@ -52,4 +46,19 @@ pub(super) fn configure_for_vendor(config: &mut Config, kind: Kind, vendor_id: O
         config.launch.dlss_preset = DEFAULT.into();
     }
     Ok(nvidia)
+}
+
+pub(super) fn planned(ctx:&LaunchContext,config:&Config,root:&Path,kind:Kind,translate:bool)->Result<Command>{
+ let warp=std::env::var_os("LARP_WARP");
+ let create=|write|->Result<Command>{
+  let mut child=build(ctx,config,root,kind,warp.as_deref(),write)?;
+  append_action_args(&mut child,config,kind,translate);
+  Ok(child)
+ };
+ if cfg!(target_os="linux"){
+  let dry=create(false)?;
+  ctx.preflight(&dry,false)?;
+  if kind==Kind::Shaders{return Ok(dry);}
+ }
+ create(true)
 }

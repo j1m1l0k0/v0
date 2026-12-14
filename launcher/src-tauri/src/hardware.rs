@@ -3,7 +3,7 @@ use serde::Serialize;
 pub(crate) use crate::platform::detect;
 pub(crate) use detect as for_diagnostics;
 
-#[derive(Serialize)]
+#[derive(Clone,Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Hardware {
     pub gpu: Option<String>,

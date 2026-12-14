@@ -60,11 +60,13 @@ impl Runner {
         let mut active = self.active.lock().unwrap();
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
-        let root = runtime_dir(&config.paths.larp_exe)?;
+        crate::platform::ready(base)?;
         let mut config = config;
+        let ctx=LaunchContext::new(&mut config,kind)?;
+        let root = runtime_dir(&config.paths.larp_exe)?;
         let vendor = crate::hardware::detect().vendor_id;
         let nvidia = configure_for_vendor(&mut config, kind, vendor)?;
-        let first = prepare_command(&config, &root, kind)?;
+        let first = planned(&ctx,&config,&root,kind,false)?;
         if kind == Kind::Play {
             settings::save(&config.paths.data_dir, &changes)?;
         }
@@ -104,7 +106,7 @@ impl Runner {
                 kind.label(),
                 config.paths.larp_exe.display()
             ));
-            let result = runner.run(first, &config, &root, nvidia, &mut output);
+            let result = runner.run(&ctx, first, &config, &root, nvidia, &mut output);
             if kind == Kind::Play && config.launch.auto_minimize {
                 if let Some(window) = output.app.get_webview_window("main") {
                     let _ = window.unminimize();
@@ -176,6 +178,7 @@ impl Runner {
 
     fn run(
         &self,
+        ctx:&LaunchContext,
         mut first: Command,
         config: &Config,
         root: &Path,
@@ -210,7 +213,6 @@ impl Runner {
             Kind::Shaders => warn_foreign_shaders(config, root, output),
             Kind::Profile => {}
         };
-        append_action_args(&mut first, config, kind, false);
         let report = self.execute(
             first,
             output,
@@ -222,8 +224,7 @@ impl Runner {
         {
             output.message("Applying NVIDIA shader profile (UAC prompt)…");
             if run_nvprofile_elevated(&config.paths.larp_exe, root) {
-                let mut recheck = prepare_command(config, root, kind)?;
-                append_action_args(&mut recheck, config, kind, false);
+                let recheck=planned(ctx,config,root,kind,false)?;
                 return self.execute(recheck, output, false);
             }
         }
@@ -232,8 +233,7 @@ impl Runner {
             output.status.total = None;
             output.message("Translating shaders in compatibility mode");
             output.note("This runtime uses translate. Compatibility mode may leave the gameplay cache unchanged.");
-            let mut fallback = prepare_command(config, root, kind)?;
-            append_action_args(&mut fallback, config, kind, true);
+            let fallback=planned(ctx,config,root,kind,true)?;
             let mut report = self.execute(fallback, output, false)?;
             report.compatibility_mode = true;
             return Ok(report);

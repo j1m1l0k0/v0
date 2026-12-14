@@ -76,7 +76,41 @@ export interface Theme {
   colors: Values
 }
 
+export interface LinuxOptions {
+  runner: 'proton' | 'wine'
+  proton: string
+  wine: string
+  protonPrefix: string
+  winePrefix: string
+  fsr: string
+  gameFile: string
+  pins: Partial<Record<'frame_rate' | 'display_mode' | 'upscaler' | 'upscaler_mode' | 'frame_generation', string>>
+}
+
+export interface PlatformFacts {
+  updateMode: 'automatic' | 'manual'
+  archive: string
+  profile: boolean
+  agility: boolean
+  shortcut: boolean
+  requiredChecks: string[]
+  actions: string[]
+  runtimeDir: string | null
+  core: string
+  shaderDir: string | null
+  dataDir: string
+  cacheDir: string
+  logs: string
+  runnerChoices: LinuxOptions['runner'][]
+  pickers: [string, 'directory' | 'fileOrDirectory' | 'file' | 'exe'][]
+  prefixes: [string, string] | null
+  importPath: string | null
+  keyHints: [string, string][]
+  messages: [string, string][]
+}
+
 export interface Config {
+  linux?: LinuxOptions
   paths: Paths
   launch: LaunchOptions
   theme: Theme
@@ -94,6 +128,7 @@ export interface Definition {
 }
 
 export interface Bootstrap {
+  platform: PlatformFacts
   appVersion: string
   systemLanguage: string | null
   config: Config

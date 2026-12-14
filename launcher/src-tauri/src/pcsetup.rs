@@ -109,7 +109,7 @@ pub(crate) fn check_preset(facts: &Facts, console: &str, texture: &str) -> Optio
 /// Files of the game dump whose absence the title asserts on.
 const GAME_FILES: &[(&str, &str)] = &[
     ("appdata0.rpf", "appdata0.rpf next to game_scarlett_master.exe"),
-    (r"data\ttdb\graphics\ttdb_graphics.ttpf", r"data\ttdb\graphics\ttdb_graphics.ttpf"),
+    ("data/ttdb/graphics/ttdb_graphics.ttpf", "data/ttdb/graphics/ttdb_graphics.ttpf"),
 ];
 
 pub(crate) fn check_game_files(game_dir: &Path) -> Check {

@@ -16,10 +16,7 @@ pub fn resolve_shader_replace_dir(config: &Config, root: &Path) -> Option<PathBu
     if !config.paths.shader_replace.as_os_str().is_empty() {
         return config.paths.shader_replace.is_dir().then(|| config.paths.shader_replace.clone());
     }
-    let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-    [root.join("shader-replace"), source_shaders]
-        .into_iter()
-        .find(|p| p.is_dir())
+    crate::platform::shader_dir(root)
 }
 
 /// Match the shader filenames packaged by scripts/build-release.ps1.
@@ -218,7 +215,10 @@ mod tests {
         assert_eq!(dirty.fix, Some("Remove foreign shaders"));
         assert!(dirty.detail.contains("Victory"), "{}", dirty.detail);
 
+        #[cfg(windows)]
         let msg = apply("shaders", &cfg, temp.path()).unwrap();
+        #[cfg(target_os="linux")]
+        let msg = clean_shaders(&cfg, temp.path()).unwrap();
         assert!(msg.contains("Removed 2"), "{msg}");
         assert!(dir.join(shipped).is_file(), "VODKA's shipped file must remain");
         assert!(!dir.join(".shader-pack-version").exists());

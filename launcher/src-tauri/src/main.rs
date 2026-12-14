@@ -59,6 +59,7 @@ fn reply<T>(result: Result<T>) -> Reply<T> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Bootstrap {
+    platform: platform::Capabilities,
     app_version: String,
     system_language: Option<String>,
     config: Config,
@@ -97,6 +98,7 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
     Ok(Bootstrap {
+        platform: platform::capabilities(&state.base, &config),
         app_version: updater::CURRENT_VERSION.to_owned(),
         system_language: config::system_language(),
         config,
@@ -109,8 +111,8 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
 }
 
 #[tauri::command]
-fn hardware_info() -> hardware::Hardware {
-    hardware::detect()
+async fn hardware_info() -> Reply<hardware::Hardware> {
+    async_runtime::spawn_blocking(hardware::detect).await.map_err(|e|e.to_string())
 }
 
 #[tauri::command]
@@ -268,7 +270,7 @@ fn updater_runtime_install_keeps_operations_exclusive_and_settings_available() {
 #[tauri::command]
 fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
     let _lock = settings_write(&state.settings_io)?;
-    reply(config.save(&state.base))
+    reply(platform::ready(&state.base).and_then(|_| config.save(&state.base)))
 }
 
 #[tauri::command]
@@ -347,7 +349,7 @@ fn stop_process(state: State<'_, Launcher>) -> Reply<()> {
 #[tauri::command]
 async fn runtime_status(larp_exe: PathBuf) -> Reply<Vec<runtimes::Status>> {
     async_runtime::spawn_blocking(move || {
-        let root = process::runtime_dir(&larp_exe).ok();
+        let root = platform::validate_runtime(&larp_exe).and_then(|_|process::runtime_dir(&larp_exe)).ok();
         runtimes::list(root.as_deref())
     })
     .await
@@ -381,6 +383,7 @@ async fn install_runtimes(
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply(runtime_operation(&state, &larp_exe, |root| {
+            platform::validate_runtime(&larp_exe)?;
             runtimes::install(&app, root, id.as_deref())
         }))
     })
@@ -399,6 +402,7 @@ async fn import_runtime(
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply(runtime_operation(&state, &larp_exe, |root| {
+            platform::validate_runtime(&larp_exe)?;
             runtimes::import(&app, root, &id, &files)
         }))
     })
@@ -408,6 +412,7 @@ async fn import_runtime(
 
 #[tauri::command]
 async fn check_update() -> Reply<updater::UpdateInfo> {
+    platform::authorize_update()?;
     async_runtime::spawn_blocking(|| reply(updater::check()))
         .await
         .map_err(|error| error.to_string())?
@@ -415,6 +420,7 @@ async fn check_update() -> Reply<updater::UpdateInfo> {
 
 #[tauri::command]
 async fn previous_releases() -> Reply<Vec<updater::UpdateInfo>> {
+    platform::authorize_update()?;
     async_runtime::spawn_blocking(|| reply(updater::previous_releases()))
         .await
         .map_err(|error| error.to_string())?
@@ -427,6 +433,7 @@ async fn install_update(
     larp_exe: PathBuf,
     version: Option<String>,
 ) -> Reply<updater::UpdateInfo> {
+    platform::authorize_update()?;
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply(freeze_for_update(&state, || {
@@ -439,6 +446,7 @@ async fn install_update(
 
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
+    ("releases", "https://github.com/skuza-oss/vodka/releases"),
     ("report-issue", diagnostics::ISSUE_URL),
     ("fluxer", "https://fluxer.gg/KWtkSeP9"),
     ("kofi", "https://ko-fi.com/skuza"),
@@ -655,19 +663,8 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            updater::cleanup_old_launcher();
-            let legacy = Path::new("F:/UserData/larp-launcher");
-            let portable = std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(Path::to_owned))
-                .filter(|dir| portable_directory(dir));
-            let base = if let Some(dir) = portable {
-                dir
-            } else if use_legacy_directory(legacy, cfg!(debug_assertions)) {
-                legacy.to_owned()
-            } else {
-                app.path().app_config_dir()?
-            };
+            if platform::UPDATES { updater::cleanup_old_launcher(); }
+            let base = platform::base_dir(|| Ok(app.path().app_config_dir()?))?;
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
             app.manage(Launcher::new(base));
@@ -693,6 +690,9 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            platform::check_setup,
+            platform::install_compiler_ipc,
+            platform::import_launcher_settings,
             hardware_info,
             check_path,
             save_config,

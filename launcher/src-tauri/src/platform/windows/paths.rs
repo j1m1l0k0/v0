@@ -103,3 +103,27 @@ use std::fs;
     }
  candidates
 }
+
+pub(crate) fn base_dir(fallback:impl FnOnce()->anyhow::Result<PathBuf>)->anyhow::Result<PathBuf>{
+ use crate::{portable_directory,use_legacy_directory};
+let legacy = Path::new("F:/UserData/larp-launcher");
+let portable = std::env::current_exe()
+    .ok()
+    .and_then(|exe| exe.parent().map(Path::to_owned))
+    .filter(|dir| portable_directory(dir));
+let base = if let Some(dir) = portable {
+    dir
+} else if use_legacy_directory(legacy, cfg!(debug_assertions)) {
+    legacy.to_owned()
+} else {
+    fallback()?
+};
+Ok(base)
+}
+
+pub(crate) fn shader_dir(root:&Path)->Option<PathBuf>{
+    let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    [root.join("shader-replace"), source_shaders]
+        .into_iter()
+        .find(|p| p.is_dir())
+}

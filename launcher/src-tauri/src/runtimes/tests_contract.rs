@@ -2,6 +2,7 @@ use super::*;
 use serde_json::{json, to_value};
 
 #[test]
+#[cfg(windows)]
 fn windows_catalog_is_ordered_and_lookup_accepts_only_exact_package_ids() {
     let expected = [
         ("agility", "D3D12", "archive", "D3D12Core.dll LICENSE.txt"),
