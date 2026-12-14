@@ -186,6 +186,38 @@ struct File {
 }
 
 impl File {
+    /// Older updaters copied the DXIL but skipped promotion declarations. Check
+    /// each register before selecting a replacement or hashing it into the manifest.
+    fn missing_promotion(&self) -> Option<&Binding> {
+        use larp_shader::emit::{PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE};
+
+        fn covered(first: u32, last: u32, has: impl Fn(u8) -> bool) -> bool {
+            (first..=last).all(|r| u8::try_from(r).is_ok_and(&has))
+        }
+
+        self.bindings.iter().find(|b| {
+            match (b.space, b.kind) {
+                (ROOT_CBV_SPACE, 2) => {
+                    !covered(b.lower.max(PROMOTED_CBV_BASE.into()), b.upper, |r| self.cbvs.iter().any(|v| v.0 == r))
+                }
+                // Higher slots are reserved for structures and the host's own tables.
+                (ROOT_CBV_SPACE, 4) if !b.structure => {
+                    let first = b.lower.max(PROMOTED_SRV_BASE.into());
+                    let last = b.upper.min(u32::from(SLOT_RTAS) - 1);
+                    !covered(first, last, |r| self.srvs.iter().any(|v| v.0 == r))
+                }
+                (PROMOTED_TABLE_SRV_SPACE, 3 | 4) => {
+                    b.structure || !covered(b.lower, b.upper, |r| {
+                        self.tsrvs.iter().any(|&(t, _, _, shape)| t == r && (shape & 0x7f == 11) == (b.kind == 4))
+                    })
+                }
+                (PROMOTED_TABLE_SRV_SPACE, 6) => !covered(b.lower, b.upper, |r| self.tuavs.iter().any(|v| v.0 == r)),
+                (PROMOTED_TABLE_SRV_SPACE, 5 | 7..=9) => true,
+                _ => false,
+            }
+        })
+    }
+
     fn uses_promoted_bindings(&self) -> bool {
         !self.cbvs.is_empty()
             || !self.srvs.is_empty()
@@ -656,6 +688,16 @@ fn read(dir: &Path) -> Result<Replacements, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
+    files.retain(|_, file| {
+        let Some(binding) = file.missing_promotion() else { return true };
+        refused += 1;
+        tracing::warn!(
+            file = %file.path.display(),
+            "shader replacement refused: missing or incompatible binding sidecar for {binding}. \
+             Using the translation. Reinstall with VODKA-Setup.exe or extract the full vodka-win64.zip."
+        );
+        false
+    });
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -1834,9 +1876,14 @@ mod tests {
             tsrv_shift_dword: None,
             tuavs,
         };
-        let promoted_file = make_file("2dc364df5d3278b8.compute.dxil", vec![(128, 0, 0)], Vec::new());
+        let mut promoted_file = make_file("2dc364df5d3278b8.compute.dxil", vec![(128, 0, 0)], Vec::new());
         let plain_file = make_file("1111222233334444.compute.dxil", Vec::new(), Vec::new());
         let tuav_file = make_file("2dc364df5d3278b8.compute.dxil", Vec::new(), vec![(0, 1, 16, 2)]);
+        // A nonempty sidecar covering only the first register is still incomplete.
+        promoted_file.bindings.push(super::Binding { kind: 2, space: 1, lower: 128, upper: 129, structure: false });
+        assert!(promoted_file.missing_promotion().is_some());
+        promoted_file.cbvs.push((129, 0, 1));
+        assert!(promoted_file.missing_promotion().is_none());
         assert!(promoted_file.uses_promoted_bindings());
         assert!(!plain_file.uses_promoted_bindings());
         assert!(tuav_file.uses_promoted_bindings());

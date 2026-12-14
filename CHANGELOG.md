@@ -2,7 +2,9 @@
 
 ## 0.7.2 - Launcher redesign, shader performance, memory use and ray tracing stability
 
-**Upgrading on Windows?** Use the installer or extract the complete Windows ZIP, including `shader-replace/`. The v0.7.1 in-app updater skips the new binding files. If you already used Update, extract the full ZIP before preparing shaders.
+**Upgrading from v0.7.1 on Windows?** Run `VODKA-Setup.exe` or extract the full `vodka-win64.zip`, including `shader-replace/`. The v0.7.1 updater skips the new shader binding files. If you already used it, v0.7.2 automatically uses translated shaders for incomplete replacements. Install the full package to restore all four optimized shaders.
+
+The v0.7.2 launcher includes `.cbvs`, `.srvs`, `.tsrvs` and `.tuavs` in future updates and checks for missing files. The Linux archive includes them too.
 
 ### GPU and shader performance
 - Bind eligible shader resources directly through the D3D12 root signature. Set `LARP_PROMOTE_BINDINGS=0` to disable promotion. Update four replacement compute shaders and their binding sidecars to match. Thanks to [@frizzynero](https://github.com/nerofrizzy) for the direct bindings and shader work in [Whiskey v0.1.1](https://github.com/nerofrizzy/Whiskey/releases/tag/v0.1.1).

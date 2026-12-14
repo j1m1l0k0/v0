@@ -22,7 +22,7 @@ REQUIRED = (
     "linux/common.sh", "linux/run.sh", "linux/setup.sh",
     "linux/README.md",
 )
-SHADER = re.compile(r"[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)")
+SHADER = re.compile(r"[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface|cbvs|srvs|tsrvs|tuavs)")
 SHADOW = "191ecaed66eea3b1.compute.dxil"
 ENTRY = b"""#!/bin/sh
 set -eu
