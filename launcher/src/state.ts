@@ -1,0 +1,114 @@
+import { type ModList } from './mods'
+import { ShaderStats } from './shaderStats'
+import {
+  type Bindings,
+  type BindingsPayload,
+  type Bootstrap,
+  type Config,
+  type Definition,
+  type Hardware,
+  type LiveTelemetry,
+  type LogFilter,
+  type Package,
+  type PathCheckState,
+  type Paths,
+  type ProcessStatus,
+  type RuntimeProgress,
+  type SaveSource,
+  type SettingsTab,
+  type SetupCheck,
+  type StoredLogLine,
+  type Tab,
+  type UpdateInfo,
+  type UpdateProgress,
+  type Values,
+} from './types'
+
+type CacheEdit = { value: string; saved?: Promise<boolean> }
+
+type NoticeAction = { label: string; action: string; primary?: boolean }
+
+// Bootstrap supplies boot and config before any page is mounted.
+class LauncherState {
+  boot!: Bootstrap
+  config!: Config
+  tab: Tab = 'Play'
+  hardware: Hardware | undefined
+  hardwarePending = true
+  values: Values = {}
+  definitions = new Map<string, Definition>()
+  process: ProcessStatus | undefined
+  starting = false
+  stopping = false
+  runtimeBusy = false
+  runtimeLoading = false
+  runtimeProgress: RuntimeProgress | undefined
+  updateInfo: UpdateInfo | undefined
+  updateChecking = false
+  updateInstalling = false
+  updateRevision = 0
+  updateProgress: UpdateProgress | undefined
+  updateDismissed = false
+  packages: Package[] = []
+  runtimesChecked = false
+  runtimeRequest = 0
+  settingsRequest = 0
+  cacheEdit: CacheEdit | undefined
+  cacheWrite: { value: string; done: Promise<void> } | undefined
+  configQueue: Promise<void> = Promise.resolve()
+  settingsQueue: Promise<void> = Promise.resolve()
+  pendingSettingWrites: Values = {}
+  settingFlushTimer: number | undefined
+  savingCount = 0
+  saveFlashText = ''
+  saveFlashTimer: number | undefined
+  ready = false
+  pathStates: Record<keyof Paths, PathCheckState> = {
+    gameDir: { state: 'missing', detail: 'Checking…' },
+    larpExe: { state: 'missing', detail: 'Checking…' },
+    dataDir: { state: 'missing', detail: 'Checking…' },
+    cacheDir: { state: 'missing', detail: 'Checking…' },
+    bindings: { state: 'optional', detail: 'Optional' },
+    shaderReplace: { state: 'optional', detail: 'Auto' },
+    modsDir: { state: 'optional', detail: 'Optional' },
+  }
+  notice: { text: string; error: boolean; actions?: NoticeAction[] } | undefined
+  logLines: StoredLogLine[] = []
+  logFilter: LogFilter = 'all'
+  autoScroll = true
+  search = ''
+  settingsTab: SettingsTab = 'graphics'
+  untestedOpen = false
+  paletteOpen = false
+  tokensOpen = false
+  colorSaveTimer: number | undefined
+  bindingsState: Bindings | undefined
+  bindingsSource: BindingsPayload['source'] | undefined
+  bindingsLoading = false
+  bindingsError: string | undefined
+  bindingsSaveTimer: number | undefined
+  bindingsRevision = 0
+  bindingsQueue: Promise<void> = Promise.resolve()
+  lastSaveFailure: { error: unknown } | undefined
+  capturedButton: number | null = null
+  capturingBind: { action: string; index: number | null } | null = null
+  lookKeysOpen = false
+  telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
+  shaderStats = new ShaderStats()
+  shaderResult: { interrupted: boolean } | undefined
+  mods: ModList | undefined
+  modsBusy = false
+  modsRequest = 0
+  setupChecks: SetupCheck[] = []
+  setupLoading = false
+  setupBusy: string | null = null
+  setupResults: Record<string, string> = {}
+  saveSources: SaveSource[] | null = null
+  savesExtra: string | null = null
+  saveSourcesRequest = 0
+  saveSourcesNotice: LauncherState['notice']
+}
+
+const state = new LauncherState()
+
+export { state, type CacheEdit, type NoticeAction }

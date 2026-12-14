@@ -1,20 +1,17 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
 import { Script } from 'node:vm'
 import ts from 'typescript'
+import { launcherScript, statements } from './launcher-source.mjs'
 import { pathFields, gameTabPathKeys } from '../src/controls.ts'
 
 // Run delegated handlers and readiness redraws against deferred IPC, without Tauri.
-const main = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
-const names = ['launchProcess', 'saveConfig', 'wireEvents', 'runAction', 'changePath', 'savePath', 'pickPath', 'setUpdateEditingLocked',
+const names = ['launchProcess', 'saveConfig', 'wireEvents', 'handleBindingClick', 'handleBindingChange', 'handleBindingRange', 'runAction', 'changePath', 'savePath', 'pickPath', 'setUpdateEditingLocked',
   'refreshReady', 'pathIndicator', 'renderPathSettingRow', 'replaceContent']
-const handlers = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
-const script = new Script(ts.transpileModule(handlers.map(node => node.getText(main)).join('\n'), {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-}).outputText, { filename: 'main.ts:cache-path' })
+const script = new Script(launcherScript(handlers.map(node => node.getText()).join('\n')), { filename: 'launcher:cache-path' })
 
 function fixture() {
   const events = {}, capture = {}, checks = [], opened = [], saves = []

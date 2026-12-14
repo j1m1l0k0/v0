@@ -1,25 +1,25 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { createContext, Script } from 'node:vm'
 import test from 'node:test'
 import ts from 'typescript'
+import { launcherScript, statements } from './launcher-source.mjs'
 import { segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
 import { vendor } from '../src/runtimePlan.ts'
 
-// Evaluate the real handlers from main.ts without booting Tauri (same pattern as rollback.test.mjs).
-const src = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
+// Evaluate the real launcher handlers without booting Tauri (same pattern as rollback.test.mjs).
 const names = [
   'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu',
   'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderQuickGraphicsInner', 'renderTitleSettingRow', 'refreshSettings',
 ]
-const variables = ['TITLE_CASE', 'hardwarePending']
-const parts = src.statements.filter(node =>
+const variables = ['TITLE_CASE']
+const launcherState = statements.find(node => ts.isClassDeclaration(node) && node.name.text === 'LauncherState')
+const pending = launcherState.members.find(member => member.name.text === 'hardwarePending')
+assert.equal(pending.initializer.kind, ts.SyntaxKind.TrueKeyword)
+const parts = statements.filter(node =>
   (ts.isFunctionDeclaration(node) && names.includes(node.name?.text)) ||
-  (ts.isVariableStatement(node) && variables.includes(node.declarationList.declarations[0].name.getText(src))))
+  (ts.isVariableStatement(node) && variables.includes(node.declarationList.declarations[0].name.getText())))
 assert.equal(parts.length, names.length + variables.length)
-const script = new Script(ts.transpileModule(parts.map(node => node.getText(src)).join('\n'), {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-}).outputText, { filename: 'main.ts:settings' })
+const script = new Script(launcherScript(parts.map(node => node.getText()).join('\n')), { filename: 'launcher:settings' })
 
 function launcher(hardware, saved) {
   const state = {
@@ -29,7 +29,7 @@ function launcher(hardware, saved) {
       ['hdr', { label: 'HDR' }], ['display_mode', { label: 'Display mode' }], ['texture_detail', { label: 'Texture detail' }],
     ]),
     segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
-    vendor, hardware,
+    vendor, hardware, hardwarePending: true,
     flushSettingWrites(message) {
       state.flashes.push(message)
       state.batch = { ...state.pendingSettingWrites }

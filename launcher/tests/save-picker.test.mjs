@@ -1,18 +1,15 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
 import { Script } from 'node:vm'
 import ts from 'typescript'
+import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the launcher handlers with deferred IPC and no native dialogs or file access.
-const main = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
-const names = ['refreshSetup', 'refreshPcChecks', 'refreshSaveSources', 'renderSaves', 'setNotice', 'runAction', 'changePath', 'savePath']
-const handlers = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+const names = ['refreshSetup', 'refreshPcChecks', 'refreshSaveSources', 'renderSaves', 'setNotice', 'runAction', 'runSaveAction', 'changePath', 'savePath']
+const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
-const script = new Script(ts.transpileModule(handlers.map(node => node.getText(main)).join('\n'), {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-}).outputText, { filename: 'main.ts:save-picker' })
+const script = new Script(launcherScript(handlers.map(node => node.getText()).join('\n')), { filename: 'launcher:save-picker' })
 
 const automatic = { dataDir: 'source', label: 'Automatic', slots: 1, chosen: false }
 const chosen = { ...automatic, label: 'Chosen folder', chosen: true }
@@ -20,7 +17,7 @@ const chosen = { ...automatic, label: 'Chosen folder', chosen: true }
 function fixture() {
   const requests = []
   const state = {
-    config: { paths: { dataDir: 'A' }, launch: {} }, tab: 'Setup', requests,
+    config: { paths: { dataDir: 'A' }, launch: {} }, tab: 'Saves', requests,
     setupLoading: false, setupBusy: null, setupResults: {}, saveSources: [automatic],
     savesExtra: null, saveSourcesRequest: 0, saveSourcesNotice: undefined, notice: undefined,
     updateInstalling: false, updateRevision: 0, cacheEdit: undefined, pathStates: { cacheDir: { state: 'ok' } },
@@ -84,11 +81,11 @@ test('a pick during startup reports a miss despite automatic saves, then clears 
   assert.match(s.html, /Chosen folder/)
 })
 
-test('validation finishing on Setup replaces the destination immediately and rejects old buttons', async () => {
+test('validation finishing on Saves replaces the destination immediately and rejects old buttons', async () => {
   const s = fixture()
   s.tab = 'Settings'
   const change = s.changePath('dataDir', 'B')
-  s.tab = 'Setup'
+  s.tab = 'Saves'
   assert.match(s.html, /data-destination="A"/)
   const stale = s.refreshSaveSources()
   const [validation, oldScan] = s.requests

@@ -1,0 +1,79 @@
+import { backendText } from './backend-text'
+import { icons } from './controls'
+import { t } from './i18n'
+import { el, tx } from './render'
+import { state, type NoticeAction } from './state'
+import { esc } from './ui'
+
+const copyFeedback = new WeakMap<HTMLButtonElement, { html: string; timer: number }>()
+
+function setNotice(text?: unknown, error = false, actions?: NoticeAction[]): void {
+  const primary = actions?.[0]?.action
+  const recovery = primary === 'notice-open-runtimes' || primary === 'notice-pick-game' ||
+    (primary === 'open-logs' && actions?.[0]?.primary)
+  // Keep a repeated status from replacing a focused button or scrolling again.
+  if (recovery && state.notice?.actions?.[0]?.action === primary && state.notice.text === text) return
+  state.notice = text === undefined || text === '' ? undefined : { text: String(text), error, actions }
+  renderNotice()
+  if (recovery) el('notice')?.scrollIntoView({ block: 'nearest' })
+}
+
+function renderNotice(): void {
+  const host = el('notice')
+  if (!host) return
+  if (!state.notice) {
+    host.hidden = true
+    return
+  }
+  host.hidden = false
+  host.classList.toggle('error', state.notice.error)
+  const actionsHtml = state.notice.actions?.length
+    ? `<div class="notice-actions">${state.notice.actions
+        .map(a => `<button type="button" class="btn sm${a.primary ? ' primary' : ''}" data-action="${esc(a.action)}"><span>${tx(a.label)}</span></button>`)
+        .join('')}</div>`
+    : ''
+  host.innerHTML = `<div class="notice-body"><span>${esc(backendText(state.notice.text))}</span>${actionsHtml}</div>
+    <button type="button" class="notice-close" data-action="dismiss-notice" aria-label="${tx('Dismiss notice')}">${icons.close}</button>`
+}
+
+function flashSaved(label: string): void {
+  state.saveFlashText = label
+  window.clearTimeout(state.saveFlashTimer)
+  updateSyncPill()
+  state.saveFlashTimer = window.setTimeout(() => {
+    state.saveFlashText = ''
+    updateSyncPill()
+  }, 2400)
+}
+
+function updateSyncPill(): void {
+  const pill = el('settings-sync-pill')
+  if (!pill) return
+  if (state.savingCount > 0) {
+    pill.classList.add('is-busy')
+    pill.innerHTML = `<span class="dot live"></span><span>${tx('Saving…')}</span>`
+  } else if (state.saveFlashText) {
+    pill.classList.remove('is-busy')
+    pill.innerHTML = `<span class="dot ok"></span><span>${esc(state.saveFlashText)}</span>`
+  } else {
+    pill.classList.remove('is-busy')
+    pill.innerHTML = `<span class="dot ok"></span><span>${tx('Auto-saved')}</span>`
+  }
+  pill.classList.toggle('is-flash', state.savingCount === 0 && !!state.saveFlashText)
+  pill.title = t('Changes save automatically')
+}
+
+// A second click while "Copied" is showing must restore the original label, not "Copied".
+function flashCopied(button: HTMLButtonElement, ms: number): void {
+  const active = copyFeedback.get(button)
+  if (active) window.clearTimeout(active.timer)
+  const html = active?.html ?? button.innerHTML
+  button.innerHTML = `${icons.check}<span>${tx('Copied')}</span>`
+  const timer = window.setTimeout(() => {
+    button.innerHTML = html
+    copyFeedback.delete(button)
+  }, ms)
+  copyFeedback.set(button, { html, timer })
+}
+
+export { flashCopied, flashSaved, renderNotice, setNotice, updateSyncPill }

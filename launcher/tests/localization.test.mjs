@@ -4,6 +4,7 @@ import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
+import { launcherScript, modules, statements } from './launcher-source.mjs'
 import {
   launchFields, dualsenseFields, advancedEngineFields, graphicsTabFields, friendlyDescriptions, allowsNative, renderDimensions, segmentedTitleControls,
   advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, autoPadLayoutControl, pathsReady,
@@ -86,10 +87,9 @@ test('PlayStation input uses one localized select and preserves effects while SD
   const field = key => launchFields.find(f => f.key === key)
   assert.equal(field(input).control, 'select')
   assert.deepEqual(field(input).choices.map(([id]) => id), ['auto', 'native', 'sdl'])
-  const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
   const names = ['renderLaunchFieldRow', 'getFieldDimState', 'launchChoiceLabel', 'isLaunchModified',
     'handleLaunchInput', 'setLaunchOptionValue']
-  const functions = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   const prefs = { dsTriggers: true, dsTriggerStrength: 'weak', dsLightbar: 'amber', dsHaptics: false }
   const config = { launch: { dsInput: 'auto', ...prefs } }
   const sdl = { id: 'sdl', missing: [], mismatched: [] }
@@ -101,9 +101,7 @@ test('PlayStation input uses one localized select and preserves effects while SD
     packages: [sdl], runtimesChecked: true, refreshSettingsViewPreservingFocus() {},
     saveConfig: async text => { notice = text },
   }
-  runInNewContext(ts.transpileModule(functions.map(node => node.getText()).join('\n'), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-  }).outputText, state)
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
   const render = key => state.renderLaunchFieldRow(field(key))
   for (const code of ['en', ...languages]) {
     await setLanguage(code, null)
@@ -152,15 +150,12 @@ test('Graphics groups the F9 size with its switch and translates both the label 
 })
 
 test('the Play page keeps preparation results and cancellation available while the data folder needs setup', () => {
-  const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
-  const render = main.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'renderPlay')
+  const render = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'renderPlay')
   const state = {
     tx: esc, icons: {}, renderFactsBarInner: () => '', renderFirstRunSetup: () => 'SETUP',
     renderQuickGraphicsInner: () => 'QUICK',
   }
-  runInNewContext(ts.transpileModule(render.getText(), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-  }).outputText, state)
+  runInNewContext(launcherScript(render.getText()), state)
   const ok = { state: 'ok' }
   for (const dataDir of [{ state: 'missing' }, ok]) {
     const paths = { gameDir: ok, larpExe: ok, cacheDir: ok, dataDir }
@@ -176,15 +171,12 @@ test('the Play page keeps preparation results and cancellation available while t
 })
 
 test('the Prepare drawer localizes memory limits separately from progress and clears them between runs', async () => {
-  const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
   const names = ['resetLiveMetrics', 'ingestLogMetrics', 'updateShaderDrawer']
-  const functions = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   const notice = {}, progress = {}, percent = {}
   const elements = { 'shader-drawer': {}, 'shader-compile-limit': notice, 'shader-msg': progress, 'shader-pct': percent }
   const state = { process: { active: true, kind: 'shaders' }, ShaderStats, el: id => elements[id], t, getLanguage }
-  runInNewContext(ts.transpileModule(functions.map(fn => fn.getText(main)).join('\n'), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-  }).outputText, state)
+  runInNewContext(launcherScript(functions.map(fn => fn.getText()).join('\n')), state)
   state.resetLiveMetrics('shaders')
   const log = text => state.ingestLogMetrics({ source: 'stdout', text })
   log('PROGRESS 2/5')
@@ -263,14 +255,12 @@ test('DLSS choices preserve model letters, precision and sparsity in every langu
 // Run just the launcher's formatter with an identity translator. This gives us
 // the exact catalog keys used in save notices and search, including numeric
 // prefixes such as "1 level down", without booting the launcher.
-function titleChoiceLabels(main, settings) {
-  const declarations = main.statements.filter(node =>
+function titleChoiceLabels(settings) {
+  const declarations = statements.filter(node =>
     (ts.isVariableStatement(node) && node.declarationList.declarations.some(d => d.name.getText() === 'TITLE_CASE')) ||
     (ts.isFunctionDeclaration(node) && node.name?.text === 'formatChoiceLabel'))
   const source = declarations.map(node => node.getText()).join('\n') + '\nformatChoiceLabel'
-  const format = runInNewContext(ts.transpileModule(source, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-  }).outputText, { t: text => text })
+  const format = runInNewContext(launcherScript(source), { t: text => text })
   return [...settings.matchAll(/\bc\(\s*"([^"]+)",/g)].map(([, value]) => format(value))
 }
 
@@ -289,9 +279,8 @@ function requiredMessages() {
     }
   }
   const settings = read('../../crates/larp-game/src/settings.rs')
-  for (const file of ['main', 'controls', 'ui', 'palette', 'backend-text', 'mods', 'shaderStats']) {
-    const root = ts.createSourceFile(file + '.ts', read('../src/' + file + '.ts'), ts.ScriptTarget.Latest, true)
-    if (file === 'main') for (const label of titleChoiceLabels(root, settings)) required.add(label)
+  for (const label of titleChoiceLabels(settings)) required.add(label)
+  for (const root of modules) {
     function scan(node) {
       if (ts.isStringLiteralLike(node)) {
         const p = node.parent
@@ -308,7 +297,7 @@ function requiredMessages() {
             ['TITLE_CASE', 'friendlyDescriptions'].includes(prop.parent.parent.name?.getText()))
         const pathError = ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken &&
           p.right === node && ts.isPropertyAccessExpression(p.left) && p.left.name.text === 'reason'
-        if (call || field || pathError || (file === 'backend-text' && ts.isArrayLiteralExpression(p))) required.add(node.text)
+        if (call || field || pathError || (root.fileName === 'backend-text.ts' && ts.isArrayLiteralExpression(p))) required.add(node.text)
       }
       ts.forEachChild(node, scan)
     }
@@ -348,12 +337,11 @@ function requiredMessages() {
 }
 
 test('startup recovery renders localized notices and opens only the relevant destination', async () => {
-  const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
   const names = [
-    'refineFailureNotice', 'setNotice', 'renderNotice', 'runAction', 'selectTab', 'refreshRuntimes',
-    'pickPath', 'wireEvents', 'createLogRowElement', 'formatPlainLog',
+    'refineFailureNotice', 'setNotice', 'renderNotice', 'runAction', 'normalizeTab', 'selectTab', 'refreshRuntimes',
+    'pickPath', 'wireEvents', 'handleBindingClick', 'handleBindingChange', 'handleBindingRange', 'createLogRowElement', 'formatPlainLog',
   ]
-  const functions = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   const calls = []
   const canvas = { scrollTop: 800 }
   let reveals = 0
@@ -369,7 +357,7 @@ test('startup recovery renders localized notices and opens only the relevant des
     }
   }
   const state = {
-    Element, capturedButton: null, drawSettingsTabContent() {}, settingsTab: "keybinds", refreshSetup() {},
+    Element, capturedButton: null, drawSettingsTabContent() {}, settingsTab: "keybinds", refreshPcChecks() {},
     app: { addEventListener(type, handler) { handlers[type] = handler } },
     document: {
       addEventListener(type, handler) { capture[type] = handler },
@@ -398,9 +386,7 @@ test('startup recovery renders localized notices and opens only the relevant des
     },
     async changePath(key, path) { calls.push([key, path]) },
   }
-  runInNewContext(ts.transpileModule(functions.map(node => node.getText()).join('\n'), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-  }).outputText, state)
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
   const show = startupError => {
     const { text, actions } = state.refineFailureNotice({ startupError, message: 'original diagnostic' })
     state.setNotice(text, true, actions)
@@ -487,8 +473,8 @@ test('startup recovery renders localized notices and opens only the relevant des
       assert.equal(state.capturingBind, null)
       assert.equal(state.notice, before)
       if (failure === 'agility') {
-        assert.equal(state.tab, 'Runtimes')
-        assert.deepEqual(calls.splice(0), ['runtime_status', 'tab-Runtimes', 'package-agility'])
+        assert.equal(state.tab, 'System')
+        assert.deepEqual(calls.splice(0), ['runtime_status', 'tab-System', 'package-agility'])
       } else {
         assert.deepEqual(calls.splice(0), ['picker'])
       }
@@ -506,7 +492,7 @@ test('startup recovery renders localized notices and opens only the relevant des
     await handlers.click(event)
     capture.mousedown({ target: new Element(), button: 0, preventDefault: () => assert.fail('hidden capture') })
     assert.equal(state.capturingBind, null)
-    assert.deepEqual(calls.splice(0), action === 'notice-open-setup' ? ['tab-Setup'] : [])
+    assert.deepEqual(calls.splice(0), action === 'notice-open-setup' ? ['runtime_status', 'tab-System'] : [])
   }
   state.selection = 'F:/supported'
   await state.runAction(show('gameBuild'))
@@ -523,15 +509,12 @@ test('startup recovery renders localized notices and opens only the relevant des
 })
 
 test('GPU removal preserves the verified reason and reserves memory advice for VRAM', async () => {
-  const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
-  const refine = main.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'refineFailureNotice')
+  const refine = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'refineFailureNotice')
   const state = {
     t, launchFields, config: { launch: { gpuCrashDiagnostics: false, console: 'series-x' } },
     setupChecks: [{ title: 'Pagefile', fix: true }], isBulkSetupFix: () => true, settingValue: () => 'default',
   }
-  runInNewContext(ts.transpileModule(refine.getText(), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-  }).outputText, state)
+  runInNewContext(launcherScript(refine.getText()), state)
   const notice = (message, kind = 'play') => state.refineFailureNotice({ kind, message, startupError: null })
   const prefix = 'GPU failure (0x887A0005). '
   const hung = 'DXGI_ERROR_DEVICE_HUNG (0x887A0006)'
@@ -563,17 +546,14 @@ test('GPU removal preserves the verified reason and reserves memory advice for V
 })
 
 test('save import results and option changes render localized, escaped labels', async () => {
-  const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
-  const functions = main.statements.filter(node => ts.isFunctionDeclaration(node) &&
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) &&
     ['renderSaves', 'setLaunchOptionValue', 'launchChoiceLabel'].includes(node.name?.text))
   const source = functions.map(node => node.getText()).join('\n') + '\n;({ renderSaves, setLaunchOptionValue })'
   const path = 'F:/Old & new'
   const setupResults = {}
   const config = { paths: { dataDir: 'F:/Current' }, launch: {} }
   let notice
-  const { renderSaves, setLaunchOptionValue } = runInNewContext(ts.transpileModule(source, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-  }).outputText, {
+  const { renderSaves, setLaunchOptionValue } = runInNewContext(launcherScript(source), {
     config, launchFields, getLanguage, t, esc, backendText, tx: (...args) => esc(t(...args)),
     icons: {}, saveSources: [{ label: 'Backup', dataDir: path, slots: 1 }], setupResults, setupBusy: false,
     saveConfig: async text => { notice = text }, refreshSettingsViewPreservingFocus() {},
@@ -616,8 +596,7 @@ test('trigger hints keep the correct pressure shortcuts in every language', asyn
 })
 
 test('on-foot layout is a single localized switch reflecting the saved preference', async () => {
-  const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
-  const functions = main.statements.filter(node =>
+  const functions = statements.filter(node =>
     ts.isFunctionDeclaration(node) && ['renderBindingSwitch', 'renderKeybindsTab'].includes(node.name?.text))
   const state = {
     bindingsLoading: false, bindingsSource: undefined, bindingsState: { keys: {}, aimSensitivity: 0.0015, sensitivity: 0.135 },
@@ -625,9 +604,7 @@ test('on-foot layout is a single localized switch reflecting the saved preferenc
     promptStyleOptions, autoCenterOptions, sprintModeOptions, icons: {}, dualsenseFields: [], renderFieldByKey: () => '',
     t, tx: (...args) => esc(t(...args)), esc, renderSwitch, renderChoices,
   }
-  runInNewContext(ts.transpileModule(functions.map(node => node.getText()).join('\n'), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-  }).outputText, state)
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
   for (const code of ['en', ...languages]) {
     await setLanguage(code, null)
     for (const enabled of [false, true]) {
@@ -720,8 +697,8 @@ test('Play: repeated zero reads have a distinct localized archive hint', async (
 test('Bindings: saving a stale edit explains how to recover in each language', async () => {
   const conflict = 'Bindings changed on disk. Your edit was not saved. Reload and try again.'
   assert.ok(read('../src-tauri/src/bindings.rs').includes('"bindings-changed"'))
-  assert.ok(read('../src/main.ts').includes("error === 'bindings-changed'"))
-  assert.ok(read('../src/main.ts').includes(conflict))
+  assert.ok(modules.some(file => file.text.includes("error === 'bindings-changed'")))
+  assert.ok(modules.some(file => file.text.includes(conflict)))
   for (const code of languages) {
     await setLanguage(code, null)
     assert.notEqual(backendText(conflict), conflict, code)
@@ -770,11 +747,8 @@ test('Updater: a failed download is not shown as a download in progress', async 
 })
 
 test('key capture distinguishes numpad digits and respects layout letters', () => {
-  const file = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
-  const capture = file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'domKeyToToken')
-  const token = runInNewContext(ts.transpileModule(capture.getText(file) + '\ndomKeyToToken', {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-  }).outputText)
+  const capture = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'domKeyToToken')
+  const token = runInNewContext(launcherScript(capture.getText() + '\ndomKeyToToken'))
   for (const [code, key, expected] of [
     ['Numpad8', '8', 'Num8'], ['Numpad2', '2', 'Num2'], ['Numpad8', 'ArrowUp', 'Num8'],
     ['Digit8', '8', '8'], ['Digit2', 'é', '2'], ['KeyQ', 'a', 'A'], ['KeyA', 'Q', 'Q'],
