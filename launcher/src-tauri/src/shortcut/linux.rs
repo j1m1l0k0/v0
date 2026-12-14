@@ -62,9 +62,105 @@ pub(super) fn write(path: &Path, exe: &Path, _: Entry) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn remove(
+    path: &Path,
+    exe: &Path,
+    original: &same_file::Handle,
+    before_delete: impl FnOnce(),
+) -> Result<()> {
+    use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, openat, renameat_with, statat, unlinkat};
+    use std::{fs::File, io::Read, os::unix::fs::MetadataExt};
+
+    // Linux cannot unlink an open descriptor. Move the entry out of the
+    // shared desktop namespace and operate relative to a private directory
+    // handle. Neither move may clobber another writer's file.
+    let parent = path.parent().context("Missing desktop folder")?;
+    let desktop = File::open(parent)?;
+    let dir = tempfile::Builder::new()
+        .prefix(".vodka-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)?;
+    let private = File::open(dir.path())?;
+    renameat_with(&desktop, NAME, &private, NAME, RenameFlags::NOREPLACE)
+        .context("Cannot safely move the shortcut for verification. The desktop folder must support no-overwrite renames.")?;
+    // No recursive cleanup after the move, even if recovery fails.
+    let dir = dir.keep();
+    let result = (|| -> Result<()> {
+        let file = openat(
+            &private,
+            NAME,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let pinned = same_file::Handle::from_file(file.into())?;
+        let meta = pinned.as_file().metadata()?;
+        ensure!(
+            &pinned == original && meta.is_file(),
+            "The desktop shortcut changed."
+        );
+        let expected = desktop_entry(exe)?;
+        let mut data = Vec::new();
+        pinned
+            .as_file()
+            .take(expected.len() as u64 + 1)
+            .read_to_end(&mut data)?;
+        ensure!(data == expected.as_bytes(), "The desktop shortcut changed.");
+        before_delete();
+        let current = statat(&private, NAME, AtFlags::SYMLINK_NOFOLLOW)?;
+        ensure!(
+            current.st_dev == meta.dev() && current.st_ino == meta.ino(),
+            "The desktop shortcut changed."
+        );
+        unlinkat(&private, NAME, AtFlags::empty())?;
+        Ok(())
+    })();
+    if result.is_err() {
+        renameat_with(&private, NAME, &desktop, NAME, RenameFlags::NOREPLACE).with_context(
+            || {
+                format!(
+                    "The desktop changed. The displaced file was kept at {}.",
+                    dir.join(NAME).display()
+                )
+            },
+        )?;
+    }
+    let _ = fs::remove_dir(dir);
+    result.context("The desktop shortcut could not be removed. The file was kept.")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_collision_during_recovery_keeps_both_replacements() {
+        let desktop = tempfile::tempdir().unwrap();
+        let exe = desktop.path().join("launcher");
+        let path = desktop.path().join(NAME);
+        write(&path, &exe, Entry::QuickPlay).unwrap();
+        let original = same_file::Handle::from_path(&path).unwrap();
+        let mut displaced = None;
+        let error = remove(&path, &exe, &original, || {
+            let dir = fs::read_dir(desktop.path())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let moved = dir.join(NAME);
+            fs::write(&path, b"desktop").unwrap();
+            fs::write(dir.join("incoming"), b"displaced").unwrap();
+            fs::rename(dir.join("incoming"), &moved).unwrap();
+            displaced = Some(moved);
+        })
+        .unwrap_err();
+        let displaced = displaced.unwrap();
+        assert!(error.to_string().contains(displaced.to_str().unwrap()));
+        assert_eq!(fs::read(displaced).unwrap(), b"displaced");
+        assert_eq!(fs::read(path).unwrap(), b"desktop");
+    }
 
     #[test]
     fn escapes_desktop_fields_without_a_shell() {

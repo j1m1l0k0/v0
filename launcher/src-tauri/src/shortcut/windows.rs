@@ -1,20 +1,35 @@
-use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::Path};
+use std::{
+    ffi::OsString,
+    fs::File,
+    io::Read,
+    os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
+    path::Path,
+};
 
 use super::{ARG, Entry};
+#[cfg(test)]
+use ::windows::Win32::System::Com::STGM_READ;
 use ::windows::{
     Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+            FILE_SHARE_READ, FileDispositionInfo, SetFileInformationByHandle,
+        },
         System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-            CoUninitialize, IPersistFile, STGM_READ,
+            CoUninitialize, IPersistFile, IPersistStream,
         },
         UI::{
-            Shell::{IShellLinkDataList, IShellLinkW, SLDF_RUNAS_USER, ShellLink},
+            Shell::{
+                IShellLinkDataList, IShellLinkW, SHCreateMemStream, SLDF_RUNAS_USER, ShellLink,
+            },
             WindowsAndMessaging::SW_SHOWNORMAL,
         },
     },
     core::{HSTRING, Interface},
 };
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 
 pub(super) const NAME: &str = "VODKA.lnk";
 pub(super) const ALTERNATE: Option<&str> = Some("VODKA (quick play).lnk");
@@ -42,13 +57,26 @@ fn string(buf: &[u16]) -> OsString {
 }
 
 pub(super) fn inspect(path: &Path, exe: &Path) -> Result<Option<Entry>> {
-    with_link(|link, file| {
+    inspect_file(&File::open(path)?, exe)
+}
+
+fn inspect_file(file: &File, exe: &Path) -> Result<Option<Entry>> {
+    // Parse the exact handle we will mark for deletion. Never reopen the
+    // desktop name through COM, and bound reads of unrelated desktop files.
+    const LIMIT: u64 = 1024 * 1024;
+    let mut data = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut data)?;
+    if data.is_empty() || data.len() as u64 > LIMIT {
+        return Ok(None);
+    }
+    with_link(|link, _| {
         let mut target = [0; 32768];
         let mut args = [0; 256];
         let mut description = [0; 256];
         // SAFETY: the buffers live through each call. Do not resolve or execute the target.
         unsafe {
-            if file.Load(&HSTRING::from(path), STGM_READ).is_err() {
+            let stream = SHCreateMemStream(Some(&data)).context("Reading the desktop shortcut")?;
+            if link.cast::<IPersistStream>()?.Load(&stream).is_err() {
                 return Ok(None);
             }
             link.GetPath(&mut target, std::ptr::null_mut(), 0)?;
@@ -83,6 +111,41 @@ pub(super) fn inspect(path: &Path, exe: &Path) -> Result<Option<Entry>> {
                 .then_some(Entry::QuickPlay))
         }
     })
+}
+
+pub(super) fn remove(
+    path: &Path,
+    exe: &Path,
+    original: &same_file::Handle,
+    before_delete: impl FnOnce(),
+) -> Result<()> {
+    // Pin the actual entry against writes and renames. A replacement never
+    // needs moving back, even when it has read-only attributes or hard links.
+    let file = File::options()
+        .access_mode((DELETE | FILE_GENERIC_READ).0)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .context("Opening the desktop shortcut for removal")?;
+    let pinned = same_file::Handle::from_file(file)?;
+    ensure!(
+        &pinned == original
+            && pinned.as_file().metadata()?.is_file()
+            && inspect_file(pinned.as_file(), exe)? == Some(Entry::QuickPlay),
+        "The desktop shortcut changed. The file was kept."
+    );
+    before_delete();
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the handle and disposition remain valid through this call.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(pinned.as_file().as_raw_handle()),
+            FileDispositionInfo,
+            std::ptr::from_ref(&disposition).cast(),
+            std::mem::size_of_val(&disposition) as u32,
+        )
+    }
+    .context("Removing the desktop shortcut")
 }
 
 pub(super) fn write(path: &Path, exe: &Path, entry: Entry) -> Result<()> {
