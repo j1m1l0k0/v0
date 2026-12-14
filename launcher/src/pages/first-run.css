@@ -78,6 +78,10 @@ html[dir="rtl"] .guided-setup .setup-step.done .step-copy small {
 }
 .runner-setup .runtime-actions { flex-wrap: wrap; }
 .runner-setup .path-input-group { min-width: 0; }
-.runner-setup [role="alert"] { color: var(--danger); white-space: pre-wrap; }
+.runner-setup .bad { color: var(--danger); white-space: pre-wrap; }
 .runner-setup .setting-row { padding-block: 6px; }
 .runner-pins { padding-block: 12px; }
+
+.runner-setup #runner-result:empty { margin-block: -5px; }
+.import-review { margin: auto; max-width: 540px; padding: 32px; overflow-wrap: anywhere; }
+.import-review p { margin-block: 14px; }

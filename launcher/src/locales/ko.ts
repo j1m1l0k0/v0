@@ -1,6 +1,16 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Apply FSR preset": "Apply FSR preset",
+  "Check setup again after changing the runner or paths.": "Check setup again after changing the runner or paths.",
+  "Check the runner in System before playing.": "Check the runner in System before playing.",
+  "Downloading and installing shader compiler…": "Downloading and installing shader compiler…",
+  "Fix the runner setup and check again before playing.": "Fix the runner setup and check again before playing.",
+  "Read the Windows SDK license": "Read the Windows SDK license",
+  "Review previous settings": "Review previous settings",
+  "Review the previous settings before saving or playing.": "Review the previous settings before saving or playing.",
+  "This skips the import and keeps the original file. Cancel to decide later.": "This skips the import and keeps the original file. Cancel to decide later.",
+  "Unchanged by preset · {0}": "Unchanged by preset · {0}",
   "PC checks needing attention · {0} · Runtimes pending · {1}": "확인이 필요한 PC 점검 항목 · {0}개 · 대기 중인 런타임 · {1}개",
   "View crash details": "비정상 종료 세부 정보 보기",
   "Translating shaders": "셰이더 번역 중",
@@ -63,7 +73,6 @@ export default {
   "Proton folder": "Proton 폴더",
   "Proton prefix": "Proton 프리픽스",
   "RAM {0}, swap {1}, free cache space {2}": "RAM {0}, 스왑 {1}, 캐시 여유 공간 {2}",
-  "Restart to review the previous settings before saving or playing.": "저장하거나 게임을 시작하기 전에 런처를 다시 시작해 이전 설정을 검토하세요.",
   "Review the Microsoft Windows SDK license before continuing.": "계속하기 전에 Microsoft Windows SDK 라이선스를 검토하세요.",
   "Runner": "호환성 계층",
   "Runner paths": "호환성 계층 경로",
@@ -76,7 +85,6 @@ export default {
   "The game ran out of memory. Close heavy apps and check available RAM and swap in System.": "게임에 필요한 메모리가 부족합니다. 메모리를 많이 사용하는 앱을 닫고 시스템에서 사용 가능한 RAM과 스왑 공간을 확인하세요.",
   "The game ran out of virtual memory (os error 1455). Close heavy apps and check RAM and swap in System.": "게임에 필요한 가상 메모리가 부족합니다(운영 체제 오류 1455). 메모리를 많이 사용하는 앱을 닫고 시스템에서 RAM과 스왑 공간을 확인하세요.",
   "The shader-replace folder has no VODKA shader files. Extract shader-replace again from the complete release archive.": "shader-replace 폴더에 VODKA 셰이더 파일이 없습니다. 전체 릴리스 압축 파일에서 shader-replace 폴더를 다시 풀어 주세요.",
-  "This skips the import and keeps the original file. Cancel to review it on the next start.": "가져오기를 건너뛰고 원본 파일을 유지합니다. 다음 시작 시 검토하려면 취소하세요.",
   "Turn on HDR in your display settings first.": "먼저 디스플레이 설정에서 HDR을 켜세요.",
   "Use bundled core": "포함된 코어 사용",
   "Use defaults": "기본값 사용",

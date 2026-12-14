@@ -7,7 +7,7 @@ import { bindingDefaults } from './bindings'
 
 export type Section = { id: SettingsTab; label: string; keys: string[] }
 
-export function settingsSections(definitions: Iterable<Definition>): Section[] {
+export function settingsSections(definitions: Iterable<Definition>, overrides: readonly string[] = []): Section[] {
   const sections: Record<SettingsTab, string[]> = {
     graphics: graphicsTabFields,
     upscaling: upscalingTabFields,
@@ -15,7 +15,7 @@ export function settingsSections(definitions: Iterable<Definition>): Section[] {
     effects: postfxFields,
     keybinds: [...Object.keys(bindingDefaults), ...keybindGroups.flatMap(group => group.actions.map(action => action.key))],
     controller: dualsenseFields,
-    game: ['language', 'uiScale', 'theme', 'palette', 'version', 'rememberWindowState', 'desktopShortcut', ...gameTabLaunchFields],
+    game: ['language', 'uiScale', 'theme', 'palette', 'version', 'rememberWindowState', 'desktopShortcut', ...overrides.map(id => 'runner-' + id), ...gameTabLaunchFields],
     folders: [...gameTabPathKeys, 'importSaves', 'driverProfile'],
     advanced: [...advancedEngineFields, ...advancedOverrideFields, 'shaderReplace'],
     experimental: [...definitions].filter(def => def.advanced).map(def => def.key),

@@ -1,4 +1,4 @@
-import { renderRunnerSetup } from '../runner-settings'
+import { renderRunnerSetup, setupReport } from '../runner-settings'
 import { backendText } from '../backend-text'
 import { icons } from '../controls'
 import { setNotice } from '../feedback'
@@ -323,18 +323,23 @@ async function refreshPcChecks(): Promise<void> {
   state.setupLoading = true
   if (state.tab === 'System') views.renderPane()
   try {
+    const revision = state.setupRevision
     const snapshot = JSON.stringify(state.config)
     const checks = await invoke<SetupCheck[]>('pc_checks', {
       config: state.config,
       console: state.config.launch.console,
       texture: settingValue('texture_detail'),
     })
-    if (snapshot === JSON.stringify(state.config)) state.setupChecks = checks
+    if (snapshot === JSON.stringify(state.config) && revision === state.setupRevision) {
+      state.setupChecks = checks
+      if (state.config.linux) setupReport.current = undefined
+    }
   } catch (error) {
     setNotice(error, true)
   } finally {
     state.setupLoading = false
     if (state.tab === 'System') views.renderPane()
+    else if (state.boot?.platform?.runnerChoices.length) views.updateChrome()
     updateSetupBadge()
   }
 }
@@ -443,8 +448,9 @@ function renderSetupRow(check: SetupCheck): string {
 
 function renderSetup(): string {
   const fixable = state.setupChecks.filter(isBulkSetupFix)
-  const passed = state.setupChecks.filter(check => check.status === 'ok')
-  const remaining = ['bad', 'warn', 'info'].flatMap(status => state.setupChecks.filter(check => check.status === status))
+  const recommendations = state.setupChecks.filter(check => check.id !== 'setup' || !state.boot?.platform?.runnerChoices.length)
+  const passed = recommendations.filter(check => check.status === 'ok')
+  const remaining = ['bad', 'warn', 'info'].flatMap(status => recommendations.filter(check => check.status === status))
   return `
     <div class="runtimes-stack system-page">
       ${renderHardware()}

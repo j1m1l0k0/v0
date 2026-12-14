@@ -17,11 +17,20 @@ const profiles = [
   { id: 'quality', label: 'Quality', console: 'series-x', mode: 'native', texture: 'full', draw: '125%', density: '100%', blur: 'default' },
 ]
 
+function presetOverrides(): [string, string][] {
+  const pins = state.config.linux?.pins
+  if (!pins) return []
+  return (['upscaler', 'upscaler_mode', 'frame_generation'] as const)
+    .flatMap(key => pins[key] ? [[key, pins[key]]] : [])
+}
+
 function upscalingPreset(nvidia: boolean, mode: string): GraphicsPreset {
   const provider = nvidia ? 'dlss' : 'fsr'
   const settings: Values = {
     upscaler: provider, upscaler_mode: mode, frame_generator: provider, frame_generation: '2x',
   }
+  // Compute the writable subset once. Matching, preview and apply must agree.
+  for (const [key] of presetOverrides()) delete settings[key]
   if (nvidia) settings.reflex = 'on'
   return { launch: nvidia ? { useMfgUnlocker: true } : {}, settings }
 }
@@ -38,8 +47,9 @@ function graphicsPresets() {
     const mode = profile.mode === 'native' && !nvidia ? t('Native') : formatChoiceLabel(profile.mode)
     const description = [
       profile.console === 'series-s' ? 'Series S' : 'Series X',
-      t('{0} {1} + {0} FG 2×', nvidia ? 'DLSS' : 'FSR', mode),
-      ...(nvidia ? [t('Reflex and MFG-Unlocker on')] : []),
+      ...(presetOverrides().length
+        ? [upscalingPresetLabel(nvidia, profile.mode)]
+        : [t('{0} {1} + {0} FG 2×', nvidia ? 'DLSS' : 'FSR', mode), ...(nvidia ? [t('Reflex and MFG-Unlocker on')] : [])]),
       t('Textures {0}', formatChoiceLabel(profile.texture)),
       t('Draw distance {0}', profile.draw), t('Crowds and traffic {0}', profile.density),
       t('Motion blur and depth of field {0}', formatChoiceLabel(profile.blur)),
@@ -73,7 +83,6 @@ function applyPreset({ launch, settings }: GraphicsPreset, label: string): void 
     void saveConfig().catch(() => undefined) // saveConfig reports the error.
   }
   for (const [key, value] of Object.entries(settings)) {
-    if (state.config.linux && Object.hasOwn(state.config.linux.pins, key)) continue
     state.pendingSettingWrites[key] = value
     if (value === 'default') delete state.values[key]
     else state.values[key] = value
@@ -84,13 +93,24 @@ function applyPreset({ launch, settings }: GraphicsPreset, label: string): void 
 function applyGraphicsPreset(id: string): void {
   const preset = graphicsPresets().find(item => item.id === id)
   if (!preset || state.hardwarePending) return
-  applyPreset(preset, t(preset.label))
+  applyPreset(preset, presetOverrides().length ? preset.description : t(preset.label))
   snapshot = graphicsSnapshot()
   try { localStorage.setItem(snapshotKey, snapshot) } catch { /* session only */ }
   views.refreshSettingsViewPreservingFocus()
 }
 
-function upscalingPresetLabel(nvidia: boolean): string {
+function upscalingPresetLabel(nvidia: boolean, mode = 'quality'): string {
+  const overrides = presetOverrides()
+  if (overrides.length) {
+    const { settings } = upscalingPreset(nvidia, mode)
+    const applied = ['upscaler', 'upscaler_mode', 'frame_generator', 'frame_generation']
+      .filter(key => key in settings)
+      .map(key => t('{0}: {1}', t(state.definitions.get(key)?.label ?? key), formatChoiceLabel(settings[key])))
+    if (nvidia) applied.push(t('Reflex and MFG-Unlocker on'))
+    const excluded = overrides.map(([key, value]) =>
+      t('{0}: {1}', t(state.definitions.get(key)?.label ?? key), formatChoiceLabel(value)))
+    return [...applied, t('Unchanged by preset · {0}', excluded.join(', '))].join(' · ')
+  }
   return nvidia ? t('DLSS Quality + DLSS FG 2× + Reflex + MFG-Unlocker') : t('FSR Quality + FSR FG 2×')
 }
 
@@ -102,4 +122,4 @@ function applyBestPreset(): void {
   views.refreshSettingsViewPreservingFocus()
 }
 
-export { applyBestPreset, applyGraphicsPreset, graphicsPresets, matchesPreset, upscalingPresetLabel }
+export { applyBestPreset, applyGraphicsPreset, graphicsPresets, matchesPreset, presetOverrides, upscalingPresetLabel }

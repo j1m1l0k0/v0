@@ -1,3 +1,4 @@
+import { pinKeys, type Pin } from '../../runner-settings'
 import { flashSaved } from '../../feedback'
 import { t } from '../../i18n'
 import { applyThemeToDocument, buildThemeForPreset, detectActivePreset, hasCustomTokenOverrides } from '../../palette'
@@ -16,6 +17,9 @@ export function changedSettings(sections: Section[]): Set<string> {
     for (const key of section.keys) {
       if (section.id === 'keybinds') {
         if (state.bindingsState && bindingChanged(state.bindingsState, key)) changed.add(key)
+      } else if (key.startsWith('runner-') && state.config.linux) {
+        const id = key.slice(7) as Pin
+        if (state.config.linux.pins[id] !== state.boot.platform.defaultPins?.[id]) changed.add(key)
       } else if (key === 'theme') {
         if (detectActivePreset(state.config.theme) !== 'ember' || hasCustomTokenOverrides(state.config.theme)) changed.add(key)
       } else if (key === 'language') {
@@ -62,7 +66,7 @@ function confirmSection(label: string): Promise<boolean> {
 }
 
 export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
-  const sections = settingsSections(state.definitions.values())
+  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [])
   const section = sections.find(item => item.id === state.settingsTab)!
   if (state.search.trim() || state.changedOnly || !await confirmSection(section.label)) return
   if (state.updateInstalling || state.tab !== 'Settings' || state.settingsTab !== section.id) return
@@ -72,7 +76,9 @@ export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
     return
   }
   const changed = changedSettings(sections)
-  const keys = section.keys.filter(key => changed.has(key))
+  const keys = section.keys.filter(key => changed.has(key) && !key.startsWith('runner-'))
+  const overrides = section.keys.filter(key => changed.has(key) && key.startsWith('runner-'))
+  if (overrides.length) await resetOverrides(overrides)
   let launchChanged = false
   for (const key of keys) {
     if (Object.hasOwn(state.boot.defaultLaunch, key)) {
@@ -94,6 +100,7 @@ export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
 }
 
 export async function resetSetting(key: string, hooks: ResetHooks): Promise<void> {
+  if (key.startsWith('runner-')) return resetOverrides([key])
   if (key === 'language') return hooks.changeLanguage('auto')
   if (key === 'bindings' || key === 'shaderReplace') {
     await hooks.changePath(key, '')
@@ -116,4 +123,24 @@ export async function resetSetting(key: string, hooks: ResetHooks): Promise<void
     void persistBindings(t('Keybind saved'))
   }
   views.drawSettingsTabContent()
+}
+
+async function resetOverrides(keys: string[]): Promise<void> {
+  if (!state.config.linux || state.setupBusy || state.process?.active || state.starting || state.runtimeBusy || state.updateInstalling) return
+  const next = structuredClone(state.config.linux)
+  for (const key of keys) {
+    const id = key.slice(7) as Pin
+    const value = state.boot.platform.defaultPins?.[id]
+    if (value === undefined) delete next.pins[id]
+    else next.pins[id] = value
+  }
+  state.setupBusy = 'runner-reset'
+  views.updateChrome()
+  try {
+    await saveConfig('Launch overrides', { key: 'linux', value: next })
+  } finally {
+    state.setupBusy = null
+    if (state.tab === 'Settings') views.drawSettingsTabContent()
+    views.updateChrome()
+  }
 }

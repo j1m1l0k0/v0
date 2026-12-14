@@ -97,12 +97,12 @@ function updateActionbar(): void {
   if (active) el('launch-menu')?.hidePopover()
   const now = el('launch-now')
   if (now) now.textContent = shadersReady() ? t('Play') : t('Play now (may stutter)')
-  el<HTMLButtonElement>('prepare-play')!.disabled = blocked || active || !state.ready || !pathsReady('shaders', state.pathStates)
+  el<HTMLButtonElement>('prepare-play')!.disabled = blocked || active || !firstRunReady() || !pathsReady('shaders', state.pathStates)
   el('shader-progress')!.hidden = !preparing
   el('play-after-label')!.hidden = !preparing
   const after = el<HTMLInputElement>('play-after')!
   after.checked = playWhenDone()
-  after.disabled = !state.ready || state.stopping
+  after.disabled = !firstRunReady() || state.stopping
   // The launcher can receive the first process event before or after start returns.
   if (focusAfterStart && preparing && !after.disabled) {
     focusAfterStart = false

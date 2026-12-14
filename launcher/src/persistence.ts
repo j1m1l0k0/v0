@@ -25,6 +25,7 @@ function reportSaveFailure(error: unknown, retry?: () => Promise<void>): void {
 type ConfigEdit = { key: 'cacheDir' | 'larpExe' | 'gameDir', value: string, gameFile?: string } | { key: 'linux', value: LinuxOptions } | { key: 'rememberWindowState', value: boolean }
 
 function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Promise<void>): Promise<void> {
+  if (state.boot?.platform?.importPath) return Promise.reject(t('Review the previous settings before saving or playing.'))
   const snapshot = structuredClone(state.config)
   state.saveError = undefined
   state.savingCount++

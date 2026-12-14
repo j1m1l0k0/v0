@@ -103,6 +103,7 @@ class LauncherState {
   modsRequest = 0
   setupChecks: SetupCheck[] = []
   setupLoading = false
+  setupRevision = 0
   passedChecksOpen = false
   setupBusy: string | null = null
   setupResults: Record<string, string> = {}

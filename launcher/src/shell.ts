@@ -1,3 +1,4 @@
+import { requiredSetupFailure, syncRunnerControls } from './runner-settings'
 import { actionbar, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip } from './actionbar'
 import { applyGraphicsPreset } from './graphics-presets'
 import { setPlayWhenDone } from './preparation'
@@ -133,6 +134,7 @@ function updateSystemBadge(): void {
 }
 
 function updateChrome(): void {
+  syncRunnerControls()
   for (const btn of document.querySelectorAll<HTMLButtonElement>('.rail-nav [role="tab"][data-tab]')) {
     const selected = btn.dataset.tab === state.tab
     btn.setAttribute('aria-selected', String(selected))
@@ -164,7 +166,7 @@ function updateChrome(): void {
 
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
     const kind = btn.dataset.process as ProcessKind
-    const valid = pathsReady(kind, state.pathStates)
+    const valid = pathsReady(kind, state.pathStates) && (kind === 'profile' || !requiredSetupFailure())
     btn.disabled = isBusyProcess() || state.runtimeBusy || !!state.setupBusy || state.updateInstalling || !valid
     if (kind === 'shaders') {
       btn.title = valid ? t("Translate and cache the game's shaders ahead of play") : t('Finish setup on the Play page first')
@@ -339,6 +341,7 @@ function renderPane(): void {
 
 async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void> {
   if (isBusyProcess() || state.setupBusy || state.runtimeBusy || state.modsBusy || state.updateInstalling) return
+  if (state.boot?.platform?.importPath || (kind !== 'profile' && requiredSetupFailure())) return
   if (kind === 'profile' && state.boot?.platform?.profile === false) return
   if (!pathsReady(kind, state.pathStates)) return
   state.starting = true
@@ -358,6 +361,7 @@ async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void
     await flushPendingWrites()
     if (needsCache && edit !== state.cacheEdit) return
     if (revision !== state.updateRevision || state.updateInstalling || !pathsReady(kind, state.pathStates)) return
+    if (kind !== 'profile' && requiredSetupFailure()) return
     // A rejected blur can finish before this click. Preserve its error and the
     // previous run's counters until launch passes validation. The first active
     // status resets the counters for the new child.
