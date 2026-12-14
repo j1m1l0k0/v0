@@ -25,6 +25,9 @@ pub(super) fn crash_tail(report: &RunReport, root: &Path, data_dir: &Path) -> St
     if !report.diagnostics.fault.is_empty() {
         return report.diagnostics.fault.join("\n");
     }
+    if report.pid == 0 {
+        return String::new();
+    }
     [data_dir, root]
         .into_iter()
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -48,7 +51,31 @@ pub(super) fn diagnose_exit(
     vendor: Option<u32>,
 ) -> (String, Option<StartupError>, Option<crash::Crash>) {
     let tail = crash_tail(report, root, data_dir);
-    let code = report.exit.code();
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = report.exit.signal() {
+            return (
+                format!("Linux runner terminated by signal {signal}"),
+                None,
+                None,
+            );
+        }
+        if tail.is_empty()
+            && report.diagnostics.panic.is_none()
+            && report.diagnostics.terminal.is_none()
+        {
+            return (
+                format!(
+                    "Linux runner exited ({}). Check the launcher log.",
+                    report.exit
+                ),
+                None,
+                None,
+            );
+        }
+    }
+    let code = guest_code(&tail).or_else(|| report.exit.code());
     let diagnostics = &report.diagnostics;
     // Keep the original diagnosis in launcher.log even when the UI offers recovery.
     let message = diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail);
@@ -135,7 +162,12 @@ pub(super) fn removal_reason(header: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, crash_tail: &str) -> String {
+pub(super) fn diagnose_run(
+    kind: Kind,
+    code: Option<i32>,
+    panic: Option<&str>,
+    crash_tail: &str,
+) -> String {
     let Some(raw) = code else {
         return format!("{} ended unexpectedly", kind.label());
     };
@@ -315,4 +347,19 @@ pub(super) fn cpp_specific_hint(lower: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+fn guest_code(tail: &str) -> Option<i32> {
+    if !crate::platform::WRAPPED {
+        return None;
+    }
+    let token = tail
+        .lines()
+        .next()?
+        .strip_prefix("unhandled exception 0x")?
+        .split_whitespace()
+        .next()?;
+    (token.len() == 8)
+        .then(|| u32::from_str_radix(token, 16).ok().map(|c| c as i32))
+        .flatten()
 }

@@ -1,6 +1,6 @@
 use crate::hardware::Hardware;
 #[cfg(test)]
-#[path="../linux/hardware.rs"]
+#[path = "../linux/hardware.rs"]
 mod linux_tests;
 pub fn detect() -> Hardware {
     use windows::{

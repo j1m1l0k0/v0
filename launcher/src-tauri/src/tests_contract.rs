@@ -1,5 +1,7 @@
 use super::*;
-use config::{GAME_EXE, Paths};
+use config::GAME_EXE;
+#[cfg(windows)]
+use config::Paths;
 use serde_json::{Value, json, to_value};
 use std::{env, process::Command};
 
@@ -175,6 +177,7 @@ fn initial_environment_beats_discovery_but_saved_paths_win_on_reload() {
 }
 
 #[test]
+#[cfg(windows)]
 fn migration_prefers_legacy_sibling_and_persists_repairs() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -317,6 +320,13 @@ fn path_picker_contract_validates_type_extension_and_writable_ancestors() {
             "{key}"
         );
         assert!(check_path(key.into(), "relative".into()).is_err(), "{key}");
+        // Linux can only use the runtime verified beside this launcher.
+        #[cfg(target_os = "linux")]
+        if key == "larpExe" {
+            assert!(check_path(key.into(), valid).is_err());
+            assert!(check_path(key.into(), invalid).is_err());
+            continue;
+        }
         assert!(check_path(key.into(), valid).is_ok(), "{key}");
         assert!(check_path(key.into(), invalid).is_err(), "{key}");
     }

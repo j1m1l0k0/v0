@@ -114,33 +114,55 @@ pub(crate) fn is_managed_larp_env(upper_name: &str) -> bool {
 
 pub(super) const NATIVE_MODS_OVERRIDE: &str = "LARP_NO_MODS";
 
-#[cfg(all(windows,test))]
-pub(super) fn prepare_command(config:&Config,root:&Path,kind:Kind)->Result<Command>{
- prepare_command_for_adapter(config,root,kind,std::env::var_os("LARP_WARP").as_deref())
+#[cfg(all(windows, test))]
+pub(super) fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
+    prepare_command_for_adapter(config, root, kind, std::env::var_os("LARP_WARP").as_deref())
 }
-#[cfg(all(windows,test))]
-pub(super) fn prepare_command_for_adapter(config:&Config,root:&Path,kind:Kind,warp:Option<&std::ffi::OsStr>)->Result<Command>{
- build(&LaunchContext,config,root,kind,warp,true)
-}
-
-#[cfg(target_os="linux")]
-pub(crate) fn dry_check(mut config:Config)->Result<String>{
- config.validate()?;
- let ctx=LaunchContext::new(&mut config,Kind::Play)?;
- configure_for_vendor(&mut config,Kind::Play,crate::hardware::detect().vendor_id)?;
- let root=config.paths.larp_exe.parent().unwrap();
- let child=build(&ctx,&config,root,Kind::Play,ctx.inherited("LARP_WARP"),false)?;
- ctx.preflight(&child,true)
+#[cfg(all(windows, test))]
+pub(super) fn prepare_command_for_adapter(
+    config: &Config,
+    root: &Path,
+    kind: Kind,
+    warp: Option<&std::ffi::OsStr>,
+) -> Result<Command> {
+    build(&LaunchContext, config, root, kind, warp, true)
 }
 
-pub(super) fn build(ctx:&LaunchContext,config:&Config,root:&Path,kind:Kind,warp:Option<&std::ffi::OsStr>,write:bool)->Result<Command>{
+#[cfg(target_os = "linux")]
+pub(crate) fn dry_check(mut config: Config) -> Result<String> {
+    config.validate()?;
+    let ctx = LaunchContext::new(&mut config, Kind::Play)?;
+    configure_for_vendor(&mut config, Kind::Play, crate::hardware::detect().vendor_id)?;
+    let root = config.paths.larp_exe.parent().unwrap();
+    let child = build(
+        &ctx,
+        &config,
+        root,
+        Kind::Play,
+        ctx.inherited("LARP_WARP"),
+        false,
+    )?;
+    ctx.preflight(&child, true)
+}
+
+pub(super) fn build(
+    ctx: &LaunchContext,
+    config: &Config,
+    root: &Path,
+    kind: Kind,
+    warp: Option<&std::ffi::OsStr>,
+    write: bool,
+) -> Result<Command> {
     let paths = &config.paths;
     config::validate_runner_target(&paths.larp_exe)?;
     if let Some(reason) = crate::cpu::incompatibility(&paths.larp_exe) {
         anyhow::bail!(reason);
     }
-    let mut child=ctx.child(config,root,kind);
-    child.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = ctx.child(config, root, kind);
+    child
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     child.env("LARP_LOG", "info").env("NO_COLOR", "1");
     if kind == Kind::Profile {
         return Ok(child);
@@ -154,13 +176,26 @@ pub(super) fn build(ctx:&LaunchContext,config:&Config,root:&Path,kind:Kind,warp:
     // Both run and prepare-shaders open this subdirectory. A valid cache
     // root can still contain a file or an inaccessible folder named shaders.
     let shaders = config::writable_dir(&paths.cache_dir.join("shaders"))?;
-    if write { fs::create_dir_all(&shaders)
-        .with_context(|| format!("Creating the shader cache directory: {}", shaders.display()))?; }
+    if write {
+        fs::create_dir_all(&shaders).with_context(|| {
+            format!("Creating the shader cache directory: {}", shaders.display())
+        })?;
+    }
     child
         .env("LARP_GAME_DIR", &paths.game_dir)
         .env("LARP_CACHE_DIR", &paths.cache_dir);
-    let dir=crate::pcsetup::resolve_shader_replace_dir(config,root)
-        .context("Missing shader-replace folder. Extract the complete release archive or fix Shader Replacements in Settings.")?;
+    let shader_replace = crate::pcsetup::resolve_shader_replace_dir(config, root);
+    let Some(dir) = shader_replace else {
+        #[cfg(target_os = "linux")]
+        anyhow::bail!(
+            "Missing shader-replace folder. Extract the complete Linux archive or fix Shader Replacements in Settings."
+        );
+        #[cfg(windows)]
+        anyhow::bail!(
+            "Missing 'shader-replace' folder next to vodka.exe ({}). Extract the full vodka-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
+            root.join("shader-replace").display()
+        );
+    };
     child.env("LARP_SHADER_REPLACE", dir);
     let launch = &config.launch;
     if kind == Kind::Shaders {
@@ -170,7 +205,9 @@ pub(super) fn build(ctx:&LaunchContext,config:&Config,root:&Path,kind:Kind,warp:
         }
         // shader_cache::pipeline_host bypasses the offline hardware host for WARP.
         // Keep software validation independent of gameplay's plugin settings.
-        if (cfg!(windows) && launch.prepare_mode != "balanced") || warp.is_some_and(|v| v == "1") {
+        if (!crate::platform::WRAPPED && launch.prepare_mode != "balanced")
+            || warp.is_some_and(|v| v == "1")
+        {
             return Ok(child);
         }
     } else {
@@ -189,10 +226,15 @@ pub(super) fn build(ctx:&LaunchContext,config:&Config,root:&Path,kind:Kind,warp:
         child.env("LARP_DATA_DIR", data);
         let bindings_file = if saved_bindings {
             Some(paths.bindings.clone())
-        } else if ctx.inherited("LARP_MNK_BINDINGS").is_some(){
+        } else if ctx.inherited("LARP_MNK_BINDINGS").is_some() {
             None
         } else if !write {
-            Some(crate::bindings::resolve_path(Path::new(""),&paths.game_dir,&paths.data_dir,root))
+            Some(crate::bindings::resolve_path(
+                Path::new(""),
+                &paths.game_dir,
+                &paths.data_dir,
+                root,
+            ))
         } else {
             // A stale saved path falls back just like an unset one (#311).
             crate::bindings::write_resolved(
@@ -239,11 +281,27 @@ pub(super) fn build(ctx:&LaunchContext,config:&Config,root:&Path,kind:Kind,warp:
     let streamline_dir =
         resolve_runtime_dir(root, &paths.game_dir, "streamline", "sl.interposer.dll");
     child
-        .env("LARP_DLSS_PATH", dlss_dir)
-        .env("LARP_FSR_PATH", ctx.inherited("LARP_FSR_PATH").unwrap_or(fsr_dir.as_os_str()))
-        .env("LARP_XESS_PATH", &xess_dir);
+        .env(
+            "LARP_DLSS_PATH",
+            ctx.inherited("LARP_DLSS_PATH")
+                .unwrap_or(dlss_dir.as_os_str()),
+        )
+        .env(
+            "LARP_FSR_PATH",
+            ctx.inherited("LARP_FSR_PATH")
+                .unwrap_or(fsr_dir.as_os_str()),
+        )
+        .env(
+            "LARP_XESS_PATH",
+            ctx.inherited("LARP_XESS_PATH")
+                .unwrap_or(xess_dir.as_os_str()),
+        );
     if let Some(ref dir) = streamline_dir {
-        child.env("LARP_STREAMLINE_DIR", dir);
+        child.env(
+            "LARP_STREAMLINE_DIR",
+            ctx.inherited("LARP_STREAMLINE_DIR")
+                .unwrap_or(dir.as_os_str()),
+        );
     }
     let saved_settings = if paths.data_dir.is_absolute() {
         settings::load(&paths.data_dir).unwrap_or_default()
@@ -252,7 +310,11 @@ pub(super) fn build(ctx:&LaunchContext,config:&Config,root:&Path,kind:Kind,warp:
     };
     let xess_fg_mult = if saved_settings.get("frame_generator").map(String::as_str) == Some("xess")
     {
-        match saved_settings.get("frame_generation").map(String::as_str) {
+        match ctx
+            .inherited("LARP_FRAME_GENERATION")
+            .and_then(|s| s.to_str())
+            .or_else(|| saved_settings.get("frame_generation").map(String::as_str))
+        {
             Some("2x") => Some("2"),
             Some("3x") => Some("3"),
             Some("4x") => Some("4"),
@@ -294,12 +356,12 @@ pub(super) fn build(ctx:&LaunchContext,config:&Config,root:&Path,kind:Kind,warp:
         .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
     // Optional mods never block shader preparation or Play. A missing
     // custom folder is reported in Mods and can be cleared there.
-    if kind==Kind::Play || cfg!(windows) {
-    if launch.disable_native_mods {
-        child.env(NATIVE_MODS_OVERRIDE, "1");
-    } else if let Ok(Some(dir)) = crate::mods::extra_dir(config) {
-        child.env("LARP_MODS_DIR", dir);
-    }
+    if kind == Kind::Play || !crate::platform::WRAPPED {
+        if launch.disable_native_mods {
+            child.env(NATIVE_MODS_OVERRIDE, "1");
+        } else if let Ok(Some(dir)) = crate::mods::extra_dir(config) {
+            child.env("LARP_MODS_DIR", dir);
+        }
     }
     if let Some(bias) = launch.mip_bias {
         child.env("LARP_MIP_BIAS", bias.to_string());
@@ -324,7 +386,7 @@ pub(super) fn build(ctx:&LaunchContext,config:&Config,root:&Path,kind:Kind,warp:
             child.env("LARP_DUALSENSE", "auto").env("LARP_DS_SDL", "1");
         }
     }
-    if cfg!(windows) && kind == Kind::Shaders {
+    if !crate::platform::WRAPPED && kind == Kind::Shaders {
         return Ok(child);
     }
 
@@ -397,9 +459,11 @@ pub(super) fn build(ctx:&LaunchContext,config:&Config,root:&Path,kind:Kind,warp:
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
     }
 
-    if kind==Kind::Shaders {return Ok(child);}
-    ctx.play(&mut child,config);
-    child        .args(["--console", &launch.console]);
+    if kind == Kind::Shaders {
+        return Ok(child);
+    }
+    ctx.play(&mut child, config);
+    child.args(["--console", &launch.console]);
     for (flag, value) in [
         ("--stream-budget", launch.stream_budget),
         ("--card-budget", launch.card_budget),

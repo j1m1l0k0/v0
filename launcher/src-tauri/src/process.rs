@@ -2,7 +2,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -19,17 +19,17 @@ use crate::{
     settings::{self, DEFAULT, SETTINGS, Values},
 };
 
-#[cfg(all(test,windows))]
+#[cfg(all(test, windows))]
 use crate::config::GAME_EXE;
 mod diagnose;
 use diagnose::*;
 mod environment;
-use environment::*;
+use crate::platform::LaunchContext;
+#[cfg(target_os = "linux")]
+pub(crate) use environment::dry_check;
 #[cfg(windows)]
 pub(crate) use environment::is_managed_larp_env;
-#[cfg(target_os="linux")]
-pub(crate) use environment::dry_check;
-use crate::platform::LaunchContext;
+use environment::*;
 mod evidence;
 use evidence::*;
 mod output;
@@ -42,8 +42,8 @@ use preparation::*;
 mod runner;
 use runner::*;
 mod runtimes;
-use runtimes::*;
 pub use runtimes::runtime_dir;
+use runtimes::*;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,7 +86,6 @@ pub struct Line {
 #[derive(Default)]
 struct Active {
     kind: Option<Kind>,
-    child: Option<Child>,
     cancelled: bool,
 }
 
@@ -96,9 +95,9 @@ pub struct Runner {
     pub(crate) history: Arc<Mutex<crate::diagnostics::History>>,
 }
 
-pub(crate) use crate::platform::{command,run_nvprofile_elevated,ensure_nvprofile};
-#[cfg(all(test,windows))]
-use crate::platform::{nvprofile_probe,ps_single_quote};
+pub(crate) use crate::platform::{command, ensure_nvprofile, run_nvprofile_elevated};
+#[cfg(all(test, windows))]
+use crate::platform::{nvprofile_probe, ps_single_quote};
 
 #[cfg(all(test, windows))]
 mod tests_contract;
@@ -109,3 +108,6 @@ mod tests_evidence;
 mod tests_launch;
 #[cfg(test)]
 mod tests_preparation;
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests_linux;

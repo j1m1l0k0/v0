@@ -58,14 +58,14 @@ pub(super) fn mfg_menu_marked_seen(text: &str) -> Option<String> {
         }
         if section == "[overlay]" {
             overlay_end = Some(i + 1);
-            if let Some((key, value)) = trimmed.split_once('=') {
-                if key.trim().eq_ignore_ascii_case("FirstLaunchMenuShown") {
-                    if value.trim() == "1" {
-                        return None;
-                    }
-                    *line = "FirstLaunchMenuShown=1".to_owned();
-                    return Some(lines.join("\r\n") + "\r\n");
+            if let Some((key, value)) = trimmed.split_once('=')
+                && key.trim().eq_ignore_ascii_case("FirstLaunchMenuShown")
+            {
+                if value.trim() == "1" {
+                    return None;
                 }
+                *line = "FirstLaunchMenuShown=1".to_owned();
+                return Some(lines.join("\r\n") + "\r\n");
             }
         }
     }
@@ -100,9 +100,9 @@ pub(super) fn mark_mfg_menu_seen(root: &Path) {
             None
         }
     };
-    if let Some(seen) = text.as_deref().and_then(mfg_menu_marked_seen) {
-        if let Err(error) = fs::write(&ini, seen) {
-            eprintln!("could not write {}: {error}", ini.display());
-        }
+    if let Some(seen) = text.as_deref().and_then(mfg_menu_marked_seen)
+        && let Err(error) = fs::write(&ini, seen)
+    {
+        eprintln!("could not write {}: {error}", ini.display());
     }
 }

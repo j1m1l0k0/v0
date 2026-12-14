@@ -10,12 +10,17 @@ pub(super) fn prepare_args(mode: &str) -> &'static [&'static str] {
     }
 }
 
-pub(super) fn append_action_args(child: &mut Command, config: &Config, kind: Kind, translate: bool) {
+pub(super) fn append_action_args(
+    child: &mut Command,
+    config: &Config,
+    kind: Kind,
+    translate: bool,
+) {
     match kind {
         Kind::Play => {} // Already built by prepare_command.
         Kind::Shaders => {
-            crate::platform::prepare(child,config,translate);
-            child                .args(prepare_args(&config.launch.prepare_mode));
+            crate::platform::prepare(child, config, translate);
+            child.args(prepare_args(&config.launch.prepare_mode));
         }
         Kind::Profile => {
             child.arg("nvprofile");
@@ -34,7 +39,11 @@ pub(super) fn unsupported_preparation(lower: &str) -> bool {
 
 // A portable config may have been created on an RTX machine. Only
 // change this launch, preserving the saved choices for that PC.
-pub(super) fn configure_for_vendor(config: &mut Config, kind: Kind, vendor_id: Option<u32>) -> Result<bool> {
+pub(super) fn configure_for_vendor(
+    config: &mut Config,
+    kind: Kind,
+    vendor_id: Option<u32>,
+) -> Result<bool> {
     let nvidia = vendor_id == Some(0x10de);
     ensure!(
         kind != Kind::Profile || nvidia,
@@ -48,17 +57,25 @@ pub(super) fn configure_for_vendor(config: &mut Config, kind: Kind, vendor_id: O
     Ok(nvidia)
 }
 
-pub(super) fn planned(ctx:&LaunchContext,config:&Config,root:&Path,kind:Kind,translate:bool)->Result<Command>{
- let warp=std::env::var_os("LARP_WARP");
- let create=|write|->Result<Command>{
-  let mut child=build(ctx,config,root,kind,warp.as_deref(),write)?;
-  append_action_args(&mut child,config,kind,translate);
-  Ok(child)
- };
- if cfg!(target_os="linux"){
-  let dry=create(false)?;
-  ctx.preflight(&dry,false)?;
-  if kind==Kind::Shaders{return Ok(dry);}
- }
- create(true)
+pub(super) fn planned(
+    ctx: &LaunchContext,
+    config: &Config,
+    root: &Path,
+    kind: Kind,
+    translate: bool,
+) -> Result<Command> {
+    let warp = ctx.warp();
+    let create = |write| -> Result<Command> {
+        let mut child = build(ctx, config, root, kind, warp.as_deref(), write)?;
+        append_action_args(&mut child, config, kind, translate);
+        Ok(child)
+    };
+    if crate::platform::WRAPPED {
+        let dry = create(false)?;
+        ctx.preflight(&dry, false)?;
+        if kind == Kind::Shaders {
+            return Ok(dry);
+        }
+    }
+    create(true)
 }

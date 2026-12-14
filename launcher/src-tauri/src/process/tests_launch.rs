@@ -172,13 +172,9 @@ fn shader_preparation_forwards_the_profile_without_creating_it() {
         ("balanced", Some("1"), false),
     ] {
         cfg.launch.prepare_mode = mode.into();
-        let child = prepare_command_for_adapter(
-            &cfg,
-            root,
-            Kind::Shaders,
-            warp.map(std::ffi::OsStr::new),
-        )
-        .unwrap();
+        let child =
+            prepare_command_for_adapter(&cfg, root, Kind::Shaders, warp.map(std::ffi::OsStr::new))
+                .unwrap();
         assert_eq!(
             child_env(&child, "LARP_DATA_DIR"),
             Some(cfg.paths.data_dir.as_os_str())

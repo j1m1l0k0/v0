@@ -176,3 +176,60 @@ fn shader_progress_accepts_both_cli_formats() {
     assert_eq!(progress("PROGRESS 0/0"), None);
     assert_eq!(progress("containers   10 (1 duplicates skipped)"), None);
 }
+
+#[test]
+fn merged_preparation_stream_preserves_counts_and_warning_priority() {
+    let mut p = Preparation::default();
+    assert!(p.outcome("full").0);
+    let read = |p: &mut Preparation, text: &str| {
+        let line = Line {
+            source: "stdout",
+            text: text.into(),
+        };
+        p.observe(&line);
+        p.combined(&line);
+    };
+    read(
+        &mut p,
+        "Shader preparation: 2 mesh pipeline checks unsupported on this device.",
+    );
+    read(
+        &mut p,
+        "prepared 3/3 shaders (1 cached, 0 newly translated, 1 pipelines, 0 skipped)",
+    );
+    assert!(p.outcome("balanced").1.contains("2 mesh"));
+    assert!(p.outcome("fast").1.contains("during play"));
+    read(
+        &mut p,
+        "prepared 1/3 shaders (1 cached, 0 newly translated, 1 pipelines, 2 skipped)",
+    );
+    assert!(p.outcome("full").1.contains("2 skipped"));
+    read(&mut p, "Shader preparation: 7 pipeline checks failed.");
+    assert!(p.outcome("full").1.contains("7 pipeline"));
+    read(&mut p, "Shader preparation: 3 shader cache errors.");
+    assert!(p.outcome("full").1.contains("3 shader cache"));
+    for invalid in [
+        "prepared 2/1 shaders",
+        "prepared 0/0 shaders (no shader containers found)",
+        "prepared 0/5 shaders (0 cached, 0 newly translated, 0 pipelines, 5 skipped)",
+    ] {
+        let mut p = Preparation::default();
+        read(&mut p, invalid);
+        assert!(p.outcome("fast").0);
+    }
+}
+
+#[test]
+fn bounded_reader_drains_oversized_records_under_backpressure() {
+    let (send, receive) = mpsc::sync_channel(2);
+    let worker = thread::spawn(move || {
+        let input = format!("{}\n{}", "x".repeat(1048576), "normal\n".repeat(1000));
+        read_lines(input.as_bytes(), "stderr", send);
+    });
+    assert!(receive.recv().unwrap().text.ends_with("[truncated]"));
+    assert_eq!(
+        receive.into_iter().filter(|l| l.text == "normal").count(),
+        1000
+    );
+    worker.join().unwrap();
+}

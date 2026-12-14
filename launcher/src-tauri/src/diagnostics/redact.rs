@@ -17,7 +17,7 @@ static PROFILE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b(?:users|home|documents and settings)/+[^/<>"\r\n]+"#).unwrap()
 });
 static PRIVATE_LINE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:authorization|cookie|password|passwd|(?:access[_-]?)?token|secret|api[_-]?key|username|hostname|computername|machine[_-]?name|user|userprofile)\s*[:=]|(?:^|\s)host\s*[:=]|\bbearer\s+").unwrap()
+    Regex::new(r"(?i)\b(?:wineprefix|wine|protonpath|pressure_vessel_filesystems_rw|xdg_[a-z_]+|larp_linux_data|larp_linux_cache|steam_compat_install_path|authorization|cookie|password|passwd|(?:access[_-]?)?token|secret|api[_-]?key|username|hostname|computername|machine[_-]?name|user|userprofile)\s*[:=]|(?:^|\s)host\s*[:=]|\bbearer\s+").unwrap()
 });
 static ADDRESS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)[\w.+%-]+@[\w.-]+|\b(?:\d{1,3}\.){3}\d{1,3}\b").unwrap());
@@ -204,6 +204,13 @@ mod tests {
             "Authorization: Bearer secret",
             "access_token=secret",
             "USERPROFILE=secret",
+            "WINEPREFIX=secret",
+            "PROTONPATH=secret",
+            "WINE=secret",
+            "PRESSURE_VESSEL_FILESYSTEMS_RW=/mnt/secret:/run/media/private name",
+            "XDG_CONFIG_HOME=secret",
+            "LARP_LINUX_DATA=secret",
+            r"guest=Z:\run\media\A Private Name\prefix",
             "secret@example.com 192.168.0.1",
             "DEV-pc\\Zoë 李",
             "Лена@dev-pc",

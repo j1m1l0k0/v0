@@ -1,6 +1,6 @@
+use super::checks::{free_gb, reg_value};
+use crate::pcsetup::{Check, Facts, Status};
 use std::path::Path;
-use super::checks::{reg_value,free_gb};
-use crate::pcsetup::{Check,Status,Facts};
 const MEMORY_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
 /// How the pagefile is set, from the `PagingFiles` value.
 #[derive(Debug, PartialEq)]
@@ -57,10 +57,18 @@ pub(crate) fn extract_drive(entry: &str) -> Option<String> {
 /// Drives that have a system-managed pagefile according to `PagingFiles` (and
 /// `ExistingPageFiles` when `PagingFiles` uses `?:\pagefile.sys`), falling back
 /// to `sys_drive` when no explicit drive letter is present (#236).
-pub(crate) fn managed_pagefile_drives(paging_files: &str, existing: Option<&str>, sys_drive: &str) -> Vec<String> {
+pub(crate) fn managed_pagefile_drives(
+    paging_files: &str,
+    existing: Option<&str>,
+    sys_drive: &str,
+) -> Vec<String> {
     let mut drives = Vec::new();
     let mut saw_auto = false;
-    for entry in paging_files.split("\\0").map(str::trim).filter(|e| !e.is_empty()) {
+    for entry in paging_files
+        .split("\\0")
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
         if fixed_pagefile(entry).is_some() {
             continue;
         }
@@ -72,10 +80,12 @@ pub(crate) fn managed_pagefile_drives(paging_files: &str, existing: Option<&str>
             drives.push(d);
         }
     }
-    if saw_auto
-        && let Some(existing) = existing
-    {
-        for entry in existing.split("\\0").map(str::trim).filter(|e| !e.is_empty()) {
+    if saw_auto && let Some(existing) = existing {
+        for entry in existing
+            .split("\\0")
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+        {
             if let Some(d) = extract_drive(entry)
                 && !drives.contains(&d)
             {

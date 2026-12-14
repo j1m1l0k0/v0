@@ -145,3 +145,11 @@ fn runtime_progress_payload() {
         );
     }
 }
+
+#[cfg(target_os="linux")]
+#[test]
+fn linux_runtime_catalog_and_direct_lookup_exclude_agility(){
+ assert!(lookup("agility").is_err());
+ assert!(!list(None).iter().any(|p|p.id=="agility"));
+ assert!(lookup("sdl").is_ok());
+}

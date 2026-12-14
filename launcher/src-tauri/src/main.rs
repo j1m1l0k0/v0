@@ -117,7 +117,7 @@ async fn hardware_info() -> Reply<hardware::Hardware> {
 
 #[tauri::command]
 fn check_path(key: String, path: PathBuf) -> Reply<()> {
-    reply(validate_path(&key, &path))
+    reply(platform::check_path(&key, &path))
 }
 
 // The mutex serializes saves. A transition to frozen waits for the last
@@ -329,27 +329,29 @@ fn reset_bindings(
 }
 
 #[tauri::command]
-fn start_process(
+async fn start_process(
     app: AppHandle,
     state: State<'_, Launcher>,
     config: Config,
     kind: process::Kind,
     changes: Values,
 ) -> Reply<()> {
-    let (_operation, _settings) = begin_operation(&state, "Runtime installation is in progress")?;
-    reply(state.runner.start(app, &state.base, config, kind, changes))
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let (_operation, _settings) = begin_operation(&state, "Runtime installation is in progress")?;
+        reply(state.runner.start(app, &state.base, config, kind, changes))
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 fn stop_process(state: State<'_, Launcher>) -> Reply<()> {
-    let _settings = settings_write(&state.settings_io)?;
     reply(state.runner.stop())
 }
 
 #[tauri::command]
 async fn runtime_status(larp_exe: PathBuf) -> Reply<Vec<runtimes::Status>> {
     async_runtime::spawn_blocking(move || {
-        let root = platform::validate_runtime(&larp_exe).and_then(|_|process::runtime_dir(&larp_exe)).ok();
+        let root = platform::validate_runtime(&larp_exe).and_then(|_| process::runtime_dir(&larp_exe)).ok();
         runtimes::list(root.as_deref())
     })
     .await
@@ -508,18 +510,7 @@ fn open_link(name: String) -> Reply<()> {
             .find(|(key, _)| *key == name)
             .map(|(_, url)| *url)
             .context("Unknown link")?;
-        #[cfg(windows)]
-        let explorer = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .context("The Windows folder could not be located")?
-            .join("explorer.exe");
-        #[cfg(not(windows))]
-        let explorer = "xdg-open";
-        process::command(explorer)
-            .arg(url)
-            .spawn()
-            .context("Opening the link in your browser")?;
-        Ok(())
+        platform::open(url.as_ref())
     })())
 }
 
@@ -567,26 +558,8 @@ fn open_mods_folder(state: State<'_, Launcher>, config: Config, kind: String) ->
     reply(open_directory(&dir))
 }
 
-#[cfg(target_os = "linux")]
 fn open_directory(path: &Path) -> Result<()> {
-    process::command("xdg-open")
-        .arg(path)
-        .spawn()
-        .with_context(|| format!("Opening {}", path.display()))?;
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn open_directory(path: &Path) -> Result<()> {
-    let explorer = std::env::var_os("WINDIR")
-        .map(PathBuf::from)
-        .context("The Windows folder could not be located")?
-        .join("explorer.exe");
-    process::command(explorer)
-        .arg(path)
-        .spawn()
-        .with_context(|| format!("Opening {}", path.display()))?;
-    Ok(())
+    platform::open(path.as_os_str())
 }
 
 #[tauri::command]
@@ -663,7 +636,9 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            if platform::UPDATES { updater::cleanup_old_launcher(); }
+            if platform::UPDATES {
+                updater::cleanup_old_launcher();
+            }
             let base = platform::base_dir(|| Ok(app.path().app_config_dir()?))?;
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
@@ -672,6 +647,10 @@ fn main() {
             let result = tauri::WebviewWindowBuilder::from_config(app, window)?
                 .data_directory(webview_data)
                 .build();
+            #[cfg(target_os = "linux")]
+            if let Err(error) = &result {
+                eprintln!("Cannot create the launcher window. Check WebKitGTK 4.1 and your desktop session. The terminal launcher is available through linux/run.sh. {error}");
+            }
             #[cfg(windows)]
             if let Err(error) = &result {
                 show_window_error(error);
@@ -680,12 +659,10 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                if !updater::begin_close() {
-                    api.prevent_close();
-                    return;
-                }
-                let _ = window.state::<Launcher>().runner.stop();
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && (window.state::<Launcher>().runner.busy() || !updater::begin_close())
+            {
+                api.prevent_close();
             }
         })
         .invoke_handler(tauri::generate_handler![

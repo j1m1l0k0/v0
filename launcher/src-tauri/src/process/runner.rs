@@ -16,7 +16,7 @@ pub(super) fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Ou
     } else {
         ""
     };
-    output.note(&format!(
+    output.note(format!(
         "Warning: found {} foreign file(s) in shader-replace{marker} — foreign shader packs can cause missing pipelines or a black 3D world. Open PC Setup -> Remove foreign shaders to clean it.",
         audit.foreign_files.len(),
     ));
@@ -31,7 +31,67 @@ pub(super) struct RunReport {
     pub(super) diagnostics: Diagnostics,
 }
 
+// Reserve the operation without holding the state mutex across setup, I/O
+// or process waits. Early errors and worker completion both release it.
+struct Operation(Runner);
+
+impl Status {
+    fn starting(kind: Kind) -> Self {
+        Self {
+            kind,
+            active: true,
+            message: String::new(),
+            done: None,
+            total: None,
+            failed: false,
+            cancelled: false,
+            startup_error: None,
+            crash: None,
+        }
+    }
+}
+
+impl Operation {
+    // Consuming both the guard and status limits the worker to one final event.
+    // Keep the slot reserved until that event has been published.
+    fn finish(self, mut status: Status, message: String, emit: impl FnOnce(&Status)) {
+        status.active = false;
+        status.message = message;
+        emit(&status);
+    }
+}
+
+impl Drop for Operation {
+    fn drop(&mut self) {
+        *self.0.active.lock().unwrap() = Active::default();
+    }
+}
+
+#[derive(Debug)]
+struct Cancelled;
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Operation canceled")
+    }
+}
+impl std::error::Error for Cancelled {}
+
 impl Runner {
+    fn reserve(&self, kind: Kind) -> Result<Operation> {
+        let mut active = self.active.lock().unwrap();
+        ensure!(active.kind.is_none(), "An operation is already running");
+        *active = Active {
+            kind: Some(kind),
+            cancelled: false,
+        };
+        Ok(Operation(self.clone()))
+    }
+
+    fn check_cancelled(&self) -> Result<()> {
+        ensure!(!self.active.lock().unwrap().cancelled, Cancelled);
+        Ok(())
+    }
+
     pub fn busy(&self) -> bool {
         self.active.lock().unwrap().kind.is_some()
     }
@@ -40,11 +100,6 @@ impl Runner {
         let mut active = self.active.lock().unwrap();
         if active.kind.is_some() {
             active.cancelled = true;
-            if let Some(child) = active.child.as_mut()
-                && child.try_wait()?.is_none()
-            {
-                child.kill().context("Stopping vodka.exe")?;
-            }
         }
         Ok(())
     }
@@ -57,17 +112,19 @@ impl Runner {
         kind: Kind,
         changes: Values,
     ) -> Result<()> {
-        let mut active = self.active.lock().unwrap();
-        ensure!(active.kind.is_none(), "An operation is already running");
+        let operation = self.reserve(kind)?;
         config.validate()?;
         crate::platform::ready(base)?;
         let mut config = config;
-        let ctx=LaunchContext::new(&mut config,kind)?;
+        let ctx = LaunchContext::new(&mut config, kind)?;
         let root = runtime_dir(&config.paths.larp_exe)?;
         let vendor = crate::hardware::detect().vendor_id;
         let nvidia = configure_for_vendor(&mut config, kind, vendor)?;
-        let first = planned(&ctx,&config,&root,kind,false)?;
+        self.check_cancelled()?;
+        let first = planned(&ctx, &config, &root, kind, false)?;
+        self.check_cancelled()?;
         if kind == Kind::Play {
+            let changes = ctx.settings_changes(&config, changes);
             settings::save(&config.paths.data_dir, &changes)?;
         }
         let logs = base.join("logs");
@@ -80,24 +137,8 @@ impl Runner {
             app,
             log,
             history: self.history.clone(),
-            status: Status {
-                kind,
-                active: true,
-                message: String::new(),
-                done: None,
-                total: None,
-                failed: false,
-                cancelled: false,
-                startup_error: None,
-                crash: None,
-            },
+            status: Status::starting(kind),
         };
-        *active = Active {
-            kind: Some(kind),
-            child: None,
-            cancelled: false,
-        };
-        drop(active);
         let runner = self.clone();
         output.message(format!("Starting {}", kind.label()));
         thread::spawn(move || {
@@ -107,16 +148,18 @@ impl Runner {
                 config.paths.larp_exe.display()
             ));
             let result = runner.run(&ctx, first, &config, &root, nvidia, &mut output);
-            if kind == Kind::Play && config.launch.auto_minimize {
-                if let Some(window) = output.app.get_webview_window("main") {
-                    let _ = window.unminimize();
-                    let _ = window.set_focus();
-                }
+            if kind == Kind::Play
+                && config.launch.auto_minimize
+                && let Some(window) = output.app.get_webview_window("main")
+            {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
             }
-            let mut active = runner.active.lock().unwrap();
-            output.status.active = false;
-            output.status.cancelled = active.cancelled;
-            let message = if active.cancelled {
+            let cancelled = runner.active.lock().unwrap().cancelled;
+            // A signal delivery or wait error is a failure even after Stop.
+            output.status.cancelled =
+                cancelled && result.as_ref().err().is_none_or(|e| e.is::<Cancelled>());
+            let message = if output.status.cancelled {
                 if kind == Kind::Play {
                     "Game stopped".into()
                 } else {
@@ -124,8 +167,32 @@ impl Runner {
                 }
             } else {
                 match result {
+                    Ok(report)
+                        if crate::platform::WRAPPED
+                            && kind == Kind::Shaders
+                            && report.diagnostics.preparation.cache_error =>
+                    {
+                        output.status.failed = true;
+                        report
+                            .diagnostics
+                            .preparation
+                            .outcome(&config.launch.prepare_mode)
+                            .1
+                    }
                     Ok(report) if report.exit.success() && report.compatibility_mode => {
                         "Shader translation finished in compatibility mode".into()
+                    }
+                    Ok(report)
+                        if kind == Kind::Shaders
+                            && report.exit.success()
+                            && crate::platform::WRAPPED =>
+                    {
+                        let (failed, message) = report
+                            .diagnostics
+                            .preparation
+                            .outcome(&config.launch.prepare_mode);
+                        output.status.failed = failed;
+                        message
                     }
                     Ok(report)
                         if (report.exit.success()
@@ -170,15 +237,16 @@ impl Runner {
                 }
             };
             output.note(&message);
-            output.message(message);
-            *active = Active::default();
+            operation.finish(output.status, message, |status| {
+                let _ = output.app.emit("process-status", status);
+            });
         });
         Ok(())
     }
 
     fn run(
         &self,
-        ctx:&LaunchContext,
+        ctx: &LaunchContext,
         mut first: Command,
         config: &Config,
         root: &Path,
@@ -190,7 +258,7 @@ impl Runner {
             &mut first,
             kind,
             &config.paths.game_dir,
-            std::env::var_os(RAW_MOUSE_THREAD).as_deref(),
+            ctx.mouse_override().as_deref(),
         ) {
             output.note(
                 "TrueKeys files detected. Selected game-window mouse input for this launch (LARP_MOUSE_RAW_THREAD=0).",
@@ -224,7 +292,7 @@ impl Runner {
         {
             output.message("Applying NVIDIA shader profile (UAC prompt)…");
             if run_nvprofile_elevated(&config.paths.larp_exe, root) {
-                let recheck=planned(ctx,config,root,kind,false)?;
+                let recheck = planned(ctx, config, root, kind, false)?;
                 return self.execute(recheck, output, false);
             }
         }
@@ -233,7 +301,8 @@ impl Runner {
             output.status.total = None;
             output.message("Translating shaders in compatibility mode");
             output.note("This runtime uses translate. Compatibility mode may leave the gameplay cache unchanged.");
-            let fallback=planned(ctx,config,root,kind,true)?;
+            self.check_cancelled()?;
+            let fallback = planned(ctx, config, root, kind, true)?;
             let mut report = self.execute(fallback, output, false)?;
             report.compatibility_mode = true;
             return Ok(report);
@@ -241,7 +310,12 @@ impl Runner {
         Ok(report)
     }
 
-    pub(super) fn should_translate(&self, kind: Kind, report: &RunReport, mode: &str) -> Result<bool> {
+    pub(super) fn should_translate(
+        &self,
+        kind: Kind,
+        report: &RunReport,
+        mode: &str,
+    ) -> Result<bool> {
         let fallback = kind == Kind::Shaders
             && !report.exit.success()
             && report.unknown_prepare
@@ -261,37 +335,45 @@ impl Runner {
         output: &mut Output,
         minimize_window: bool,
     ) -> Result<RunReport> {
-        let mut active = self.active.lock().unwrap();
-        ensure!(!active.cancelled, "Operation canceled");
+        self.check_cancelled()?;
         let started = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let mut child = command.spawn().context("Starting vodka.exe")?;
-        let pid = child.id();
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
-        active.child = Some(child);
-        drop(active);
+        let mut running = crate::platform::RunningChild::spawn(&mut command)?;
+        // The Unix wrapper's PID cannot identify a guest crash record.
+        let pid = if !crate::platform::WRAPPED {
+            running.child.id()
+        } else {
+            0
+        };
+        let stdout = running.child.stdout.take().unwrap();
+        let stderr = running.child.stderr.take().unwrap();
 
         if output.status.kind == Kind::Play {
-            output.message("Game running");
-            if minimize_window {
-                if let Some(window) = output.app.get_webview_window("main") {
-                    let _ = window.minimize();
-                }
+            output.message(if !crate::platform::WRAPPED {
+                "Game running"
+            } else {
+                "Starting the Linux runner"
+            });
+            if !crate::platform::WRAPPED
+                && minimize_window
+                && let Some(window) = output.app.get_webview_window("main")
+            {
+                let _ = window.minimize();
             }
         } else if output.status.kind == Kind::Profile {
             output.message("Applying NVIDIA shader profile");
         } else if !output.status.message.starts_with("Translating") {
             output.message("Preparing shaders");
         }
-        let (send, receive) = mpsc::channel();
+        let (send, receive) = mpsc::sync_channel(256);
         let error_send = send.clone();
         thread::spawn(move || read_lines(stdout, "stdout", send));
         thread::spawn(move || read_lines(stderr, "stderr", error_send));
         let mut unknown_prepare = false;
         let mut diagnostics = Diagnostics::default();
+        let mut guest_started = false;
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
@@ -315,7 +397,21 @@ impl Runner {
             let mut update = None;
             for line in &lines {
                 let lower = line.text.to_ascii_lowercase();
+                if crate::platform::WRAPPED
+                    && !guest_started
+                    && output.status.kind == Kind::Play
+                    && (lower.contains("larp_gpu::") || lower.contains("larp_loader::"))
+                {
+                    guest_started = true;
+                    output.message("Game running");
+                    if minimize_window && let Some(window) = output.app.get_webview_window("main") {
+                        let _ = window.minimize();
+                    }
+                }
                 diagnostics.observe(output.status.kind, line, &lower);
+                if crate::platform::WRAPPED && output.status.kind == Kind::Shaders {
+                    diagnostics.preparation.combined(line);
+                }
                 unknown_prepare |= unsupported_preparation(&lower);
                 if output.status.kind == Kind::Shaders {
                     if let Some((done, total)) = progress(&line.text) {
@@ -334,26 +430,31 @@ impl Runner {
                 output.message(message);
             }
             if exit.is_none() {
-                exit = self
-                    .active
-                    .lock()
-                    .unwrap()
-                    .child
-                    .as_mut()
-                    .unwrap()
-                    .try_wait()?;
+                let cancelled = self.active.lock().unwrap().cancelled;
+                exit = match running.poll(cancelled) {
+                    Ok(status) => status,
+                    Err(error) => {
+                        // A failed signal must surface promptly. Keep a reaper
+                        // even when the runner outlives the operation.
+                        thread::spawn(move || {
+                            let _ = running.child.wait();
+                        });
+                        return Err(error);
+                    }
+                };
                 if exit.is_some() {
                     exited_at = Some(Instant::now());
                 }
             }
-            if exited_at.is_some_and(|time| time.elapsed() > Duration::from_secs(1)) {
+            if lines.is_empty()
+                && exited_at.is_some_and(|time| time.elapsed() > Duration::from_secs(1))
+            {
                 break;
             }
             if disconnected && exit.is_none() {
                 thread::sleep(Duration::from_millis(60));
             }
         }
-        self.active.lock().unwrap().child = None;
         Ok(RunReport {
             exit: exit.unwrap(),
             pid,
@@ -362,5 +463,43 @@ impl Runner {
             compatibility_mode: false,
             diagnostics,
         })
+    }
+}
+
+#[test]
+fn a_cancelled_reservation_does_not_cancel_the_next_operation() {
+    let runner = Runner::default();
+    let guard = runner.reserve(Kind::Shaders).unwrap();
+    assert!(runner.reserve(Kind::Play).is_err());
+    runner.stop().unwrap();
+    assert!(runner.check_cancelled().is_err());
+    assert!(runner.busy());
+    drop(guard);
+    runner.stop().unwrap();
+    let _next = runner.reserve(Kind::Play).unwrap();
+    assert!(runner.check_cancelled().is_ok());
+}
+
+#[test]
+fn terminal_event_precedes_release_even_after_stop() {
+    let runner = Runner::default();
+    for cancelled in [false, true] {
+        let guard = runner.reserve(Kind::Play).unwrap();
+        let mut status = Status::starting(Kind::Play);
+        if cancelled {
+            runner.stop().unwrap();
+        }
+        status.cancelled = runner.active.lock().unwrap().cancelled;
+        let mut events = Vec::new();
+        guard.finish(status, "finished".into(), |s| {
+            assert!(runner.busy());
+            assert!(runner.reserve(Kind::Shaders).is_err());
+            events.push(serde_json::to_value(s).unwrap());
+        });
+        assert!(!runner.busy());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["active"], false);
+        assert_eq!(events[0]["cancelled"], cancelled);
+        assert_eq!(events[0]["message"], "finished");
     }
 }

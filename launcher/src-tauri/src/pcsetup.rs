@@ -19,9 +19,11 @@ use crate::config::Config;
 
 pub(crate) mod shaders;
 mod sources;
-pub(crate) use shaders::{audit_shader_replace, check_shader_replace, release_shader_name, resolve_shader_replace_dir};
-pub(crate) use sources::{find_saves, SaveSource};
 pub(crate) use crate::platform::checks::*;
+pub(crate) use shaders::{
+    audit_shader_replace, check_shader_replace, release_shader_name, resolve_shader_replace_dir,
+};
+pub(crate) use sources::{SaveSource, find_saves};
 include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -49,8 +51,21 @@ pub struct Check {
 }
 
 impl Check {
-    pub(crate) fn new(id: &'static str, title: &'static str, status: Status, detail: impl Into<String>) -> Self {
-        Self { id, title, status, detail: detail.into(), fix: None, admin: false, reboot: false }
+    pub(crate) fn new(
+        id: &'static str,
+        title: &'static str,
+        status: Status,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            id,
+            title,
+            status,
+            detail: detail.into(),
+            fix: None,
+            admin: false,
+            reboot: false,
+        }
     }
     pub(crate) fn fix(mut self, label: &'static str, admin: bool, reboot: bool) -> Self {
         if self.status != Status::Ok {
@@ -79,13 +94,18 @@ pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str)> 
 
 #[derive(Debug, Default)]
 pub(crate) struct Facts {
+    #[cfg(windows)]
     pub(crate) gpu: String,
+    #[cfg(windows)]
     pub(crate) vendor: u32,
     pub(crate) vram_gb: f64,
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
+    #[cfg(windows)]
     pub(crate) nvidia_driver: Option<(u32, u32)>,
     /// Hardware (non-software) adapters.
+    #[cfg(windows)]
     pub(crate) adapters: usize,
+    #[cfg(windows)]
     pub(crate) ram_gb: f64,
 }
 
@@ -99,62 +119,113 @@ pub(crate) fn check_preset(facts: &Facts, console: &str, texture: &str) -> Optio
         "Series S and Texture Detail −2 levels (fixes textures staying black or blurry on 6 GB cards)".to_owned()
     };
     Some(if ok {
-        Check::new("preset", title, Status::Ok, format!("Matches the recommendation for {:.0} GB: {wanted}.", facts.vram_gb))
+        Check::new(
+            "preset",
+            title,
+            Status::Ok,
+            format!(
+                "Matches the recommendation for {:.0} GB: {wanted}.",
+                facts.vram_gb
+            ),
+        )
     } else {
-        Check::new("preset", title, Status::Warn, format!("Recommended for {:.0} GB: {wanted}.", facts.vram_gb))
-            .fix("Apply recommended", false, false)
+        Check::new(
+            "preset",
+            title,
+            Status::Warn,
+            format!("Recommended for {:.0} GB: {wanted}.", facts.vram_gb),
+        )
+        .fix("Apply recommended", false, false)
     })
 }
 
 /// Files of the game dump whose absence the title asserts on.
 const GAME_FILES: &[(&str, &str)] = &[
-    ("appdata0.rpf", "appdata0.rpf next to game_scarlett_master.exe"),
-    ("data/ttdb/graphics/ttdb_graphics.ttpf", "data/ttdb/graphics/ttdb_graphics.ttpf"),
+    (
+        "appdata0.rpf",
+        "appdata0.rpf next to game_scarlett_master.exe",
+    ),
+    (
+        "data/ttdb/graphics/ttdb_graphics.ttpf",
+        "data/ttdb/graphics/ttdb_graphics.ttpf",
+    ),
 ];
 
 pub(crate) fn check_game_files(game_dir: &Path) -> Check {
     use crate::config::GAME_EXE;
-    use std::io::Read;
 
     let title = "Game files";
     if game_dir.as_os_str().is_empty() {
-        return Check::new("gamefiles", title, Status::Info, "Choose the game folder in Settings → Game & Paths first.");
+        return Check::new(
+            "gamefiles",
+            title,
+            Status::Info,
+            "Choose the game folder in Settings → Game & Paths first.",
+        );
     }
+    check_game_executable(&game_dir.join(GAME_EXE))
+}
+
+pub(crate) fn check_game_executable(exe: &Path) -> Check {
+    use std::io::Read;
+    let game_dir = exe.parent().unwrap_or(Path::new(""));
+    let title = "Game files";
+    let name = exe.file_name().unwrap_or_default().to_string_lossy();
     // Basic DOS header sanity check only. It does not identify supported builds.
     let mut header = [0; 64];
-    if fs::File::open(game_dir.join(GAME_EXE)).and_then(|mut f| f.read_exact(&mut header)).is_err()
+    if fs::File::open(exe)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .is_err()
         || !header.starts_with(b"MZ")
     {
         return Check::new(
             "gamefiles",
             title,
             Status::Bad,
-            format!("Could not read a valid header from {GAME_EXE}. Check the game folder and verify the executable."),
+            format!(
+                "Could not read a valid header from {name}. Check the game folder and verify the executable."
+            ),
         );
     }
-    let missing: Vec<&str> = GAME_FILES.iter().filter(|(p, _)| !game_dir.join(p).is_file()).map(|(_, l)| *l).collect();
+    let missing: Vec<&str> = GAME_FILES
+        .iter()
+        .filter(|(p, _)| !game_dir.join(p).is_file())
+        .map(|(_, l)| *l)
+        .collect();
     if missing.is_empty() {
-        Check::new("gamefiles", title, Status::Ok, "The files the game checks at start are there.")
+        Check::new(
+            "gamefiles",
+            title,
+            Status::Ok,
+            "The files the game checks at start are there.",
+        )
     } else {
-        Check::new("gamefiles", title, Status::Bad, format!("Missing: {}. Re-copy your game dump.", missing.join(", ")))
+        Check::new(
+            "gamefiles",
+            title,
+            Status::Bad,
+            format!("Missing: {}. Re-copy your game dump.", missing.join(", ")),
+        )
     }
 }
 
 // Setup can fall back to the launcher directory for unrelated checks. Having
 // a root directory therefore says nothing about whether the runner is valid.
+#[cfg(windows)]
 pub(crate) fn setup_runner(exe: &Path) -> Result<&Path> {
     crate::config::validate_path("larpExe", exe)?;
     Ok(exe)
 }
 
+#[cfg(windows)]
 pub(crate) fn cpu_check(reason: String) -> Check {
     Check::new("cpu", "CPU", Status::Bad, reason)
 }
 
-#[cfg(all(test,windows))]
+#[cfg(all(test, windows))]
 mod tests_contract;
 
-#[cfg(all(test,windows))]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
@@ -167,15 +238,26 @@ mod tests {
         fs::write(&title, b"fixture").unwrap();
         fs::write(&launcher, b"fixture").unwrap();
 
-        for exe in [title.as_path(), launcher.as_path(), missing.as_path(), Path::new("relative.exe")] {
+        for exe in [
+            title.as_path(),
+            launcher.as_path(),
+            missing.as_path(),
+            Path::new("relative.exe"),
+        ] {
             assert!(setup_runner(exe).is_err(), "{}", exe.display());
             for id in ["nvprofile", "gpupref"] {
                 assert!(setup_fix(id, exe).is_err(), "{id}: {}", exe.display());
             }
         }
-        assert!(matches!(setup_fix("pagefile", &title), Ok(SetupFix::Pagefile)));
+        assert!(matches!(
+            setup_fix("pagefile", &title),
+            Ok(SetupFix::Pagefile)
+        ));
         assert!(matches!(setup_fix("hags", &title), Ok(SetupFix::Hags)));
-        assert!(matches!(setup_fix("shaders", &title), Ok(SetupFix::Shaders)));
+        assert!(matches!(
+            setup_fix("shaders", &title),
+            Ok(SetupFix::Shaders)
+        ));
     }
 
     #[test]
@@ -194,20 +276,36 @@ mod tests {
     fn pagefile_values_are_read() {
         assert_eq!(parse_pagefile(r"?:\pagefile.sys"), Pagefile::Managed);
         assert_eq!(parse_pagefile(r"C:\pagefile.sys 0 0"), Pagefile::Managed);
-        assert_eq!(parse_pagefile(r"C:\pagefile.sys 16 4096"), Pagefile::Custom(4096));
-        assert_eq!(parse_pagefile(r"C:\pagefile.sys 1024 2048\0D:\pagefile.sys 8192 32768"), Pagefile::Custom(34816));
+        assert_eq!(
+            parse_pagefile(r"C:\pagefile.sys 16 4096"),
+            Pagefile::Custom(4096)
+        );
+        assert_eq!(
+            parse_pagefile(r"C:\pagefile.sys 1024 2048\0D:\pagefile.sys 8192 32768"),
+            Pagefile::Custom(34816)
+        );
         assert_eq!(parse_pagefile(""), Pagefile::None);
         // Issue #236: configured non-C: managed pagefile drive is respected instead of assuming C:.
-        assert_eq!(managed_pagefile_drives(r"g:\pagefile.sys 0 0", None, "C:"), vec!["G:"]);
         assert_eq!(
-            managed_pagefile_drives(r"C:\pagefile.sys 1024 2048\0G:\pagefile.sys 0 0", None, "C:"),
+            managed_pagefile_drives(r"g:\pagefile.sys 0 0", None, "C:"),
+            vec!["G:"]
+        );
+        assert_eq!(
+            managed_pagefile_drives(
+                r"C:\pagefile.sys 1024 2048\0G:\pagefile.sys 0 0",
+                None,
+                "C:"
+            ),
             vec!["G:"]
         );
         assert_eq!(
             managed_pagefile_drives(r"?:\pagefile.sys", Some(r"\??\G:\pagefile.sys"), "C:"),
             vec!["G:"]
         );
-        assert_eq!(managed_pagefile_drives(r"?:\pagefile.sys", None, "C:"), vec!["C:"]);
+        assert_eq!(
+            managed_pagefile_drives(r"?:\pagefile.sys", None, "C:"),
+            vec!["C:"]
+        );
     }
 
     #[test]
@@ -228,13 +326,18 @@ mod tests {
             parse_pagefile(r"C:\pagefile.sys 16 18446744073709551615\0D:\pagefile.sys 16 4096"),
             Pagefile::Custom(u64::MAX)
         );
-        assert_eq!(parse_pagefile(r"C:\pagefile.sys 16 4096\0D:\pagefile.sys 0 0"), Pagefile::Managed);
+        assert_eq!(
+            parse_pagefile(r"C:\pagefile.sys 16 4096\0D:\pagefile.sys 0 0"),
+            Pagefile::Managed
+        );
     }
 
     #[test]
     fn reg_query_output_is_parsed() {
         let data = r"C:\pagefile.sys 16 4096\0D:\pagefile.sys 0 0";
-        let text = format!("\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\...\r\n    PagingFiles    REG_MULTI_SZ    {data}\r\n\r\n");
+        let text = format!(
+            "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\...\r\n    PagingFiles    REG_MULTI_SZ    {data}\r\n\r\n"
+        );
         assert_eq!(parse_reg_value(&text, "PagingFiles").as_deref(), Some(data));
     }
 
@@ -251,7 +354,10 @@ mod tests {
         }
         for value in ["", current, "GpuPreference=20;", "OtherGpuPreference=2;"] {
             let check = gpu_pref_check(Some(value));
-            assert_eq!((check.status, check.fix), (Status::Warn, Some("Use High performance GPU")));
+            assert_eq!(
+                (check.status, check.fix),
+                (Status::Warn, Some("Use High performance GPU"))
+            );
         }
         let unreadable = gpu_pref_check(None);
         assert_eq!((unreadable.status, unreadable.fix), (Status::Info, None));
@@ -273,7 +379,12 @@ mod tests {
 
     #[test]
     fn radeon_does_not_offer_nvidia_fixes() {
-        let facts = Facts { vendor: 0x1002, gpu: "AMD Radeon".into(), vram_gb: 12., ..Facts::default() };
+        let facts = Facts {
+            vendor: 0x1002,
+            gpu: "AMD Radeon".into(),
+            vram_gb: 12.,
+            ..Facts::default()
+        };
         let check = check_gpu(&facts);
         assert_eq!(check.status, Status::Info);
         assert!(check.fix.is_none());
@@ -293,19 +404,29 @@ mod tests {
     fn a_turned_off_pagefile_is_read_as_off() {
         // With "No paging file" on every drive PagingFiles is an empty
         // REG_MULTI_SZ, and `reg query` prints no data after the type.
-        let text = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\...\r\n    PagingFiles    REG_MULTI_SZ    \r\n\r\n";
+        let text =
+            "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\...\r\n    PagingFiles    REG_MULTI_SZ    \r\n\r\n";
         let data = parse_reg_value(text, "PagingFiles");
         assert_eq!(data.as_deref(), Some(""));
         assert_eq!(parse_pagefile(&data.unwrap()), Pagefile::None);
         // Another value that only starts with the name is not it.
-        assert_eq!(parse_reg_value("    PagingFilesOld    REG_SZ    x\r\n", "PagingFiles"), None);
-        assert_eq!(parse_reg_value("ERROR: The system was unable to find the specified registry key or value.\r\n", "PagingFiles"), None);
+        assert_eq!(
+            parse_reg_value("    PagingFilesOld    REG_SZ    x\r\n", "PagingFiles"),
+            None
+        );
+        assert_eq!(
+            parse_reg_value(
+                "ERROR: The system was unable to find the specified registry key or value.\r\n",
+                "PagingFiles"
+            ),
+            None
+        );
     }
 }
 
 #[cfg(test)]
 mod shared_tests {
-use super::*;
+    use super::*;
     #[test]
     fn presets_follow_vram() {
         assert_eq!(recommended_preset(5.9), Some(("series-s", "2 levels down")));
@@ -339,5 +460,4 @@ use super::*;
         assert_eq!(missing.status, Status::Bad);
         assert!(missing.detail.contains(GAME_FILES[0].1));
     }
-
 }

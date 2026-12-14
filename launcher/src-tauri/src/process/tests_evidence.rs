@@ -5,13 +5,14 @@ const SDK: &str = "Error: The D3D12 SDK version configuration of the host exe is
 const INIT: &str = "Error: VODKA could not initialize Direct3D 12 (0x80004005).";
 const BARRIERS: &str = "Error: VODKA requires Direct3D 12 enhanced barriers (0x887A0004).";
 const PIECES: &str = "Error: no table of the pieces' functions for this build (pieces): streamed buffers cannot be bound";
-const THROW: &str = "larp: unhandled exception 0xe06d7363 at KERNELBASE.dll+0xc56ca (C++ .J = 0x887e0003 thrown)";
+const THROW: &str =
+    "larp: unhandled exception 0xe06d7363 at KERNELBASE.dll+0xc56ca (C++ .J = 0x887e0003 thrown)";
 const XDXR: &str = "  title said: D3D12 XDXR Error:";
 const CPP: i32 = 0xE06D_7363_u32 as i32;
 
 fn diagnostics_for(kind: Kind, stderr: &[&str]) -> Diagnostics {
     let mut diagnostics = Diagnostics::default();
-    let (send, receive) = mpsc::channel();
+    let (send, receive) = mpsc::sync_channel(1024);
     read_lines(stderr.join("\r\n").as_bytes(), "stderr", send);
     for line in receive {
         diagnostics.observe(kind, &line, &line.text.to_ascii_lowercase());
@@ -298,7 +299,10 @@ fn startup_recovery_matches_explicit_d3d12_play_and_preparation_failures() {
         assert_eq!(recovery(Kind::Shaders, 1, &[text]), Some(expected));
         assert_eq!(recovery(Kind::Shaders, 1, &[HOST, text]), Some(expected));
         assert_eq!(recovery(Kind::Shaders, 0, &[text]), None);
-        assert_eq!(recovery(Kind::Shaders, 1, &[text, "Error: missing file"]), None);
+        assert_eq!(
+            recovery(Kind::Shaders, 1, &[text, "Error: missing file"]),
+            None
+        );
         for quoted in [
             format!("title said: {text}"),
             format!("INFO title: {text}"),
@@ -333,7 +337,10 @@ fn startup_recovery_follows_the_terminal_error_through_an_anyhow_backtrace() {
         "   1: vodka::main",
     ];
     for kind in [Kind::Shaders, Kind::Play] {
-        assert_eq!(recovery(kind, 1, &frames), Some(StartupError::D3d12(0x8000_4005)));
+        assert_eq!(
+            recovery(kind, 1, &frames),
+            Some(StartupError::D3d12(0x8000_4005))
+        );
         for other in ["Error: missing file", "   unrelated warning", THROW] {
             let mut lines = frames.to_vec();
             lines.push(other);
@@ -442,7 +449,8 @@ fn sdk_recovery_correlates_the_current_host_failure_with_the_final_xdxr_throw() 
     assert_eq!(recovery(Kind::Play, CPP, &[HOST, &other, XDXR]), None);
     let message = diagnose_run(Kind::Play, Some(CPP), None, &format!("{other}\n{XDXR}"));
     assert!(message.contains("out of memory") && !message.contains("Agility"));
-    let unrelated = "unhandled exception 0xe06d7363 at other.dll+0x1\ntitle said: D3D12 XDXR Error: 0x887E0003";
+    let unrelated =
+        "unhandled exception 0xe06d7363 at other.dll+0x1\ntitle said: D3D12 XDXR Error: 0x887E0003";
     assert!(!diagnose_run(Kind::Play, Some(CPP), None, unrelated).contains("Agility"));
 }
 
@@ -488,8 +496,7 @@ fn matching_crash_file_suppresses_plain_startup_recovery() {
 
 #[test]
 fn breakpoint_hints_require_the_actual_game_fault_site() {
-    let diagnose =
-        |tail: &str| diagnose_run(Kind::Play, Some(0x8000_0003_u32 as i32), None, tail);
+    let diagnose = |tail: &str| diagnose_run(Kind::Play, Some(0x8000_0003_u32 as i32), None, tail);
     let direct = "unhandled exception 0x80000003 at larp-image-test.dll+0x2219650";
     // #485: +0x2219650 was frame 1. The breakpoint was at +0x22106e0.
     let frame = "larp: unhandled exception 0x80000003 at larp-image-test.dll+0x22106e0\n\
@@ -641,8 +648,7 @@ fn play_removal_uses_only_a_fresh_matching_crash_record_without_a_stderr_fault()
     let reset = GPU_HUNG.replace("887A0006", "887A0007");
     let stale =
         format!("unix time 16, process 42\n{GPU_HUNG}\nunix time 18, process 142\n{reset}\n");
-    let current =
-        format!("{stale}unix time 19, process 42\n{reset}\n  title said: {GPU_HUNG}\n");
+    let current = format!("{stale}unix time 19, process 42\n{reset}\n  title said: {GPU_HUNG}\n");
     let generic = diagnose("", &[]);
     assert_eq!(diagnose(&stale, &[]), generic);
     assert_eq!(diagnose(&current, &[]), (RESET_NOTICE.into(), None));
@@ -665,8 +671,7 @@ fn play_removal_uses_only_a_fresh_matching_crash_record_without_a_stderr_fault()
 fn gpu_exits_keep_their_code_even_after_a_caught_panic() {
     for code in [0x887A_0005_u32, 0x887A_0006, 0x887A_0007] {
         for kind in [Kind::Play, Kind::Shaders] {
-            let text =
-                diagnose_run(kind, Some(code as i32), Some("panicked at mips.rs:42"), "");
+            let text = diagnose_run(kind, Some(code as i32), Some("panicked at mips.rs:42"), "");
             assert!(
                 text.starts_with(&format!("GPU failure (0x{code:08X})")),
                 "{text}"
@@ -712,8 +717,7 @@ fn fast_fail_needs_evidence_before_identifying_a_cause() {
     }
 }
 
-const IMPORT_TRAP: &str =
-    "larp: unimplemented import libHttpClient.GDK.dll!HCInitialize called";
+const IMPORT_TRAP: &str = "larp: unimplemented import libHttpClient.GDK.dll!HCInitialize called";
 const FAST_FAIL: Option<i32> = Some(0xC000_0409_u32 as i32);
 
 #[test]

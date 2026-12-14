@@ -175,9 +175,7 @@ impl Diagnostics {
             && self.fault.len() < 9
             && trimmed.starts_with("title said:")
         {
-            if self.sdk == Some(SdkFailure::Thrown)
-                && trimmed == "title said: d3d12 xdxr error:"
-            {
+            if self.sdk == Some(SdkFailure::Thrown) && trimmed == "title said: d3d12 xdxr error:" {
                 self.sdk = Some(SdkFailure::Xdxr);
             }
             self.fault.push(line.text.trim().to_owned());
@@ -196,9 +194,12 @@ impl Diagnostics {
             self.terminal_backtrace = true;
             return;
         }
-        if self.terminal_backtrace && lower.starts_with(' ')
+        if self.terminal_backtrace
+            && lower.starts_with(' ')
             && (trimmed.strip_prefix("at ").is_some_and(|s| s.contains(':'))
-                || trimmed.split_once(": ").is_some_and(|(n, _)| n.parse::<u32>().is_ok()))
+                || trimmed
+                    .split_once(": ")
+                    .is_some_and(|(n, _)| n.parse::<u32>().is_ok()))
         {
             return;
         }
@@ -299,7 +300,12 @@ impl Diagnostics {
             .then_some(self.archive_fault?.1)
     }
 
-    pub(super) fn startup_error(&self, kind: Kind, code: Option<i32>, tail: &str) -> Option<StartupError> {
+    pub(super) fn startup_error(
+        &self,
+        kind: Kind,
+        code: Option<i32>,
+        tail: &str,
+    ) -> Option<StartupError> {
         if kind == Kind::Profile || self.panic.is_some() {
             return None;
         }

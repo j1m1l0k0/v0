@@ -1,6 +1,6 @@
 use super::command;
 use crate::process::Output;
-use std::{path::Path,process::Command};
+use std::{path::Path, process::Command};
 pub(crate) fn ps_single_quote(text: &str) -> String {
     // PowerShell reads U+2018, U+2019, U+201A and U+201B as a single quote too.
     let mut quoted = String::with_capacity(text.len() + 2);
@@ -49,7 +49,8 @@ pub(crate) fn nvprofile_probe(gpu: Option<&str>, exe: &Path, root: &Path) -> Opt
 /// `vodka.exe` before launching Play; prompts UAC once only when exit code 2
 /// indicates the profile needs administrator privileges to be created/updated.
 pub(crate) fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
-    let Some(mut probe) = nvprofile_probe(crate::hardware::detect().gpu.as_deref(), exe, root) else {
+    let Some(mut probe) = nvprofile_probe(crate::hardware::detect().gpu.as_deref(), exe, root)
+    else {
         return;
     };
     let Ok(status) = probe.status() else {

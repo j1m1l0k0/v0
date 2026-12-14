@@ -1,5 +1,8 @@
-use std::{env,path::{Path,PathBuf}};
-use crate::config::{Config,Paths,GAME_EXE};
+use crate::config::{Config, GAME_EXE, Paths};
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
 /// Use the Windows display language, which may differ from the regional format.
 pub fn system_language() -> Option<String> {
     #[cfg(windows)]
@@ -7,7 +10,8 @@ pub fn system_language() -> Option<String> {
         use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
         let mut name = [0u16; 85];
         // SAFETY: the default sort ID is zero. The binding supplies the buffer length.
-        let n = unsafe { LCIDToLocaleName(u32::from(GetUserDefaultUILanguage()), Some(&mut name), 0) };
+        let n =
+            unsafe { LCIDToLocaleName(u32::from(GetUserDefaultUILanguage()), Some(&mut name), 0) };
         if n > 1 {
             return String::from_utf16(&name[..n as usize - 1]).ok();
         }
@@ -83,8 +87,8 @@ pub(crate) fn existing_subdir(dir: &Path, name: &str) -> Option<PathBuf> {
     (sub.is_absolute() && sub.is_dir()).then_some(sub)
 }
 
-pub(crate) fn save_candidates()->Vec<(PathBuf,String)>{
-use std::fs;
+pub(crate) fn save_candidates() -> Vec<(PathBuf, String)> {
+    use std::fs;
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         candidates.push((local.join("larp").join("data"), "LarpCity (AppData)".into()));
@@ -94,36 +98,48 @@ use std::fs;
                 continue;
             }
             for sub in fs::read_dir(entry.path()).into_iter().flatten().flatten() {
-                candidates.push((sub.path().join("data"), entry.file_name().to_string_lossy().into_owned()));
+                candidates.push((
+                    sub.path().join("data"),
+                    entry.file_name().to_string_lossy().into_owned(),
+                ));
                 for deeper in fs::read_dir(sub.path()).into_iter().flatten().flatten() {
-                    candidates.push((deeper.path().join("data"), entry.file_name().to_string_lossy().into_owned()));
+                    candidates.push((
+                        deeper.path().join("data"),
+                        entry.file_name().to_string_lossy().into_owned(),
+                    ));
                 }
             }
         }
     }
- candidates
+    candidates
 }
 
-pub(crate) fn base_dir(fallback:impl FnOnce()->anyhow::Result<PathBuf>)->anyhow::Result<PathBuf>{
- use crate::{portable_directory,use_legacy_directory};
-let legacy = Path::new("F:/UserData/larp-launcher");
-let portable = std::env::current_exe()
-    .ok()
-    .and_then(|exe| exe.parent().map(Path::to_owned))
-    .filter(|dir| portable_directory(dir));
-let base = if let Some(dir) = portable {
-    dir
-} else if use_legacy_directory(legacy, cfg!(debug_assertions)) {
-    legacy.to_owned()
-} else {
-    fallback()?
-};
-Ok(base)
+pub(crate) fn base_dir(
+    fallback: impl FnOnce() -> anyhow::Result<PathBuf>,
+) -> anyhow::Result<PathBuf> {
+    use crate::{portable_directory, use_legacy_directory};
+    let legacy = Path::new("F:/UserData/larp-launcher");
+    let portable = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_owned))
+        .filter(|dir| portable_directory(dir));
+    let base = if let Some(dir) = portable {
+        dir
+    } else if use_legacy_directory(legacy, cfg!(debug_assertions)) {
+        legacy.to_owned()
+    } else {
+        fallback()?
+    };
+    Ok(base)
 }
 
-pub(crate) fn shader_dir(root:&Path)->Option<PathBuf>{
+pub(crate) fn shader_dir(root: &Path) -> Option<PathBuf> {
     let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
     [root.join("shader-replace"), source_shaders]
         .into_iter()
         .find(|p| p.is_dir())
 }
+
+pub(crate) use crate::config::validate_path as check_path;
+
+pub(crate) use crate::config::migrate_core_exe as migrate_core;

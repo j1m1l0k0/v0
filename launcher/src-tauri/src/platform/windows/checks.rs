@@ -1,7 +1,14 @@
-use crate::{config::Config, pcsetup::{Check,Status,Facts,check_preset,setup_runner,cpu_check,check_game_files,check_shader_replace},process::command};
-use std::path::Path;
-use anyhow::{Context,Result,bail};
 pub(crate) use super::pagefile::*;
+use crate::{
+    config::Config,
+    pcsetup::{
+        Check, Facts, Status, check_game_files, check_preset, check_shader_replace, cpu_check,
+        setup_runner,
+    },
+    process::command,
+};
+use anyhow::{Context, Result, bail};
+use std::path::Path;
 // ---------------------------------------------------------------------------
 // Small Windows readers, through the tools every Windows has (reg, tasklist).
 // ---------------------------------------------------------------------------
@@ -36,7 +43,13 @@ pub(crate) fn processes() -> Vec<String> {
     run("tasklist.exe", &["/FO", "CSV", "/NH"])
         .unwrap_or_default()
         .lines()
-        .filter_map(|l| l.trim().strip_prefix('"')?.split('"').next().map(str::to_ascii_lowercase))
+        .filter_map(|l| {
+            l.trim()
+                .strip_prefix('"')?
+                .split('"')
+                .next()
+                .map(str::to_ascii_lowercase)
+        })
         .collect()
 }
 
@@ -49,7 +62,14 @@ pub(crate) fn elevated_powershell(script: &str) -> Result<()> {
         "try {{ $p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop -ArgumentList '-NoProfile','-NonInteractive','-Command','{inner}' }} catch {{ exit 1223 }}; if (-not $p) {{ exit 1223 }}; exit $p.ExitCode"
     );
     let status = command("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &outer])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &outer,
+        ])
         .status()
         .context("Starting PowerShell")?;
     if !status.success() {
@@ -60,7 +80,10 @@ pub(crate) fn elevated_powershell(script: &str) -> Result<()> {
 #[cfg(windows)]
 pub(crate) fn facts() -> Facts {
     use windows::Win32::{
-        Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory6, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE},
+        Graphics::Dxgi::{
+            CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory6,
+        },
         System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
     };
     use windows::core::Interface;
@@ -71,7 +94,10 @@ pub(crate) fn facts() -> Facts {
             let mut adapters: Vec<IDXGIAdapter1> = Vec::new();
             if let Ok(f6) = factory.cast::<IDXGIFactory6>() {
                 let mut i = 0;
-                while let Ok(a) = f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) {
+                while let Ok(a) = f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                    i,
+                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                ) {
                     adapters.push(a);
                     i += 1;
                 }
@@ -88,21 +114,28 @@ pub(crate) fn facts() -> Facts {
                 .filter(|(_, d)| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
                 // Real GPUs only: virtual display adapters (Parsec, remote
                 // desktop) have no video memory and are no choice for a game.
-                .filter(|(_, d)| d.DedicatedVideoMemory > 0 || matches!(d.VendorId, 0x10de | 0x1002 | 0x8086))
+                .filter(|(_, d)| {
+                    d.DedicatedVideoMemory > 0 || matches!(d.VendorId, 0x10de | 0x1002 | 0x8086)
+                })
                 .collect();
             facts.adapters = hardware.len();
             if let Some((adapter, desc)) = hardware.first() {
-                facts.gpu = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
+                facts.gpu = String::from_utf16_lossy(&desc.Description)
+                    .trim_end_matches('\0')
+                    .to_owned();
                 facts.vendor = desc.VendorId;
                 facts.vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
-                if desc.VendorId == 0x10de {
-                    if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
-                        facts.nvidia_driver = Some(nvidia_version(umd as u64));
-                    }
+                if desc.VendorId == 0x10de
+                    && let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID)
+                {
+                    facts.nvidia_driver = Some(nvidia_version(umd as u64));
                 }
             }
         }
-        let mut memory = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        let mut memory = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
         if GlobalMemoryStatusEx(&mut memory).is_ok() {
             facts.ram_gb = memory.ullTotalPhys as f64 / (1u64 << 30) as f64;
         }
@@ -137,7 +170,12 @@ pub(crate) fn check_gpu(facts: &Facts) -> Check {
     let vram = format!("{} · {:.0} GB VRAM", facts.gpu, facts.vram_gb);
     match facts.vendor {
         0x10de => Check::new("gpu", title, Status::Ok, vram),
-        0x1002 => Check::new("gpu", title, Status::Info, format!("{vram} · AMD Radeon (Experimental)")),
+        0x1002 => Check::new(
+            "gpu",
+            title,
+            Status::Info,
+            format!("{vram} · AMD Radeon (Experimental)"),
+        ),
         _ => Check::new("gpu", title, Status::Warn, vram),
     }
 }
@@ -163,7 +201,12 @@ pub(crate) fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<
     if facts.vendor != 0x10de {
         return None;
     }
-    let code = command(exe).current_dir(root).arg("nvprofile").status().ok()?.code();
+    let code = command(exe)
+        .current_dir(root)
+        .arg("nvprofile")
+        .status()
+        .ok()?
+        .code();
     Some(nvprofile_check(code))
 }
 
@@ -192,7 +235,15 @@ pub(crate) fn gpu_pref_value(exe: &Path) -> Result<String> {
     let mut size = 0u32;
     // SAFETY: both names are NUL-terminated. No data buffer on the size query.
     let status = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, &key, &name, RRF_RT_REG_SZ, None, None, Some(&mut size))
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &key,
+            &name,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
     };
     if status == ERROR_FILE_NOT_FOUND {
         return Ok(String::new());
@@ -220,7 +271,9 @@ pub(crate) fn gpu_pref_value(exe: &Path) -> Result<String> {
 
 pub(crate) fn gpu_preference(field: &str) -> Option<&str> {
     let (key, value) = field.split_once('=')?;
-    key.trim().eq_ignore_ascii_case("GpuPreference").then(|| value.trim())
+    key.trim()
+        .eq_ignore_ascii_case("GpuPreference")
+        .then(|| value.trim())
 }
 
 // The same REG_SZ can contain other graphics settings for this executable.
@@ -313,8 +366,19 @@ pub(crate) fn check_hags(facts: &Facts) -> Option<Check> {
 pub(crate) fn hags_check(mode: Option<u32>) -> Check {
     let title = "Hardware-accelerated GPU scheduling";
     match mode {
-        Some(2) => Check::new("hags", title, Status::Ok, "On (needed for DLSS Frame Generation)."),
-        Some(1) => Check::new("hags", title, Status::Warn, "Off: DLSS Frame Generation cannot run without it.").fix("Turn on", true, true),
+        Some(2) => Check::new(
+            "hags",
+            title,
+            Status::Ok,
+            "On (needed for DLSS Frame Generation).",
+        ),
+        Some(1) => Check::new(
+            "hags",
+            title,
+            Status::Warn,
+            "Off: DLSS Frame Generation cannot run without it.",
+        )
+        .fix("Turn on", true, true),
         // A missing override, an unknown mode or a failed read cannot establish Off (#269).
         _ => Check::new("hags", title, Status::Info, "Could not be checked."),
     }
@@ -331,10 +395,17 @@ const REMAPPERS: &[(&str, &str)] = &[
     ("joytokey.exe", "JoyToKey"),
     ("antimicrox.exe", "AntiMicroX"),
 ];
-const OVERLAYS: &[(&str, &str)] = &[("rtss.exe", "RivaTuner Statistics Server"), ("msiafterburner.exe", "MSI Afterburner")];
+const OVERLAYS: &[(&str, &str)] = &[
+    ("rtss.exe", "RivaTuner Statistics Server"),
+    ("msiafterburner.exe", "MSI Afterburner"),
+];
 
 pub(crate) fn running(list: &[(&str, &'static str)], procs: &[String]) -> Vec<&'static str> {
-    let mut found: Vec<&'static str> = list.iter().filter(|(exe, _)| procs.iter().any(|p| p == exe)).map(|(_, n)| *n).collect();
+    let mut found: Vec<&'static str> = list
+        .iter()
+        .filter(|(exe, _)| procs.iter().any(|p| p == exe))
+        .map(|(_, n)| *n)
+        .collect();
     found.dedup();
     found
 }
@@ -376,9 +447,25 @@ pub(crate) fn check_overlays(procs: &[String]) -> Option<Check> {
 
 #[cfg(windows)]
 pub(crate) fn free_gb(path: &Path) -> Option<f64> {
-    let drive = path.components().next()?.as_os_str().to_string_lossy().into_owned();
-    let text = run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &format!("(Get-PSDrive '{}').Free", drive.trim_end_matches(':'))])?;
-    text.trim().parse::<f64>().ok().map(|b| b / (1u64 << 30) as f64)
+    let drive = path
+        .components()
+        .next()?
+        .as_os_str()
+        .to_string_lossy()
+        .into_owned();
+    let text = run(
+        "powershell.exe",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("(Get-PSDrive '{}').Free", drive.trim_end_matches(':')),
+        ],
+    )?;
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .map(|b| b / (1u64 << 30) as f64)
 }
 
 pub(crate) fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
@@ -393,10 +480,15 @@ pub(crate) fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
             notes.push(format!("{:.0} GB RAM.", facts.ram_gb));
         }
     }
-    if let Some(free) = (!cache_dir.as_os_str().is_empty()).then(|| free_gb(cache_dir)).flatten() {
+    if let Some(free) = (!cache_dir.as_os_str().is_empty())
+        .then(|| free_gb(cache_dir))
+        .flatten()
+    {
         if free < 20.0 {
             status = Status::Warn;
-            notes.push(format!("Only {free:.0} GB free on the shader cache drive: keep at least 20 GB free."));
+            notes.push(format!(
+                "Only {free:.0} GB free on the shader cache drive: keep at least 20 GB free."
+            ));
         } else {
             notes.push(format!("{free:.0} GB free on the shader cache drive."));
         }
@@ -463,7 +555,10 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             elevated_powershell(
                 "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Name HwSchMode -Type DWord -Value 2",
             )?;
-            Ok("Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it.".into())
+            Ok(
+                "Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it."
+                    .into(),
+            )
         }
         SetupFix::NvProfile(exe) => {
             if let Some(reason) = crate::cpu::incompatibility(exe) {
@@ -472,15 +567,15 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             if crate::process::run_nvprofile_elevated(exe, root) {
                 Ok("NVIDIA shader cache profile applied.".into())
             } else {
-                bail!("The NVIDIA profile was not applied (administrator approval canceled or failed).")
+                bail!(
+                    "The NVIDIA profile was not applied (administrator approval canceled or failed)."
+                )
             }
         }
         SetupFix::GpuPref(exe) => {
             set_gpu_pref_high(exe).context("Windows refused the GPU preference.")?;
             Ok("vodka.exe now runs on the High performance GPU.".into())
         }
-        SetupFix::Shaders => {
-            crate::pcsetup::shaders::clean_shaders(config, root)
-        }
+        SetupFix::Shaders => crate::pcsetup::shaders::clean_shaders(config, root),
     }
 }

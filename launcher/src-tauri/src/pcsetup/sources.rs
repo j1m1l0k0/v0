@@ -77,7 +77,7 @@ fn collect_sources(
             });
         }
     }
-    found.sort_by(|a, b| b.newest.cmp(&a.newest));
+    found.sort_by_key(|source| std::cmp::Reverse(source.newest));
     found
 }
 
@@ -154,7 +154,9 @@ mod tests {
         fs::create_dir_all(&slot).unwrap();
         fs::write(slot.join("save"), b"story").unwrap();
         let case = temp.path().join("DATA");
-        assert!(collect_sources(&data, vec![(case.clone(), "case".into())], Some(&case)).is_empty());
+        assert!(
+            collect_sources(&data, vec![(case.clone(), "case".into())], Some(&case)).is_empty()
+        );
         assert!(crate::save_import::import_saves(&case, &data).is_err());
         let canonical = data.canonicalize().unwrap();
         assert!(collect_sources(&data, vec![], Some(&canonical)).is_empty());
@@ -162,7 +164,10 @@ mod tests {
     }
 
     #[cfg(any(unix, windows))]
-    #[cfg_attr(windows, ignore = "requires a temp volume that supports creating directory junctions")]
+    #[cfg_attr(
+        windows,
+        ignore = "requires a temp volume that supports creating directory junctions"
+    )]
     #[test]
     fn picker_excludes_and_deduplicates_aliased_title_directories() {
         let temp = tempfile::tempdir().unwrap();
@@ -181,8 +186,13 @@ mod tests {
                 .args(["/d", "/c", "mklink", "/J"])
                 .arg(alias.join(TITLE))
                 .arg(data.join(TITLE))
-                .output().unwrap();
-            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
         }
         assert!(crate::save_import::import_saves(&alias, &data).is_err());
 
@@ -203,7 +213,8 @@ mod tests {
         let b = root.path().join("B");
         let saves = a.join(TITLE).join("saves");
         let slot = save_layout::container_dir(&saves.join("profile/title"), "SARC0001");
-        let other = save_layout::container_dir(&b.join(TITLE).join("saves/profile/title"), "SARC0002");
+        let other =
+            save_layout::container_dir(&b.join(TITLE).join("saves/profile/title"), "SARC0002");
         let write = |slot: &Path, version: &str, name: &str, blobs: &[&str], seconds: u64| {
             let path = slot.join(version);
             fs::create_dir_all(&path).unwrap();
@@ -266,16 +277,23 @@ mod tests {
         assert_eq!(story_slots(root.path()).0, 1);
     }
 
-
     #[test]
     fn saves_import_keeps_a_backup() {
         let temp = tempfile::tempdir().unwrap();
         let larp = temp.path().join("larp").join("data");
-        let game = larp.join(TITLE).join("saves").join("0009000000000001").join("t");
+        let game = larp
+            .join(TITLE)
+            .join("saves")
+            .join("0009000000000001")
+            .join("t");
         let slot = save_layout::container_dir(&game, "SARC0001").join("v1");
         fs::create_dir_all(&slot).unwrap();
         fs::write(slot.join("0"), b"save").unwrap();
-        fs::write(slot.join("manifest"), save_layout::manifest("SARC0001", "", &["story"])).unwrap();
+        fs::write(
+            slot.join("manifest"),
+            save_layout::manifest("SARC0001", "", &["story"]),
+        )
+        .unwrap();
         let vodka = temp.path().join("vodka");
         let own = vodka.join(TITLE).join("saves").join("old");
         fs::create_dir_all(&own).unwrap();
@@ -287,9 +305,18 @@ mod tests {
 
         let message = crate::save_import::import_saves(&larp, &vodka).unwrap();
         assert!(message.contains("Imported 2"), "{message}");
-        assert!(vodka.join(TITLE).join("saves").join("0009000000000001").is_dir());
-        let backups = fs::read_dir(vodka.join(TITLE)).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("saves-backup-")).count();
+        assert!(
+            vodka
+                .join(TITLE)
+                .join("saves")
+                .join("0009000000000001")
+                .is_dir()
+        );
+        let backups = fs::read_dir(vodka.join(TITLE))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("saves-backup-"))
+            .count();
         assert_eq!(backups, 1);
     }
-
 }
