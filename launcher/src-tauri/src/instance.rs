@@ -256,6 +256,34 @@ mod tests {
     }
 
     #[test]
+    fn a_second_process_with_its_own_owner_cannot_enter_a_shared_read_only_install() {
+        const SHARED: &str = "VODKA_TEST_SHARED_INSTALL";
+        let user = tempfile::tempdir().unwrap();
+        let _owner = register(user.path(), None, || Ok(())).unwrap();
+        if let Some(path) = std::env::var_os(SHARED) {
+            let error = lock_install(Path::new(&path)).unwrap_err();
+            assert!(error.to_string().contains("already in use"));
+            return;
+        }
+        let install = tempfile::tempdir().unwrap();
+        let path = install.path().join(".vodka-install.lock");
+        fs::write(&path, []).unwrap();
+        let initial = path.metadata().unwrap().permissions();
+        let mut permissions = initial.clone();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+        let playing = lock_install(install.path()).unwrap();
+        let child = process::command(std::env::current_exe().unwrap())
+            .args(["--exact", "instance::tests::a_second_process_with_its_own_owner_cannot_enter_a_shared_read_only_install"])
+            .env(SHARED, install.path())
+            .output().unwrap();
+        drop(playing);
+        fs::set_permissions(&path, initial).unwrap();
+        assert!(child.status.success(), "{child:?}");
+        assert!(lock_install(install.path()).is_ok());
+    }
+
+    #[test]
     fn forwarded_identity_resolves_the_callers_directory_and_rejects_other_installs() {
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();

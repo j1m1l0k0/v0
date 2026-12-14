@@ -22,6 +22,7 @@ pub struct Session {
     phase: Phase,
     pending: Option<Value>,
     in_flight: bool,
+    bootstrapped: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -37,8 +38,20 @@ enum Action {
 
 impl Session {
     pub fn take_status(&mut self) -> Option<Value> {
-        self.phase = Phase::Visible;
+        self.bootstrapped = true;
+        // A WebView can finish loading after show() failed. Its listener is
+        // ready, but it must not change the lifetime of the hidden owner.
+        if self.phase == Phase::Opening {
+            self.phase = Phase::Visible;
+        }
         self.pending.take()
+    }
+
+    pub fn retry_shown(&mut self) {
+        if self.bootstrapped && self.phase == Phase::Opening {
+            self.phase = Phase::Visible;
+            self.pending = None;
+        }
     }
 
     fn request(&mut self, play: bool) -> Action {
@@ -307,6 +320,29 @@ mod tests {
         session.observe(json!({"active":false,"failed":true}));
         assert!(!session.keep_hidden_after_error());
         assert_eq!(session.phase, Phase::Exiting);
+    }
+
+    #[test]
+    fn late_bootstrap_after_failed_show_cannot_strand_the_hidden_owner() {
+        for retry in [true, false] {
+            let mut session = Session {
+                phase: Phase::Opening,
+                in_flight: true,
+                ..Session::default()
+            };
+            assert!(session.keep_hidden_after_error());
+            session.take_status();
+            assert_eq!(session.request(true), Action::Busy);
+            if retry {
+                assert_eq!(session.request(false), Action::Open);
+                session.retry_shown();
+                assert_eq!(session.request(false), Action::Focus);
+            }
+            assert_eq!(
+                session.observe(json!({"active":false, "failed":false})),
+                if retry { Action::None } else { Action::Exit }
+            );
+        }
     }
 
     #[test]
