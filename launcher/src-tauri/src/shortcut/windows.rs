@@ -7,15 +7,18 @@ use ::windows::{
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
             CoUninitialize, IPersistFile, STGM_READ,
         },
-        UI::Shell::{IShellLinkW, ShellLink},
+        UI::{
+            Shell::{IShellLinkDataList, IShellLinkW, SLDF_RUNAS_USER, ShellLink},
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
     },
     core::{HSTRING, Interface},
 };
 use anyhow::Result;
 
 pub(super) const NAME: &str = "VODKA.lnk";
+pub(super) const ALTERNATE: Option<&str> = Some("VODKA (quick play).lnk");
 const PLAY: &str = "Play VODKA";
-const UPGRADED: &str = "Play VODKA (launcher shortcut)";
 
 fn with_link<T>(action: impl FnOnce(&IShellLinkW, &IPersistFile) -> Result<T>) -> Result<T> {
     struct Apartment;
@@ -57,15 +60,28 @@ pub(super) fn inspect(path: &Path, exe: &Path) -> Result<Option<Entry>> {
         }
         let args = string(&args);
         let description = string(&description);
-        Ok(if args.is_empty() && description.is_empty() {
-            Some(Entry::Launcher)
-        } else if args == ARG && description == PLAY {
-            Some(Entry::QuickPlay)
-        } else if args == ARG && description == UPGRADED {
-            Some(Entry::Upgraded)
-        } else {
-            None
-        })
+        if args.is_empty() {
+            return Ok(Some(Entry::Launcher));
+        }
+        if args != ARG || description != PLAY {
+            return Ok(None);
+        }
+        let mut folder = [0; 32768];
+        let mut icon = [0; 32768];
+        let mut index = -1;
+        // SAFETY: read only the loaded link, with live output buffers.
+        unsafe {
+            link.GetWorkingDirectory(&mut folder)?;
+            link.GetIconLocation(&mut icon, &mut index)?;
+            let flags = link.cast::<IShellLinkDataList>()?.GetFlags()?;
+            Ok((Path::new(&string(&icon)) == exe
+                && index == 0
+                && Some(Path::new(&string(&folder))) == exe.parent()
+                && link.GetHotkey()? == 0
+                && link.GetShowCmd()? == SW_SHOWNORMAL
+                && flags & SLDF_RUNAS_USER.0 as u32 == 0)
+                .then_some(Entry::QuickPlay))
+        }
     })
 }
 
@@ -80,12 +96,25 @@ pub(super) fn write(path: &Path, exe: &Path, entry: Entry) -> Result<()> {
             link.SetIconLocation(&target, 0)?;
             if entry != Entry::Launcher {
                 link.SetArguments(&HSTRING::from(ARG))?;
-                link.SetDescription(&HSTRING::from(if entry == Entry::Upgraded {
-                    UPGRADED
-                } else {
-                    PLAY
-                }))?;
+                link.SetDescription(&HSTRING::from(PLAY))?;
             }
+            file.Save(&HSTRING::from(path), true)?;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+pub(super) fn customize(path: &Path) -> Result<()> {
+    with_link(|link, file| {
+        // SAFETY: only the test fixture is loaded and saved.
+        unsafe {
+            file.Load(&HSTRING::from(path), STGM_READ)?;
+            link.SetHotkey(0x0241)?;
+            link.SetWorkingDirectory(&HSTRING::from(path.parent().unwrap()))?;
+            link.SetIconLocation(&HSTRING::from(path), 2)?;
+            let data = link.cast::<IShellLinkDataList>()?;
+            data.SetFlags(data.GetFlags()? | SLDF_RUNAS_USER.0 as u32)?;
             file.Save(&HSTRING::from(path), true)?;
         }
         Ok(())

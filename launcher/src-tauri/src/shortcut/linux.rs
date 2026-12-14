@@ -10,9 +10,16 @@ use {
 
 #[cfg(target_os = "linux")]
 pub(super) const NAME: &str = "VODKA.desktop";
+#[cfg(target_os = "linux")]
+pub(super) const ALTERNATE: Option<&str> = None;
 
 fn desktop_entry(exe: &Path) -> Result<String> {
     let target = exe.to_str().context("The launcher path must be UTF-8.")?;
+    // GLib probes the executable before expanding even an escaped %% field.
+    ensure!(
+        !target.contains('%'),
+        "Desktop shortcuts cannot use a launcher path containing %. Move the launcher to a folder without %."
+    );
     ensure!(
         !target.contains(['=', '\n', '\r', '\t']),
         "The launcher path contains characters unsupported by desktop shortcuts."
@@ -22,7 +29,7 @@ fn desktop_entry(exe: &Path) -> Result<String> {
         .and_then(Path::to_str)
         .context("Could not locate the launcher folder.")?;
     // Exec has two escape layers (desktop string, then argument quoting).
-    // Percent signs introduce field codes. The desktop never needs a shell.
+    // The desktop never needs a shell.
     let mut quoted = String::new();
     for ch in target.chars() {
         match ch {
@@ -31,7 +38,6 @@ fn desktop_entry(exe: &Path) -> Result<String> {
                 quoted.push_str(r"\\");
                 quoted.push(ch);
             }
-            '%' => quoted.push_str("%%"),
             _ => quoted.push(ch),
         }
     }
@@ -62,9 +68,15 @@ mod tests {
 
     #[test]
     fn escapes_desktop_fields_without_a_shell() {
-        let entry = desktop_entry(Path::new("/Games 100%/$HOME/\"VODKA\"")).unwrap();
-        assert!(entry.contains("Exec=\"/Games 100%%/\\\\$HOME/\\\\\"VODKA\\\\\"\" --play\n"));
-        assert!(entry.contains("Path=/Games\\s100%/$HOME\n"));
+        let entry = desktop_entry(Path::new("/Games 100/$HOME/\"VODKA\"")).unwrap();
+        assert!(entry.contains("Exec=\"/Games 100/\\\\$HOME/\\\\\"VODKA\\\\\"\" --play\n"));
+        assert!(entry.contains("Path=/Games\\s100/$HOME\n"));
+        assert!(
+            desktop_entry(Path::new("/Games 100%/launcher"))
+                .unwrap_err()
+                .to_string()
+                .contains('%')
+        );
         assert!(desktop_entry(Path::new("/games/a\nExec=other")).is_err());
         assert!(desktop_entry(Path::new("/games/a=b")).is_err());
     }

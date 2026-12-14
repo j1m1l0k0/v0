@@ -27,7 +27,6 @@ pub enum Outcome {
     Created,
     Updated,
     Removed,
-    Restored,
     Absent,
 }
 
@@ -35,7 +34,6 @@ pub enum Outcome {
 enum Entry {
     Launcher,
     QuickPlay,
-    Upgraded,
 }
 
 pub fn launcher_path(app: &AppHandle) -> std::io::Result<PathBuf> {
@@ -82,49 +80,92 @@ fn edit(desktop: &Path, exe: &Path, remove: bool) -> Result<Outcome> {
         exe.is_absolute() && exe.is_file(),
         "Could not locate the launcher."
     );
-    let path = desktop.join(platform::NAME);
-    let existing = match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error).context("Checking the desktop shortcut"),
+    let primary = desktop.join(platform::NAME);
+    // Never rebuild an existing launcher link. Even a stock looking .lnk can
+    // contain user metadata that IShellLink cannot reproduce.
+    let mut path = primary;
+    let mut existing = inspect(&path, exe)?;
+    if let Some(second) = platform::ALTERNATE
+        && (matches!(existing, Some((Entry::Launcher, _)))
+            || (existing.is_none() && fs::symlink_metadata(desktop.join(second)).is_ok()))
+    {
+        path = desktop.join(second);
+        existing = inspect(&path, exe)?;
+    }
+    match existing {
+        Some((Entry::Launcher, _)) => {
+            anyhow::bail!("The desktop shortcut is customized. Rename it first.")
+        }
+        Some((Entry::QuickPlay, original)) if remove => remove_checked(&path, exe, original, || {}),
+        // The target, arguments and properties already match. No replacement
+        // is necessary and a concurrent desktop change cannot be overwritten.
+        Some((Entry::QuickPlay, _)) => Ok(Outcome::Updated),
+        None if remove => Ok(Outcome::Absent),
+        None => {
+            let temp = tempfile::Builder::new()
+                .suffix(platform::NAME)
+                .tempfile_in(desktop)
+                .context("Creating a temporary desktop shortcut")?
+                .into_temp_path();
+            platform::write(&temp, exe, Entry::QuickPlay)
+                .context("Writing the desktop shortcut")?;
+            temp.persist_noclobber(&path)
+                .context("Saving the desktop shortcut")?;
+            Ok(Outcome::Created)
+        }
+    }
+}
+
+fn inspect(path: &Path, exe: &Path) -> Result<Option<(Entry, same_file::Handle)>> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("Checking the desktop shortcut"),
         Ok(meta) => {
-            let entry = meta
-                .is_file()
-                .then(|| platform::inspect(&path, exe))
-                .transpose()?
-                .flatten();
-            Some(
-                entry
-                    .context("A different file named VODKA is on the desktop. Rename it first.")?,
+            if meta.is_file() {
+                let original = same_file::Handle::from_path(path)?;
+                if let Some(entry) = platform::inspect(path, exe)? {
+                    return Ok(Some((entry, original)));
+                }
+            }
+            anyhow::bail!(
+                "Another file or a customized shortcut already exists at {}. Rename it first.",
+                path.display()
             )
         }
-    };
-
-    // NSIS installs a regular launcher link under this name. Removing quick
-    // play should give that link back, without deleting the user's entry.
-    let (entry, outcome) = match (remove, existing) {
-        (true, None | Some(Entry::Launcher)) => return Ok(Outcome::Absent),
-        (true, Some(Entry::QuickPlay)) => {
-            fs::remove_file(&path).context("Removing the desktop shortcut")?;
-            return Ok(Outcome::Removed);
-        }
-        (true, Some(Entry::Upgraded)) => (Entry::Launcher, Outcome::Restored),
-        (false, None) => (Entry::QuickPlay, Outcome::Created),
-        (false, Some(Entry::QuickPlay)) => (Entry::QuickPlay, Outcome::Updated),
-        (false, Some(_)) => (Entry::Upgraded, Outcome::Updated),
-    };
-    let temp = tempfile::Builder::new()
-        .suffix(platform::NAME)
-        .tempfile_in(desktop)
-        .context("Creating a temporary desktop shortcut")?
-        .into_temp_path();
-    platform::write(&temp, exe, entry).context("Writing the desktop shortcut")?;
-    if existing.is_some() {
-        temp.persist(&path)
-    } else {
-        temp.persist_noclobber(&path)
     }
-    .context("Saving the desktop shortcut")?;
-    Ok(outcome)
+}
+
+fn remove_checked(
+    path: &Path,
+    exe: &Path,
+    original: same_file::Handle,
+    before_move: impl FnOnce(),
+) -> Result<Outcome> {
+    let dir = tempfile::Builder::new()
+        .prefix("VODKA-")
+        .tempdir_in(path.parent().unwrap())?;
+    let moved = dir.path().join(platform::NAME);
+    before_move();
+    fs::rename(path, &moved).context("Moving the desktop shortcut for verification")?;
+    // No automatic recursive cleanup after the move. An unexpected file must
+    // survive even when a third writer has already occupied the original name.
+    let dir = dir.keep();
+    let verified = matches!(inspect(&moved, exe), Ok(Some((Entry::QuickPlay, h))) if h == original);
+    drop(original);
+    if !verified || fs::remove_file(&moved).is_err() {
+        let mut recovery = tempfile::TempPath::try_from_path(&moved)?;
+        recovery.disable_cleanup(true);
+        recovery.persist_noclobber(path).with_context(|| {
+            format!(
+                "The desktop changed. The displaced file was kept at {}.",
+                moved.display()
+            )
+        })?;
+        let _ = fs::remove_dir(dir);
+        anyhow::bail!("The desktop shortcut changed or could not be removed. The file was kept.");
+    }
+    let _ = fs::remove_dir(dir);
+    Ok(Outcome::Removed)
 }
 
 #[cfg(test)]
@@ -161,18 +202,46 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn installed_launcher_link_is_restored_after_removing_quick_play() {
+    fn existing_launcher_is_preserved_byte_for_byte() {
         let (desktop, exe) = fixture();
         let dir = desktop.path();
         let path = dir.join(platform::NAME);
-        windows::write(&path, &exe, Entry::Launcher).unwrap();
-        assert_eq!(edit(dir, &exe, true).unwrap(), Outcome::Absent);
-        for _ in 0..2 {
+        for custom in [false, true] {
+            windows::write(&path, &exe, Entry::Launcher).unwrap();
+            if custom {
+                windows::customize(&path).unwrap();
+            }
+            let original = fs::read(&path).unwrap();
+            assert_eq!(edit(dir, &exe, true).unwrap(), Outcome::Absent);
+            assert_eq!(edit(dir, &exe, false).unwrap(), Outcome::Created);
             assert_eq!(edit(dir, &exe, false).unwrap(), Outcome::Updated);
-            assert!(windows::inspect(&path, &exe).unwrap() == Some(Entry::Upgraded));
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert!(dir.join(platform::ALTERNATE.unwrap()).is_file());
+            assert_eq!(edit(dir, &exe, true).unwrap(), Outcome::Removed);
+            assert_eq!(fs::read(&path).unwrap(), original);
         }
-        assert_eq!(edit(dir, &exe, true).unwrap(), Outcome::Restored);
-        assert!(windows::inspect(&path, &exe).unwrap() == Some(Entry::Launcher));
+    }
+
+    #[test]
+    fn a_replacement_during_removal_survives_even_with_identical_contents() {
+        let (desktop, exe) = fixture();
+        let path = desktop.path().join(platform::NAME);
+        for identical in [true, false] {
+            platform::write(&path, &exe, Entry::QuickPlay).unwrap();
+            let replacement = desktop.path().join("incoming");
+            if identical {
+                fs::copy(&path, &replacement).unwrap();
+            } else {
+                fs::write(&replacement, b"private file").unwrap();
+            }
+            let expected = same_file::Handle::from_path(&replacement).unwrap();
+            let (_, original) = inspect(&path, &exe).unwrap().unwrap();
+            let result = remove_checked(&path, &exe, original, || {
+                fs::rename(&replacement, &path).unwrap()
+            });
+            assert!(result.is_err());
+            assert_eq!(same_file::Handle::from_path(&path).unwrap(), expected);
+        }
     }
 
     #[test]

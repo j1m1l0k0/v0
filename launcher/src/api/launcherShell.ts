@@ -6,7 +6,7 @@ export interface WindowPreference {
 }
 
 export type CreateShortcutResult = 'created' | 'updated'
-export type RemoveShortcutResult = 'removed' | 'restored' | 'absent'
+export type RemoveShortcutResult = 'removed' | 'absent'
 
 export function createDesktopShortcut(): Promise<CreateShortcutResult> {
   return invoke<CreateShortcutResult>('create_desktop_shortcut')
