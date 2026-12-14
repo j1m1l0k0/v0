@@ -64,7 +64,8 @@ reject() {
     grep -Fq -- "$expected" "$scratch/error" || { cat "$scratch/error" >&2; exit 1; }
 }
 
-reject 'Missing Microsoft shader compiler' bash "$setup" --check
+reject 'selected runtime changed' env VODKA_EXPECTED_CORE="$scratch/other.exe" bash "$setup" --install-compiler
+reject 'Missing Microsoft shader compiler' env VODKA_EXPECTED_CORE="$package/vodka.exe" bash "$setup" --check
 [[ ! -e $RECORD.curl ]]
 compiler=$package/d3dcompiler_47.dll
 printf private > "$package/D3DCompiler_47.dll"

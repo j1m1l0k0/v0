@@ -189,7 +189,7 @@ pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
-    #[cfg(target_os="linux")]
+    #[cfg(target_os = "linux")]
     pub(crate) linux: crate::platform::Options,
     pub paths: Paths,
     pub launch: LaunchOptions,
@@ -201,7 +201,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            #[cfg(target_os="linux")]
+            #[cfg(target_os = "linux")]
             linux: Default::default(),
             paths: Paths::default(),
             launch: LaunchOptions::default(),
@@ -212,7 +212,9 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn initial(base:&Path)->Self { crate::platform::initial(base) }
+    pub fn initial(base: &Path) -> Self {
+        crate::platform::initial(base)
+    }
 
     /// Read the selected paths without migrating anything while an update owns settings.
     pub(crate) fn read_saved(base: &Path) -> Result<Option<Self>> {
@@ -232,10 +234,12 @@ impl Config {
     pub fn load(base: &Path) -> Result<Self> {
         match Self::read_saved(base)? {
             Some(mut config) => {
+                #[cfg(target_os = "linux")]
+                crate::platform::Environment::capture().populate(&mut config)?;
                 let beside = env::current_exe()
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
-                let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
+                let mut dirty = crate::platform::migrate_core(&mut config.paths, beside.as_deref());
                 let clamped = config.launch.subrender_workers.clamp(5, 8);
                 if clamped != config.launch.subrender_workers {
                     config.launch.subrender_workers = clamped;
@@ -267,13 +271,17 @@ impl Config {
 
     pub fn save(&self, base: &Path) -> Result<()> {
         self.validate()?;
-        let mut bytes = serde_json::to_vec_pretty(self)?;
+        #[cfg(target_os = "linux")]
+        let saved = &crate::platform::for_storage(self);
+        #[cfg(windows)]
+        let saved = self;
+        let mut bytes = serde_json::to_vec_pretty(saved)?;
         bytes.push(b'\n');
         settings::atomic_write(&base.join("launcher-config.json"), &bytes)
     }
 
     pub fn validate(&self) -> Result<()> {
-        #[cfg(target_os="linux")]
+        #[cfg(target_os = "linux")]
         self.linux.overrides()?;
         let options = &self.launch;
         ensure!(
@@ -484,6 +492,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(windows,test))]
 pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
     let is_legacy_name = paths
         .larp_exe

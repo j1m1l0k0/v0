@@ -51,6 +51,10 @@ layout() {
     shaders=$(linux_path "$shaders")
     [[ -f $bin/vodka.exe && -r $bin/vodka.exe ]] ||
         die "Missing $bin/vodka.exe. Extract the complete portable ZIP or build with bash linux/build.sh."
+    if [[ -n ${VODKA_EXPECTED_CORE:-} ]]; then
+        [[ $bin/vodka.exe == "$VODKA_EXPECTED_CORE" && ! -L $bin/vodka.exe ]] ||
+            die 'The selected runtime changed. Check the installation.'
+    fi
     compiler=$bin/d3dcompiler_47.dll
     for candidate in "$bin"/[dD]3[dD][cC][oO][mM][pP][iI][lL][eE][rR]_47.[dD][lL][lL]; do
         [[ -e $candidate || -L $candidate ]] || continue
