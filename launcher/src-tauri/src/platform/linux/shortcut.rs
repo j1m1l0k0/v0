@@ -1,17 +1,17 @@
-use super::ARG;
+use crate::quick_play::ARG;
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 
 #[cfg(target_os = "linux")]
 use {
-    super::Entry,
+    crate::shortcut::Entry,
     std::{fs, os::unix::fs::PermissionsExt},
 };
 
 #[cfg(target_os = "linux")]
-pub(super) const NAME: &str = "VODKA.desktop";
+pub(crate) const NAME: &str = "VODKA.desktop";
 #[cfg(target_os = "linux")]
-pub(super) const ALTERNATE: Option<&str> = None;
+pub(crate) const ALTERNATE: Option<&str> = None;
 
 fn desktop_entry(exe: &Path) -> Result<String> {
     let target = exe.to_str().context("The launcher path must be UTF-8.")?;
@@ -48,7 +48,7 @@ fn desktop_entry(exe: &Path) -> Result<String> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn inspect(path: &Path, exe: &Path) -> Result<Option<Entry>> {
+pub(crate) fn inspect(path: &Path, exe: &Path) -> Result<Option<Entry>> {
     let expected = desktop_entry(exe)?;
     Ok((fs::metadata(path)?.len() == expected.len() as u64
         && fs::read(path)? == expected.as_bytes())
@@ -56,14 +56,14 @@ pub(super) fn inspect(path: &Path, exe: &Path) -> Result<Option<Entry>> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn write(path: &Path, exe: &Path, _: Entry) -> Result<()> {
+pub(crate) fn write(path: &Path, exe: &Path, _: Entry) -> Result<()> {
     fs::write(path, desktop_entry(exe)?)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn remove(
+pub(crate) fn remove(
     path: &Path,
     exe: &Path,
     original: &same_file::Handle,

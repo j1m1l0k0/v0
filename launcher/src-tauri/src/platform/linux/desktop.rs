@@ -21,3 +21,12 @@ pub(crate) fn open(target: &OsStr) -> Result<()> {
     }
     Ok(())
 }
+
+pub(crate) fn startup_error(app: &tauri::AppHandle, message: String) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+    let handle = app.clone();
+    app.dialog()
+        .message(message)
+        .kind(MessageDialogKind::Error)
+        .show(move |_| handle.exit(1));
+}

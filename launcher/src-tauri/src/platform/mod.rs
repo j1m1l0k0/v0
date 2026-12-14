@@ -10,6 +10,11 @@ pub(crate) use linux::*;
 #[cfg(not(any(windows, target_os = "linux")))]
 compile_error!("The launcher supports Windows and Linux only.");
 
+// Exercise freedesktop quoting on both hosts.
+#[cfg(all(windows, test))]
+#[path = "linux/shortcut.rs"]
+mod linux_shortcut_tests;
+
 use crate::{Launcher, Reply, begin_operation, config::Config, reply};
 use serde::Serialize;
 use std::path::{Path, PathBuf};

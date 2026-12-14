@@ -16,8 +16,21 @@ const RESTART: &str = "--after-update=";
 const RESERVED: &str = "VODKA is restarting after an update. Try again in a moment.";
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+// Linux flock survives a concurrent fork until the child reaches exec, even
+// for CLOEXEC files. Release an acquired lock explicitly on normal completion
+// so a new operation never mistakes an unrelated fork for a running owner.
+// A process crash still relies on the kernel closing the last descriptor.
+#[derive(Debug)]
+pub(crate) struct Held(File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 struct Owner {
-    _lock: File,
+    _lock: Held,
     dir: PathBuf,
 }
 
@@ -26,16 +39,9 @@ struct Owner {
 /// another process may already have the old file open. A read-only install
 /// can use a pre-created readable lock. Without one we refuse the operation
 /// instead of silently reducing protection to the per-user instance lock.
-pub fn lock_install(root: &Path) -> Result<File> {
+pub fn lock_install(root: &Path) -> Result<Held> {
     let path = root.join(".vodka-install.lock");
-    let mut options = File::options();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
-        options.share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0);
-    }
+    let mut options = crate::platform::instance::install_options();
     let lock = options.open(&path).or_else(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             options.write(true).create(true).truncate(false).open(&path)
@@ -46,7 +52,7 @@ pub fn lock_install(root: &Path) -> Result<File> {
         "Cannot open the installation lock at {}. Use a writable folder or have its owner create a readable .vodka-install.lock file.", path.display()
     ))?;
     match lock.try_lock() {
-        Ok(()) => Ok(lock),
+        Ok(()) => Ok(Held(lock)),
         Err(TryLockError::WouldBlock) => bail!(
             "This VODKA installation is already in use. Close the other game or wait for the update to finish."
         ),
@@ -56,7 +62,7 @@ pub fn lock_install(root: &Path) -> Result<File> {
 
 // The updater can also replace a separate launcher. Never wait on the second
 // lock: a competing operation with the roots reversed must be able to fail.
-pub fn lock_install_pair(root: &Path, launcher: &Path) -> Result<(File, Option<File>)> {
+pub fn lock_install_pair(root: &Path, launcher: &Path) -> Result<(Held, Option<Held>)> {
     let runtime = lock_install(root)?;
     let folder = launcher.parent().context("Missing launcher folder")?;
     let separate = if same_file::is_same_file(root, folder)? {
@@ -159,7 +165,7 @@ fn register(
         fs::remove_file(dir.join("restart"))?;
     }
     Ok(Owner {
-        _lock: lock,
+        _lock: Held(lock),
         dir: dir.to_owned(),
     })
 }
@@ -237,6 +243,20 @@ pub fn restart(app: &AppHandle, exe: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unrelated_fork_cannot_extend_owner_or_installation_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = register(dir.path(), None, || Ok(())).unwrap();
+        let installation = lock_install(dir.path()).unwrap();
+        // Duplicate the open file descriptions just as a concurrent fork does.
+        let _owner_copy = owner._lock.0.try_clone().unwrap();
+        let _install_copy = installation.0.try_clone().unwrap();
+        drop((owner, installation));
+        let _next = register(dir.path(), None, || Ok(())).unwrap();
+        let _next_install = lock_install(dir.path()).unwrap();
+    }
 
     #[test]
     fn shared_installation_is_exclusive_across_distinct_user_directories() {

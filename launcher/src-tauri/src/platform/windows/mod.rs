@@ -1,5 +1,7 @@
+pub(crate) mod instance;
+pub(crate) mod shortcut;
 mod desktop;
-pub(crate) use desktop::open;
+pub(crate) use desktop::{open, startup_error};
 pub(crate) mod checks;
 mod launch;
 mod pagefile;

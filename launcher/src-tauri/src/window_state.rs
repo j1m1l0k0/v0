@@ -251,7 +251,12 @@ pub fn open(app: &AppHandle) -> anyhow::Result<()> {
     let webview = tauri::WebviewWindowBuilder::from_config(app, config)?
         .data_directory(webview_directory(base)?)
         .visible(false)
-        .build()?;
+        .build();
+    #[cfg(target_os = "linux")]
+    let webview = webview.map_err(|e| anyhow::anyhow!(
+        "Cannot create the launcher window. Check WebKitGTK 4.1 and your desktop session. You can also use linux/run.sh. {e}"
+    ));
+    let webview = webview?;
     let window = webview.as_ref().window();
     if let Some(p) = restore {
         // Placement is best effort. Some compositors do not allow positioning.
