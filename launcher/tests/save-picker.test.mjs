@@ -26,7 +26,7 @@ function fixture() {
     bindingsRevision: 0, bindingsState: { keys: {} }, bindingsSource: { path: 'A/bindings.ini' },
     bindingsLoading: false, capturingBind: null, bindingsReloads: 0,
     document: {}, getLanguage: () => 'en', settingValue: () => '', t: key => 'translated ' + key, tx: key => key, esc: String, backendText: String,
-    el() {}, renderNotice() {}, updateSetupBadge() {}, flushPendingWrites() {}, saveConfig() {},
+    el() {}, renderNotice() {}, updateSetupBadge() {}, updateSystemBadge() {}, flushPendingWrites() {}, saveConfig() {},
     refreshSettings() {}, refreshReady() {}, renderPane() { state.html = state.renderSaves() },
     refreshBindings() { state.bindingsReloads++ },
     open: async () => state.pick,

@@ -3,10 +3,10 @@ import { setNotice, updateSyncPill } from '../feedback'
 import { t } from '../i18n'
 import { flushSettingWrites, saveConfig } from '../persistence'
 import {
-  el, formatChoiceLabel, formatSliderReadout, launchChoiceLabel, replaceContent, settingValue, tx,
+  el, focusPath, formatChoiceLabel, formatSliderReadout, launchChoiceLabel, replaceContent, settingValue, tx,
 } from '../render'
 import { state } from '../state'
-import type { LaunchOptions } from '../types'
+import type { LaunchOptions, SettingsTab } from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
 import { persistBindings } from './keybinds'
@@ -234,11 +234,17 @@ function drawSettingsTabContent(): void {
   if (host.querySelector('[data-process], [data-runtime]')) views.updateChrome()
 }
 
-export function clearSettingsFilters(): void {
+export function selectSettingsSection(section: SettingsTab, selectTab: (tab: 'Settings') => void, path?: string): void {
+  state.capturingBind = null
   state.search = ''
   state.changedOnly = false
-  const input = el<HTMLInputElement>('setting-search')
-  if (input) input.value = ''
+  state.settingsTab = path ? 'folders' : section
+  if (state.tab === 'Settings') drawSettingsTabContent()
+  else selectTab('Settings')
+  const canvas = el('canvas')
+  if (canvas) canvas.scrollTop = 0
+  if (path) focusPath(path)
+  else el('category-' + section)?.focus()
 }
 
 export function handleSettingsShortcut(event: KeyboardEvent): boolean {

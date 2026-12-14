@@ -1,4 +1,3 @@
-import { backendText } from './backend-text'
 import { icons, pathsReady } from './controls'
 import { firstRunPlayHint, firstRunReady } from './pages/first-run'
 import { t } from './i18n'
@@ -48,8 +47,15 @@ function statusText(): string {
     return t('Running · {0}', start ? formatDuration(Date.now() - start) : '00:00')
   }
   if (state.starting) return t('Starting…')
-  if (state.runtimeBusy) return state.runtimeProgress?.message
-    ? t('Installing · {0}', backendText(state.runtimeProgress.message)) : t('Installing runtimes…')
+  if (state.runtimeBusy) {
+    const progress = state.runtimeProgress
+    if (!progress) return t('Installing runtimes…')
+    const pkg = state.packages.find(item => item.id === progress.id)
+    const label = t('Installing · {0}', pkg ? t(pkg.title) : progress.id)
+    return progress.total && progress.total > 0
+      ? label + ' · ' + Math.min(100, Math.round(progress.bytes * 100 / progress.total)) + '%'
+      : label
+  }
   if (!firstRunReady()) return firstRunPlayHint()
   return ''
 }
@@ -61,6 +67,12 @@ function updateTopbarLiveChip(): void {
   status.hidden = !text
   el('rail-status-text')!.textContent = text
   el('rail-status-dot')!.className = state.stopping || (!state.ready && !isBusyProcess()) ? 'dot warn' : 'dot live'
+}
+
+let focusAfterStart = false
+
+function requestPlayAfterFocus(): void {
+  focusAfterStart = true
 }
 
 function updateActionbar(): void {
@@ -81,6 +93,7 @@ function updateActionbar(): void {
   const more = el<HTMLButtonElement>('launch-more')!
   more.hidden = active
   more.disabled = blocked
+  more.classList.toggle('primary', !main.disabled)
   if (active) el('launch-menu')?.hidePopover()
   const now = el('launch-now')
   if (now) now.textContent = shadersReady() ? t('Play') : t('Play now (may stutter)')
@@ -90,8 +103,15 @@ function updateActionbar(): void {
   const after = el<HTMLInputElement>('play-after')!
   after.checked = playWhenDone()
   after.disabled = !state.ready || state.stopping
+  // The launcher can receive the first process event before or after start returns.
+  if (focusAfterStart && preparing && !after.disabled) {
+    focusAfterStart = false
+    if (document.activeElement === document.body || document.activeElement === more) after.focus()
+  } else if (!state.starting && !playWhenDone()) {
+    focusAfterStart = false
+  }
   updateTopbarLiveChip()
   if (preparing) updateShaderDrawer()
 }
 
-export { actionbar, updateActionbar, updateTopbarLiveChip }
+export { actionbar, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip }

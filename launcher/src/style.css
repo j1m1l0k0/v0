@@ -2116,17 +2116,27 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 }
 
 .log-src {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
   font-size: 10.5px;
   letter-spacing: 0.05em;
   color: var(--fg-muted);
   user-select: none;
 }
 
-.log-row[data-level="warn"] .log-msg {
+.log-severity svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+}
+
+.log-row[data-level="warn"] :is(.log-msg, .log-severity) {
   color: var(--warn);
 }
 
-.log-row[data-level="error"] .log-msg {
+.log-row[data-level="error"] :is(.log-msg, .log-severity) {
   color: var(--danger);
 }
 

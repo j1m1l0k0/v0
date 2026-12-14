@@ -396,6 +396,8 @@ html[dir="rtl"] .nav-item {
   background: var(--accent-fg);
 }
 
+.compact-update { display: none; }
+
 .rail-update-ver {
   font-family: var(--font-sans);
   font-size: 13px;
@@ -1660,6 +1662,17 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
     font-size: 10px;
   }
 
+  .has-update .rail-update-ver { display: none; }
+  .compact-update {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    font-size: 10px;
+    overflow-wrap: anywhere;
+  }
+  .compact-update svg { width: 14px; height: 14px; }
+
   .setting-row,
   .runtime-row {
     grid-template-columns: minmax(0, 1fr);
@@ -1830,7 +1843,7 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   background: var(--raise-hi);
 }
 
-.action-menu button:disabled { color: var(--fg-subtle); }
+.action-menu button:disabled, .action-menu button[aria-disabled="true"] { color: var(--fg-muted); cursor: default; }
 .action-menu svg, .update-banner-head > svg { width: 16px; height: 16px; flex: none; }
 .action-menu p { padding: 10px; color: var(--fg-muted); font-size: 13px; overflow-wrap: anywhere; }
 .action-menu .error { color: var(--danger); }
@@ -1878,6 +1891,7 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 }
 
 #launch-more svg { transform: rotate(180deg); }
+#launch-more:not(.primary) { border-inline-start-color: var(--line); }
 .shader-progress { flex: 1; min-width: 0; max-width: 420px; }
 .shader-progress > div:first-child {
   display: flex;

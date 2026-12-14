@@ -74,7 +74,7 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
   const actions: NoticeAction[] = []
   if (missingFixes.length > 0) {
     actions.push({ label: t('Apply missing fixes ({0})', missingFixes.length), action: 'setup-apply-all', primary: true })
-    actions.push({ label: t('Open PC Setup'), action: 'notice-open-setup' })
+    actions.push({ label: 'Open System', action: 'notice-open-setup' })
   }
 
   if (isPagefileOom) {
@@ -84,7 +84,7 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
         text: t('Windows ran out of virtual memory (os error 1455). {0} Click below to set your pagefile to System Managed, then restart Windows.', backendText(pf.detail)),
         actions: [
           { label: 'Set Pagefile to System Managed', action: 'setup-pagefile', primary: true },
-          { label: 'Open PC Setup', action: 'notice-open-setup' },
+          { label: 'Open System', action: 'notice-open-setup' },
           { label: 'Open Logs Folder', action: 'open-logs' },
         ],
       }
@@ -95,7 +95,7 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
     return {
       text: t('Windows ran out of virtual memory (os error 1455). Commit limit was exhausted. {0}', detail),
       actions: [
-        { label: 'Open PC Setup', action: 'notice-open-setup' },
+        { label: 'Open System', action: 'notice-open-setup' },
         { label: 'Open Logs Folder', action: 'open-logs' },
       ],
     }
@@ -107,12 +107,12 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
     if (missingFixes.length > 0) {
       const names = missingFixes.map(c => t(c.title)).join(', ')
       return {
-        text: t('{0}. Review these items in PC Setup and try again: {1}.', prefix, names),
+        text: t('{0}. Review {1} under PC recommendations in System and try again.', prefix, names),
         actions: [...actions, { label: t('Open Logs Folder'), action: 'open-logs' }],
       }
     }
 
-    // All PC Setup fixes are already applied — only suggest settings not yet lowered.
+    // All PC fixes are already applied — only suggest settings not yet lowered.
     const tips: string[] = []
     const tex = String(settingValue('texture_detail') ?? 'default').toLowerCase()
     if (tex === 'default' || tex === 'full' || tex === '0') tips.push(t('lower Texture Detail (-1 or -2)'))
@@ -126,7 +126,7 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
       tips.push(t('try Series S profile to cut VRAM usage'))
     }
     if (warnings.length > 0) {
-      tips.push(t('check {0} in PC Setup', warnings.map(w => t(w.title)).join(', ')))
+      tips.push(t('check {0} under PC recommendations in System', warnings.map(w => t(w.title)).join(', ')))
     }
     tips.push(t('close browsers and overlays (Discord, GeForce Experience, RivaTuner)'))
 
@@ -223,6 +223,18 @@ function createLogRowElement(line: StoredLogLine, highlights?: RegExp): HTMLDivE
   src.className = 'log-src'
   src.textContent = line.category
   src.title = line.source
+  if (line.level === 'warn' || line.level === 'error') {
+    const warning = line.level === 'warn'
+    const marker = document.createElement('span')
+    marker.className = 'log-severity'
+    marker.title = warning ? t('Warning') : t('Error')
+    marker.setAttribute('role', 'img')
+    marker.setAttribute('aria-label', marker.title)
+    marker.innerHTML = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+      ${warning ? '<path d="M8 1.5 15 14H1Z M8 6v3 M8 11.5v.1"/>' : '<circle cx="8" cy="8" r="6.5"/><path d="m5.5 5.5 5 5m0-5-5 5"/>'}
+    </svg>`
+    src.append(marker)
+  }
 
   const msg = document.createElement('span')
   msg.className = 'log-msg'
