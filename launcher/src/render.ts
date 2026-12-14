@@ -3,6 +3,8 @@ import {
   allowsNative,
   automaticSwitchOptions,
   fovSlider,
+  percentageKeys,
+  percentageSlider,
   friendlyDescriptions,
   icons,
   isBinarySwitchDef,
@@ -242,6 +244,10 @@ function formatSliderReadout(
   key: string,
   val: string,
 ): { text: string; isDefault: boolean; index: number; min: number; max: number; pct: number } {
+  if (percentageKeys.has(key)) {
+    const def = state.definitions.get(key)
+    return percentageSlider(def?.choices ?? [], val, def?.defaultDetail ?? '100%')
+  }
   if (key === 'first_person_fov') {
     return fovSlider(state.definitions.get(key)?.choices ?? [], val, t('Default'))
   }
@@ -352,7 +358,7 @@ function renderTitleSettingRow(def: Definition): string {
   let controlHtml = ''
   let cellClass = 'setting-control-cell'
 
-  if (!isRes && (def.key === 'upscaler_sharpening' || def.key === 'gamma' || def.key === 'first_person_fov')) {
+  if (!isRes && (def.key === 'upscaler_sharpening' || def.key === 'gamma' || def.key === 'first_person_fov' || percentageKeys.has(def.key))) {
     const sl = formatSliderReadout(def.key, current)
     controlHtml = `
       <div class="slider-control">
@@ -401,7 +407,7 @@ function renderTitleSettingRow(def: Definition): string {
             : `<label class="setting-label" for="${id}">${tx(def.label)}</label>`}
           <span class="mod-dot" title="${esc(t('Modified from default'))}"></span>
         </div>
-        ${def.advanced ? '' : '<p class="setting-desc">' + tx(desc) + '</p>'}
+        ${def.advanced || !desc ? '' : '<p class="setting-desc">' + tx(desc) + '</p>'}
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
@@ -520,7 +526,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
             : `<label class="setting-label" for="${id}">${tx(field.label)}</label>`}
           <span class="mod-dot" title="${esc(t('Modified from default'))}"></span>
         </div>
-        <p class="setting-desc">${esc(t(desc))}</p>
+        ${desc ? '<p class="setting-desc">' + tx(desc) + '</p>' : ''}
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
@@ -583,11 +589,12 @@ function renderFieldByKey(key: string): string {
 
 // Keep the same keyboard target through synchronous UI redraws. A reset button
 // disappears when the value returns to its default, so focus its control instead.
-function replaceContent(host: HTMLElement, html: string): void {
+function replaceContent(host: HTMLElement, html: string | DocumentFragment): void {
   const active = document.activeElement
   const previous = active instanceof HTMLElement && host.contains(active) ? active : null
   const rowKey = previous?.dataset.revertKey ?? previous?.dataset.clearPath
-  host.innerHTML = html
+  if (typeof html === 'string') host.innerHTML = html
+  else host.replaceChildren(html)
   if (!previous) return
   const next = rowKey
     ? el('path-' + rowKey) ?? host.querySelector<HTMLElement>(`[data-row-key="${CSS.escape(rowKey)}"] :is(input, select, [role="radio"][tabindex="0"])`)

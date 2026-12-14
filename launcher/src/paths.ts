@@ -52,7 +52,7 @@ async function refreshReady(): Promise<void> {
     views.updateChrome()
   } else {
     if (state.tab === 'Settings' && state.settingsTab === 'advanced') drawSettingsTabContent()
-    if (state.tab === 'Settings' && state.settingsTab === 'game') {
+    if (state.tab === 'Settings' && (state.settingsTab === 'folders' || state.search || state.changedOnly)) {
       // A blur can finish validation between mousedown and click. Leave the
       // controls mounted and refresh only the path indicators.
       for (const key of gameTabPathKeys) {

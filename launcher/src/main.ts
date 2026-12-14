@@ -1,5 +1,5 @@
 import type { DiagnosticLogLine, DiagnosticStatus } from './api/diagnostics'
-import { fovSetting, titleSwitchOff } from './controls'
+import { fovSetting, percentageKeys, titleSwitchOff } from './controls'
 import { setNotice } from './feedback'
 import { setLanguage, t } from './i18n'
 import { type ModChange } from './mods'
@@ -24,7 +24,10 @@ import {
 } from './pages/play'
 import { refreshSaveSources } from './pages/saves'
 import {
+  clearSettingsFilters,
   drawSettingsTabContent,
+  handleSettingsShortcut,
+  syncSettingsCounts,
   handleLaunchInput,
   refreshSettingsViewPreservingFocus,
   setLaunchOptionValue,
@@ -108,13 +111,16 @@ function wireEvents(): void {
           b.setAttribute('aria-checked', String(selected))
           b.tabIndex = selected ? 0 : -1
         }
+        if (state.changedOnly) drawSettingsTabContent()
+        else syncSettingsCounts()
         await applyUiScale()
         return
       } else if (handleBindingClick(button)) {
         return
       } else if (button.dataset.jumpSettings) {
         state.capturingBind = null
-        state.settingsTab = button.dataset.jumpSettings as SettingsTab
+        clearSettingsFilters()
+        state.settingsTab = button.dataset.focusPath ? 'folders' : button.dataset.jumpSettings as SettingsTab
         selectTab('Settings')
         if (button.dataset.focusPath) focusPath(button.dataset.focusPath)
         else el('category-' + state.settingsTab)?.focus()
@@ -123,6 +129,7 @@ function wireEvents(): void {
         selectTab(button.dataset.tab, button.getAttribute('role') !== 'tab')
       } else if (button.dataset.settingsTab) {
         state.capturingBind = null
+        clearSettingsFilters()
         state.settingsTab = button.dataset.settingsTab as SettingsTab
         drawSettingsTabContent()
         const canvas = el('canvas')
@@ -175,7 +182,8 @@ function wireEvents(): void {
         applyThemeToDocument(state.config.theme)
         drawPaletteDrawer()
         updatePaletteTrigger()
-        await saveConfig()
+        if (state.changedOnly) drawSettingsTabContent()
+        await saveConfig(t('Color Theme'))
       }
     } catch (error) {
       setNotice(error, true)
@@ -191,6 +199,8 @@ function wireEvents(): void {
       void changeMods(() => setMod(action, checked))
     } else if (target.dataset.autoscroll && target instanceof HTMLInputElement) {
       setAutoScroll(target.checked)
+    } else if (target.dataset.kbRange && state.changedOnly) {
+      drawSettingsTabContent()
     } else if (target.dataset.launcherLanguage) {
       void changeLanguage(target.value).catch(error => setNotice(error, true))
     } else if (target.dataset.path) {
@@ -208,6 +218,8 @@ function wireEvents(): void {
     } else if (target.dataset.option) {
       handleLaunchInput(target, target.dataset.option as keyof LaunchOptions)
     } else if (handleBindingChange(target)) {
+      syncSettingsCounts()
+      if (state.changedOnly && !target.closest('.is-modified')) drawSettingsTabContent()
       return
     } else if (target.dataset.swatchHex) {
       const token = target.dataset.swatchHex
@@ -227,8 +239,9 @@ function wireEvents(): void {
       // Invalidate older checks as soon as typing resumes, before the next blur.
       state.cacheEdit = { value: target.value }
     } else if (target.id === 'setting-search') {
-      if (!state.search.trim()) state.untestedOpen = !!el<HTMLDetailsElement>('advanced-disclosure')?.open
       state.search = target.value
+      const canvas = el('canvas')
+      if (canvas) canvas.scrollTop = 0
       drawSettingsTabContent()
     } else if (target.dataset.slider) {
       const key = target.dataset.slider
@@ -240,11 +253,16 @@ function wireEvents(): void {
       } else if (key === 'first_person_fov') {
         saveTitleSetting(key, fovSetting(state.definitions.get(key)?.choices ?? [], idx), undefined, 180)
         syncSliderInPlace(key)
+      } else if (percentageKeys.has(key)) {
+        const choice = state.definitions.get(key)?.choices[idx]
+        if (choice) saveTitleSetting(key, choice, undefined, 180)
+        syncSliderInPlace(key)
       } else if (key === 'gamma') {
         saveTitleSetting(key, String(idx), undefined, 180)
         syncSliderInPlace(key)
       }
     } else if (handleBindingRange(target)) {
+      syncSettingsCounts()
       return
     } else if (target.dataset.swatchPicker) {
       const key = target.dataset.swatchPicker
@@ -267,9 +285,7 @@ function wireEvents(): void {
       const target = event.target as HTMLElement
       if (target.id === 'palette-tokens-disclosure') {
         state.tokensOpen = (target as HTMLDetailsElement).open
-      } else if (target.id === 'advanced-disclosure') {
-        state.untestedOpen = (target as HTMLDetailsElement).open
-      } else if (target.id === 'kb-look-disclosure') {
+      } else if (target.id === 'kb-look-disclosure' && !state.search.trim() && !state.changedOnly) {
         state.lookKeysOpen = (target as HTMLDetailsElement).open
       }
     },
@@ -302,9 +318,9 @@ function wireEvents(): void {
         return
       }
 
+      if (handleSettingsShortcut(event)) return
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault()
-        state.settingsTab = 'advanced'
         if (state.tab !== 'Settings') selectTab('Settings')
         else drawSettingsTabContent()
         el<HTMLInputElement>('setting-search')?.focus()

@@ -14,6 +14,7 @@ type Views = {
   updateQuickGraphics(): void
   updateFactsBar(): void
   drawSettingsTabContent(): void
+  syncSettingsCounts(): void
   refreshSettingsViewPreservingFocus(): void
 }
 
