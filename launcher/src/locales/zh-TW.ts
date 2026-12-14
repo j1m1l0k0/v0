@@ -108,6 +108,7 @@ export default {
   "Slots that will be replaced": "將覆寫的存檔欄位",
   "No current slots will be replaced.": "不會覆寫現有的存檔欄位。",
   "Restore this backup?": "要還原此備份嗎？",
+  "Restore backup": "還原備份",
   "This replaces all current saves with the contents of this backup.": "此備份的內容將取代目前的所有存檔。",
   "Needs repair": "需要修復",
   "More actions for {0}": "{0} 的更多動作",

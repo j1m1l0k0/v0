@@ -108,6 +108,7 @@ export default {
   "Slots that will be replaced": "덮어쓸 슬롯",
   "No current slots will be replaced.": "덮어쓸 기존 슬롯이 없습니다.",
   "Restore this backup?": "이 백업을 복원할까요?",
+  "Restore backup": "백업 복원",
   "This replaces all current saves with the contents of this backup.": "현재 세이브를 모두 이 백업의 내용으로 교체합니다.",
   "Needs repair": "복구 필요",
   "More actions for {0}": "{0} 추가 작업",

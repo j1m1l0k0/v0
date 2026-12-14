@@ -106,6 +106,7 @@ export default {
   "Slots that will be replaced": "Slot che verranno sovrascritti",
   "No current slots will be replaced.": "Nessuno slot attuale verrà sovrascritto.",
   "Restore this backup?": "Ripristinare questa copia di sicurezza?",
+  "Restore backup": "Ripristina copia",
   "This replaces all current saves with the contents of this backup.": "Il contenuto della copia sostituirà tutti i salvataggi attuali.",
   "Needs repair": "Da riparare",
   "More actions for {0}": "Altre azioni per {0}",

@@ -106,6 +106,7 @@ export default {
   "Slots that will be replaced": "Ranuras que se sobrescribirán",
   "No current slots will be replaced.": "No se sobrescribirá ninguna ranura actual.",
   "Restore this backup?": "¿Restaurar esta copia de seguridad?",
+  "Restore backup": "Restaurar copia",
   "This replaces all current saves with the contents of this backup.": "El contenido de esta copia sustituirá todas tus partidas actuales.",
   "Needs repair": "Requiere reparación",
   "More actions for {0}": "Más acciones para {0}",

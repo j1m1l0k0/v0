@@ -106,6 +106,7 @@ export default {
   "Slots that will be replaced": "Folgende Speicherplätze werden überschrieben",
   "No current slots will be replaced.": "Keine Speicherplätze werden überschrieben.",
   "Restore this backup?": "Diese Sicherung wiederherstellen?",
+  "Restore backup": "Sicherung wiederherstellen",
   "This replaces all current saves with the contents of this backup.": "Die Sicherung ersetzt alle aktuellen Spielstände.",
   "Needs repair": "Reparatur nötig",
   "More actions for {0}": "Weitere Aktionen für {0}",

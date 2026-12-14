@@ -107,6 +107,7 @@ export default {
   "Slots that will be replaced": "将被覆盖的存档位",
   "No current slots will be replaced.": "不会覆盖现有存档位。",
   "Restore this backup?": "还原此备份？",
+  "Restore backup": "恢复备份",
   "This replaces all current saves with the contents of this backup.": "此备份的内容将替换所有当前存档。",
   "Needs repair": "需要修复",
   "More actions for {0}": "{0} 的更多操作",

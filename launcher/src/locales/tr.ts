@@ -106,6 +106,7 @@ export default {
   "Slots that will be replaced": "Üzerine yazılacak yuvalar",
   "No current slots will be replaced.": "Mevcut yuvaların üzerine yazılmayacak.",
   "Restore this backup?": "Bu yedek geri yüklensin mi?",
+  "Restore backup": "Yedeği geri yükle",
   "This replaces all current saves with the contents of this backup.": "Mevcut tüm kayıtların yerini bu yedeğin içeriği alacak.",
   "Needs repair": "Onarım gerekli",
   "More actions for {0}": "{0} için diğer işlemler",

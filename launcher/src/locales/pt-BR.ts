@@ -106,6 +106,7 @@ export default {
   "Slots that will be replaced": "Slots que serão substituídos",
   "No current slots will be replaced.": "Nenhum slot atual será substituído.",
   "Restore this backup?": "Restaurar este backup?",
+  "Restore backup": "Restaurar backup",
   "This replaces all current saves with the contents of this backup.": "O conteúdo deste backup substituirá todos os saves atuais.",
   "Needs repair": "Precisa de reparo",
   "More actions for {0}": "Mais ações para {0}",

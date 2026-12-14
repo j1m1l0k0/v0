@@ -59,5 +59,5 @@ export function confirmSaveRestore(backup: SaveBackup): Promise<boolean> {
   return confirmChange(t('Restore this backup?'), `
     <p>${esc(saveDate(backup.created))} · ${esc(slotCount(backup.slots))}</p>
     <p class="save-path"><bdi dir="ltr">${esc(backup.id)}</bdi></p>
-    <p>${tx('This replaces all current saves with the contents of this backup.')}</p>`, t('Restore'))
+    <p>${tx('This replaces all current saves with the contents of this backup.')}</p>`, t('Restore backup'))
 }

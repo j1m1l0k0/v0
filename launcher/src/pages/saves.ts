@@ -90,7 +90,7 @@ function backupRow(backup: SaveBackup, destination: string, disabled: string): s
       <p class="runtime-detail">${esc(slotCount(backup.slots))} · ${esc(saveReason(backup.reason))}</p>
     </div>
     <div class="runtime-actions" role="group" aria-label="${esc(date)}">
-      <button type="button" class="btn sm" data-action="saves-restore" ${attrs}${disabled}>${tx('Restore')}</button>
+      <button type="button" class="btn sm" data-action="saves-restore" ${attrs}${disabled}>${tx('Restore backup')}</button>
       <button type="button" class="btn sm icon-only ghost" data-action="saves-open" ${attrs} title="${tx('Open folder')}" aria-label="${tx('Open folder')}">${icons.folder}</button>
     </div>
   </article>`
@@ -163,7 +163,7 @@ function renderSaves(): string {
       ${busy ? `<p class="runtime-detail" role="status">${busy}</p>` : ''}
       ${undo ? `<div class="runtime-actions save-undo" role="status">
         <span class="runtime-detail">${tx('Previous saves backed up as {0}', undo)}</span>
-        ${backups?.some(b => b.id === undo) ? `<button type="button" class="btn sm" data-action="saves-restore" data-backup="${esc(undo)}" ${destination}${disabled}>${tx('Restore')}</button>` : ''}
+        ${backups?.some(b => b.id === undo) ? `<button type="button" class="btn sm" data-action="saves-restore" data-backup="${esc(undo)}" ${destination}${disabled}>${tx('Restore backup')}</button>` : ''}
       </div>` : ''}
     </section>
     <section aria-labelledby="save-source-heading">

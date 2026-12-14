@@ -106,6 +106,7 @@ export default {
   "Slots that will be replaced": "Miejsca zapisu do nadpisania",
   "No current slots will be replaced.": "Żadne miejsce zapisu nie zostanie nadpisane.",
   "Restore this backup?": "Przywrócić tę kopię?",
+  "Restore backup": "Przywróć kopię",
   "This replaces all current saves with the contents of this backup.": "Zawartość tej kopii zastąpi wszystkie obecne zapisy.",
   "Needs repair": "Wymaga naprawy",
   "More actions for {0}": "Więcej działań dla {0}",

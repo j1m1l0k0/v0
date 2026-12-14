@@ -107,6 +107,7 @@ export default {
   "Slots that will be replaced": "Слоты, которые будут заменены",
   "No current slots will be replaced.": "Ни один текущий слот не будет заменён.",
   "Restore this backup?": "Восстановить эту копию?",
+  "Restore backup": "Восстановить копию",
   "This replaces all current saves with the contents of this backup.": "Содержимое копии заменит все текущие сохранения.",
   "Needs repair": "Требуется исправление",
   "More actions for {0}": "Другие действия для {0}",

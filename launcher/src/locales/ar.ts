@@ -106,6 +106,7 @@ export default {
   "Slots that will be replaced": "خانات الحفظ التي ستُستبدل",
   "No current slots will be replaced.": "لن تُستبدل أي خانة حفظ حالية.",
   "Restore this backup?": "هل تريد استعادة هذه النسخة الاحتياطية؟",
+  "Restore backup": "استعادة النسخة الاحتياطية",
   "This replaces all current saves with the contents of this backup.": "ستحل محتويات هذه النسخة محل جميع ملفات الحفظ الحالية.",
   "Needs repair": "يلزم الإصلاح",
   "More actions for {0}": "إجراءات إضافية لـ {0}",
