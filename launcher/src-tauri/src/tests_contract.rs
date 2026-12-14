@@ -5,6 +5,24 @@ use config::Paths;
 use serde_json::{Value, json, to_value};
 use std::{env, process::Command};
 
+// Another test can fork while fs::copy still has the fixture open for writing.
+// On Linux ETXTBSY lasts only until that unrelated child reaches exec. Retry
+// just the failed spawn, never a test that actually started.
+pub(crate) fn start_fixture<T>(mut start: impl FnMut() -> std::io::Result<T>) -> T {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match start() {
+            Err(error) if cfg!(target_os = "linux")
+                && error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result.unwrap(),
+        }
+    }
+}
+
 // Config discovery reads current_exe, cwd and environment. Run just this test
 // beside fixture files so parallel tests never see a modified environment.
 pub(crate) fn isolated(setup: impl FnOnce(&mut Command, &Path), check: impl FnOnce(&Path)) {
@@ -37,10 +55,8 @@ pub(crate) fn isolated(setup: impl FnOnce(&mut Command, &Path), check: impl FnOn
         }
     }
     setup(&mut child, root);
-    let output = child
-        .args(["--exact", std::thread::current().name().unwrap()])
-        .output()
-        .unwrap();
+    child.args(["--exact", std::thread::current().name().unwrap()]);
+    let output = start_fixture(|| child.output());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("1 passed"),
