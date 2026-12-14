@@ -36,9 +36,8 @@ fn finish(app: AppHandle, result: Reply<()>) {
         Ok(()) => app.exit(0),
         Err(error) => {
             *app.state::<Launcher>().startup_error.lock().unwrap() = Some(error);
-            if let Err(error) = crate::open_launcher(&app) {
-                eprintln!("{error}");
-                app.exit(1);
+            if let Err(error) = crate::window_state::open(&app) {
+                crate::startup_failure(&app, error);
             }
         }
     }

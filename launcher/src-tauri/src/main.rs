@@ -630,11 +630,11 @@ fn window_error_message(error: &str, runtime_available: bool) -> String {
 }
 
 #[cfg(windows)]
-fn show_window_error(error: &tauri::Error) {
+fn show_window_error(error: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     use windows::core::{HSTRING, w};
 
-    let message = window_error_message(&error.to_string(), tauri::webview_version().is_ok());
+    let message = window_error_message(error, tauri::webview_version().is_ok());
     // The webview failed to open, so there is no parent window or web UI to show this error.
     unsafe {
         let _ = MessageBoxW(None, &HSTRING::from(message), w!("VODKA Launcher"), MB_OK | MB_ICONERROR);
@@ -652,13 +652,42 @@ fn webview_guidance_only_appears_when_runtime_detection_fails() {
     assert!(!other.contains("WebView2"));
 }
 
-fn open_launcher(app: &AppHandle) -> tauri::Result<()> {
-    let result = window_state::open(app);
+fn startup_failure(app: &AppHandle, error: anyhow::Error) {
+    let message = format!("{error:#}");
+    eprintln!("{message}");
     #[cfg(windows)]
-    if let Err(error) = &result {
-        show_window_error(error);
+    {
+        show_window_error(&message);
+        app.exit(1);
     }
-    result
+    #[cfg(not(windows))]
+    {
+        use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+        let handle = app.clone();
+        app.dialog().message(message).kind(MessageDialogKind::Error)
+            .show(move |_| handle.exit(1));
+    }
+}
+
+fn setup_launcher(app: &AppHandle) -> Result<()> {
+    updater::cleanup_old_launcher();
+    let legacy = Path::new("F:/UserData/larp-launcher");
+    let portable = shortcut::launcher_path(app)?
+        .parent().filter(|dir| portable_directory(dir)).map(Path::to_owned);
+    let base = if let Some(dir) = portable {
+        dir
+    } else if use_legacy_directory(legacy, cfg!(debug_assertions)) {
+        legacy.to_owned()
+    } else {
+        app.path().app_config_dir()?
+    };
+    app.manage(Launcher::new(base));
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == quick_play::ARG) {
+        quick_play::start(app);
+    } else {
+        window_state::open(app)?;
+    }
+    Ok(())
 }
 
 fn main() {
@@ -666,25 +695,8 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            updater::cleanup_old_launcher();
-            let legacy = Path::new("F:/UserData/larp-launcher");
-            let portable = shortcut::launcher_path(app.handle())
-                .ok()
-                .and_then(|exe| exe.parent().map(Path::to_owned))
-                .filter(|dir| portable_directory(dir));
-            let base = if let Some(dir) = portable {
-                dir
-            } else if use_legacy_directory(legacy, cfg!(debug_assertions)) {
-                legacy.to_owned()
-            } else {
-                app.path().app_config_dir()?
-            };
-            fs::create_dir_all(base.join("webview"))?;
-            app.manage(Launcher::new(base));
-            if std::env::args_os().nth(1).is_some_and(|arg| arg == quick_play::ARG) {
-                quick_play::start(app.handle());
-            } else {
-                open_launcher(app.handle())?;
+            if let Err(error) = setup_launcher(app.handle()) {
+                startup_failure(app.handle(), error);
             }
             Ok(())
         })

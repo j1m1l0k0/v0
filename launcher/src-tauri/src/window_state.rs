@@ -23,27 +23,31 @@ struct Placement {
     maximized: bool,
 }
 
+#[derive(Clone, Copy)]
 struct WorkArea {
     origin: PhysicalPosition<i32>,
     size: PhysicalSize<u32>,
     scale: f64,
 }
 
+impl From<&tauri::Monitor> for WorkArea {
+    fn from(m: &tauri::Monitor) -> Self {
+        Self {
+            origin: m.work_area().position,
+            size: m.work_area().size,
+            scale: m.scale_factor(),
+        }
+    }
+}
+
 impl Placement {
-    fn fit(self, monitors: impl Iterator<Item = WorkArea>, minimum: (f64, f64)) -> Option<Self> {
+    fn monitor(self, monitors: impl Iterator<Item = WorkArea>) -> Option<WorkArea> {
         // Use wide arithmetic even for invalid input and monitors left of the primary.
         let overlap = |p: i32, len: u32, start: i32, size: u32| {
             let end = i64::from(p) + i64::from(len);
             let limit = i64::from(start) + i64::from(size);
             (end.min(limit) - i64::from(p.max(start))).max(0)
         };
-        if self.width < minimum.0 as u32
-            || self.height < minimum.1 as u32
-            || self.width > u16::MAX.into()
-            || self.height > u16::MAX.into()
-        {
-            return None;
-        }
         let (area, monitor) = monitors
             .map(|m| {
                 let x = overlap(self.x, self.width, m.origin.x, m.size.width);
@@ -51,10 +55,21 @@ impl Placement {
                 (x * y, m)
             })
             .max_by_key(|(area, _)| *area)?;
-        if area == 0 {
+        (area > 0).then_some(monitor)
+    }
+
+    fn fit(self, monitors: impl Iterator<Item = WorkArea>, minimum: (f64, f64)) -> Option<Self> {
+        if self.width < minimum.0 as u32
+            || self.height < minimum.1 as u32
+            || self.width > u16::MAX.into()
+            || self.height > u16::MAX.into()
+        {
             return None;
         }
+        Some(self.clamp_to(self.monitor(monitors)?, minimum))
+    }
 
+    fn clamp_to(self, monitor: WorkArea, minimum: (f64, f64)) -> Self {
         let fit_axis = |pos: i32, size: u32, start: i32, available: u32, min: f64| {
             let size = size
                 .max((min * monitor.scale).round() as u32)
@@ -76,13 +91,32 @@ impl Placement {
             monitor.size.height,
             minimum.1,
         );
-        Some(Self {
+        Self {
             x,
             y,
             width,
             height,
             ..self
-        })
+        }
+    }
+
+    fn maximized_on(mut self, source: Option<WorkArea>, dest: WorkArea) -> Self {
+        self.maximized = true;
+        if let Some(source) = source {
+            if source.origin == dest.origin && source.scale == dest.scale {
+                return self;
+            }
+            // Move the *normal* rectangle by its logical offset from the work area.
+            let scale = dest.scale / source.scale;
+            let translate = |pos: i32, old: i32, new: i32| {
+                (f64::from(new) + (f64::from(pos) - f64::from(old)) * scale).round() as i32
+            };
+            self.x = translate(self.x, source.origin.x, dest.origin.x);
+            self.y = translate(self.y, source.origin.y, dest.origin.y);
+            self.width = (f64::from(self.width) * scale).round() as u32;
+            self.height = (f64::from(self.height) * scale).round() as u32;
+        }
+        self.clamp_to(dest, (0., 0.))
     }
 
     fn capture(
@@ -95,9 +129,16 @@ impl Placement {
         }
         // The maximized rectangle must never become the restored rectangle.
         if window.is_maximized()? {
-            return Ok(previous.map(|p| Self {
-                maximized: true,
-                ..p
+            return Ok(previous.map(|mut p| {
+                p.maximized = true;
+                if let Ok(Some(current)) = window.current_monitor() {
+                    let source = window
+                        .available_monitors()
+                        .ok()
+                        .and_then(|all| p.monitor(all.iter().map(WorkArea::from)));
+                    p = p.maximized_on(source, WorkArea::from(&current));
+                }
+                p
             }));
         }
         let PhysicalPosition { x, y } = window.outer_position()?;
@@ -171,7 +212,15 @@ fn read_saved(base: &Path) -> Option<Placement> {
     serde_json::from_slice(&bytes).ok()
 }
 
-pub fn open(app: &AppHandle) -> tauri::Result<()> {
+fn webview_directory(base: &Path) -> anyhow::Result<std::path::PathBuf> {
+    use anyhow::Context;
+    let path = base.join("webview");
+    fs::create_dir_all(&path)
+        .with_context(|| format!("Creating the launcher interface folder {}", path.display()))?;
+    Ok(path)
+}
+
+pub fn open(app: &AppHandle) -> anyhow::Result<()> {
     let launcher = app.state::<Launcher>().inner().clone();
     let base = &launcher.base;
     let config = &app.config().app.windows[0];
@@ -180,11 +229,7 @@ pub fn open(app: &AppHandle) -> tauri::Result<()> {
     let restore = saved.and_then(|p| {
         let monitors = app.available_monitors().ok()?;
         p.fit(
-            monitors.iter().map(|m| WorkArea {
-                origin: m.work_area().position,
-                size: m.work_area().size,
-                scale: m.scale_factor(),
-            }),
+            monitors.iter().map(WorkArea::from),
             (
                 config.min_width.unwrap_or_default(),
                 config.min_height.unwrap_or_default(),
@@ -193,7 +238,7 @@ pub fn open(app: &AppHandle) -> tauri::Result<()> {
     });
 
     let webview = tauri::WebviewWindowBuilder::from_config(app, config)?
-        .data_directory(base.join("webview"))
+        .data_directory(webview_directory(base)?)
         .visible(false)
         .build()?;
     let window = webview.as_ref().window();
@@ -270,6 +315,50 @@ mod tests {
             size: PhysicalSize::new(width, 1000),
             scale: 1.,
         }
+    }
+
+    #[test]
+    fn maximized_move_translates_normal_bounds_and_dpi_only_once() {
+        let a = monitor(0, 1920);
+        let b = WorkArea {
+            origin: PhysicalPosition::new(-2560, -80),
+            size: PhysicalSize::new(2560, 1400),
+            scale: 1.5,
+        };
+        let monitors = [a, b];
+        let moved = NORMAL.maximized_on(NORMAL.monitor(monitors.into_iter()), b);
+        assert_eq!(
+            moved,
+            Placement {
+                x: -2500,
+                y: -20,
+                width: 1560,
+                height: 1050,
+                maximized: true
+            }
+        );
+        assert_eq!(
+            moved.maximized_on(moved.monitor(monitors.into_iter()), b),
+            moved
+        );
+        assert_eq!(moved.fit(monitors.into_iter(), MIN), Some(moved));
+        assert_eq!(
+            moved.maximized_on(Some(b), a),
+            Placement {
+                maximized: true,
+                ..NORMAL
+            }
+        );
+    }
+
+    #[test]
+    fn blocked_webview_directory_reports_the_path_and_leaves_the_file_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("webview");
+        fs::write(&path, b"fixture").unwrap();
+        let error = webview_directory(dir.path()).unwrap_err();
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert_eq!(fs::read(path).unwrap(), b"fixture");
     }
 
     #[test]
