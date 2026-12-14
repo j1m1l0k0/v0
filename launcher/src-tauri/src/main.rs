@@ -660,6 +660,11 @@ fn setup_launcher(app: &AppHandle) -> Result<()> {
 }
 
 fn main() {
+    // Keep the release identity in stripped ELF binaries under linker GC.
+    #[cfg(target_os = "linux")]
+    std::hint::black_box(concat!(
+        "VODKA-SOURCE:", env!("VODKA_SOURCE_COMMIT"), ":", env!("CARGO_PKG_VERSION"), ";"
+    ));
     std::hint::black_box(BUILD_ID);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -729,6 +734,7 @@ fn main() {
 
 // Preserve existing installations without selecting a developer-specific drive
 // on a new player's PC just because a folder happens to exist there.
+#[cfg(any(windows, test))]
 fn use_legacy_directory(dir: &Path, debug: bool) -> bool {
     dir.join("launcher-config.json").is_file() || (debug && dir.parent().is_some_and(Path::is_dir))
 }
