@@ -14,7 +14,7 @@ use tauri::{AppHandle, Emitter};
 use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
-use crate::{config::Config, process};
+use crate::config::Config;
 
 mod history;
 mod install;
@@ -659,10 +659,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
             0,
             None,
         );
-        process::command(exe)
-            .spawn()
-            .with_context(|| format!("Relaunching {}", exe.display()))?;
-        Ok(())
+        crate::instance::restart(app, exe)
     })?;
     drop(transaction);
     app.exit(0);

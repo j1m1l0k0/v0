@@ -5,13 +5,17 @@ mod config;
 mod cpu;
 mod diagnostics;
 mod hardware;
+mod instance;
 mod mods;
 mod pcsetup;
 mod process;
+mod quick_play;
 mod runtimes;
 mod save_import;
 mod settings;
+mod shortcut;
 mod updater;
+mod window_state;
 
 #[cfg(test)]
 mod tests_contract;
@@ -34,6 +38,7 @@ struct Launcher {
     operations: Arc<Mutex<()>>,
     pc_checks: Arc<Mutex<()>>,
     settings_io: Arc<Mutex<bool>>,
+    session: Arc<Mutex<quick_play::Session>>,
     runner: process::Runner,
 }
 
@@ -44,6 +49,7 @@ impl Launcher {
             operations: Arc::default(),
             pc_checks: Arc::default(),
             settings_io: Arc::default(),
+            session: Arc::default(),
             runner: process::Runner::default(),
         }
     }
@@ -66,6 +72,7 @@ struct Bootstrap {
     single_key_actions: &'static [&'static str],
     definitions: Vec<settings::Definition>,
     notice: Option<String>,
+    startup_status: Option<serde_json::Value>,
 }
 
 #[tauri::command]
@@ -104,6 +111,7 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
         single_key_actions: bindings::SINGLE_KEY_ACTIONS,
         definitions: settings::definitions(),
         notice,
+        startup_status: state.session.lock().unwrap().take_status(),
     })
 }
 
@@ -265,9 +273,15 @@ fn updater_runtime_install_keeps_operations_exclusive_and_settings_available() {
 }
 
 #[tauri::command]
-fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
+fn save_config(
+    state: State<'_, Launcher>,
+    memory: State<'_, window_state::Memory>,
+    config: Config,
+) -> Reply<()> {
     let _lock = settings_write(&state.settings_io)?;
-    reply(config.save(&state.base))
+    reply(config.save(&state.base))?;
+    memory.set_enabled(config.remember_window_state);
+    Ok(())
 }
 
 #[tauri::command]
@@ -333,8 +347,38 @@ fn start_process(
     kind: process::Kind,
     changes: Values,
 ) -> Reply<()> {
-    let (_operation, _settings) = begin_operation(&state, "Runtime installation is in progress")?;
-    reply(state.runner.start(app, &state.base, config, kind, changes))
+    launch_process(app, &state, Some(config), kind, changes)
+}
+
+fn launch_process(
+    app: AppHandle,
+    state: &Launcher,
+    config: Option<Config>,
+    kind: process::Kind,
+    changes: Values,
+) -> Reply<()> {
+    guarded_start(state, config, |config| {
+        reply(state.runner.start(app, &state.base, config, kind, changes))
+    })
+}
+
+fn guarded_start(
+    state: &Launcher,
+    config: Option<Config>,
+    start: impl FnOnce(Config) -> Reply<()>,
+) -> Reply<()> {
+    let (_operation, _settings) =
+        begin_operation(state, "Another installation or update is already in progress")?;
+    if state.runner.busy() {
+        return Err("An operation is already running".into());
+    }
+    // Only the owner may load (and potentially migrate) saved settings. Hold
+    // the same guards for that read and the entire Play preflight.
+    let config = match config {
+        Some(config) => config,
+        None => reply(Config::load(&state.base))?,
+    };
+    start(config)
 }
 
 #[tauri::command]
@@ -627,11 +671,11 @@ fn window_error_message(error: &str, runtime_available: bool) -> String {
 }
 
 #[cfg(windows)]
-fn show_window_error(error: &tauri::Error) {
+fn show_window_error(error: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     use windows::core::{HSTRING, w};
 
-    let message = window_error_message(&error.to_string(), tauri::webview_version().is_ok());
+    let message = window_error_message(error, tauri::webview_version().is_ok());
     // The webview failed to open, so there is no parent window or web UI to show this error.
     unsafe {
         let _ = MessageBoxW(None, &HSTRING::from(message), w!("VODKA Launcher"), MB_OK | MB_ICONERROR);
@@ -649,36 +693,51 @@ fn webview_guidance_only_appears_when_runtime_detection_fails() {
     assert!(!other.contains("WebView2"));
 }
 
+fn startup_failure(app: &AppHandle, error: anyhow::Error) {
+    let message = format!("{error:#}");
+    eprintln!("{message}");
+    #[cfg(windows)]
+    {
+        show_window_error(&message);
+        app.exit(1);
+    }
+    #[cfg(not(windows))]
+    {
+        use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+        let handle = app.clone();
+        app.dialog().message(message).kind(MessageDialogKind::Error)
+            .show(move |_| handle.exit(1));
+    }
+}
+
+fn setup_launcher(app: &AppHandle) -> Result<()> {
+    let legacy = Path::new("F:/UserData/larp-launcher");
+    let portable = shortcut::launcher_path(app)?
+        .parent()
+        .filter(|dir| portable_directory(dir))
+        .map(Path::to_owned);
+    let base = if let Some(dir) = portable {
+        dir
+    } else if use_legacy_directory(legacy, cfg!(debug_assertions)) {
+        legacy.to_owned()
+    } else {
+        app.path().app_config_dir()?
+    };
+    app.manage(Launcher::new(base));
+    instance::enter(app)?;
+    updater::cleanup_old_launcher();
+    let play = std::env::args_os().nth(1).is_some_and(|arg| arg == quick_play::ARG);
+    quick_play::start(app, play)
+}
+
 fn main() {
     std::hint::black_box(BUILD_ID);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            updater::cleanup_old_launcher();
-            let legacy = Path::new("F:/UserData/larp-launcher");
-            let portable = std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(Path::to_owned))
-                .filter(|dir| portable_directory(dir));
-            let base = if let Some(dir) = portable {
-                dir
-            } else if use_legacy_directory(legacy, cfg!(debug_assertions)) {
-                legacy.to_owned()
-            } else {
-                app.path().app_config_dir()?
-            };
-            let webview_data = base.join("webview");
-            fs::create_dir_all(&webview_data)?;
-            app.manage(Launcher::new(base));
-            let window = &app.config().app.windows[0];
-            let result = tauri::WebviewWindowBuilder::from_config(app, window)?
-                .data_directory(webview_data)
-                .build();
-            #[cfg(windows)]
-            if let Err(error) = &result {
-                show_window_error(error);
+            if let Err(error) = setup_launcher(app.handle()) {
+                startup_failure(app.handle(), error);
             }
-            result?;
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -689,12 +748,15 @@ fn main() {
                 }
                 let _ = window.state::<Launcher>().runner.stop();
             }
+            window_state::event(window, event);
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             hardware_info,
             check_path,
             save_config,
+            shortcut::create_desktop_shortcut,
+            shortcut::remove_desktop_shortcut,
             load_settings,
             save_settings,
             load_bindings,
