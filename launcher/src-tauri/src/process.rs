@@ -186,17 +186,23 @@ fn apply_truekeys_compat(
     true
 }
 
+fn nvprofile_probe(gpu: Option<&str>, exe: &Path, root: &Path) -> Option<Command> {
+    if !gpu.is_some_and(|name| name.to_ascii_lowercase().contains("nvidia")) || !exe.is_file() {
+        return None;
+    }
+    let mut probe = command(exe);
+    probe.current_dir(root).arg("nvprofile");
+    Some(probe)
+}
+
 /// Silently ensures the NVIDIA driver shader-heap profile is registered for
 /// `vodka.exe` before launching Play; prompts UAC once only when exit code 2
 /// indicates the profile needs administrator privileges to be created/updated.
 fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
-    let is_nvidia = crate::hardware::detect()
-        .gpu
-        .is_some_and(|gpu| gpu.to_ascii_lowercase().contains("nvidia"));
-    if !is_nvidia || !exe.is_file() {
+    let Some(mut probe) = nvprofile_probe(crate::hardware::detect().gpu.as_deref(), exe, root) else {
         return;
-    }
-    let Ok(status) = command(exe).current_dir(root).arg("nvprofile").status() else {
+    };
+    let Ok(status) = probe.status() else {
         return;
     };
     if status.code() == Some(2) {
@@ -708,6 +714,25 @@ fn prepare_args(mode: &str) -> &'static [&'static str] {
     }
 }
 
+fn append_action_args(child: &mut Command, config: &Config, kind: Kind, translate: bool) {
+    match kind {
+        Kind::Play => {} // Already built by prepare_command.
+        Kind::Shaders => {
+            child
+                .arg(if translate {
+                    "translate"
+                } else {
+                    "prepare-shaders"
+                })
+                .arg(&config.paths.game_dir)
+                .args(prepare_args(&config.launch.prepare_mode));
+        }
+        Kind::Profile => {
+            child.arg("nvprofile");
+        }
+    }
+}
+
 fn unsupported_preparation(lower: &str) -> bool {
     (lower.contains("--prepare-mode") && lower.contains("unexpected argument"))
         || (lower.contains("prepare-shaders")
@@ -1181,6 +1206,22 @@ impl Output {
     }
 }
 
+// A portable config may have been created on an RTX machine. Only
+// change this launch, preserving the saved choices for that PC.
+fn configure_for_vendor(config: &mut Config, kind: Kind, vendor_id: Option<u32>) -> Result<bool> {
+    let nvidia = vendor_id == Some(0x10de);
+    ensure!(
+        kind != Kind::Profile || nvidia,
+        "NVIDIA profile requires an NVIDIA GPU."
+    );
+    if !nvidia {
+        config.launch.use_mfg_unlocker = false;
+        config.launch.dlss_int8 = "off".into();
+        config.launch.dlss_preset = DEFAULT.into();
+    }
+    Ok(nvidia)
+}
+
 impl Runner {
     pub fn busy(&self) -> bool {
         self.active.lock().unwrap().kind.is_some()
@@ -1211,19 +1252,8 @@ impl Runner {
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
-        // A portable config may have been created on an RTX machine. Only
-        // change this launch, preserving the saved choices for that PC.
         let mut config = config;
-        let nvidia = crate::hardware::detect().vendor_id == Some(0x10de);
-        ensure!(
-            kind != Kind::Profile || nvidia,
-            "NVIDIA profile requires an NVIDIA GPU."
-        );
-        if !nvidia {
-            config.launch.use_mfg_unlocker = false;
-            config.launch.dlss_int8 = "off".into();
-            config.launch.dlss_preset = DEFAULT.into();
-        }
+        let nvidia = configure_for_vendor(&mut config, kind, crate::hardware::detect().vendor_id)?;
         let first = prepare_command(&config, &root, kind)?;
         if kind == Kind::Play {
             settings::save(&config.paths.data_dir, &changes)?;
@@ -1364,17 +1394,10 @@ impl Runner {
                     ensure_nvprofile(&config.paths.larp_exe, root, output);
                 }
             }
-            Kind::Shaders => {
-                warn_foreign_shaders(config, root, output);
-                first
-                    .arg("prepare-shaders")
-                    .arg(&config.paths.game_dir)
-                    .args(prepare_args(&config.launch.prepare_mode));
-            }
-            Kind::Profile => {
-                first.arg("nvprofile");
-            }
+            Kind::Shaders => warn_foreign_shaders(config, root, output),
+            Kind::Profile => {}
         };
+        append_action_args(&mut first, config, kind, false);
         let report = self.execute(
             first,
             output,
@@ -1387,33 +1410,36 @@ impl Runner {
             output.message("Applying NVIDIA shader profile (UAC prompt)…");
             if run_nvprofile_elevated(&config.paths.larp_exe, root) {
                 let mut recheck = prepare_command(config, root, kind)?;
-                recheck.arg("nvprofile");
+                append_action_args(&mut recheck, config, kind, false);
                 return self.execute(recheck, output, false);
             }
         }
-        if kind == Kind::Shaders
-            && !report.exit.success()
-            && report.unknown_prepare
-            && !self.active.lock().unwrap().cancelled
-        {
-            ensure!(
-                config.launch.prepare_mode != "balanced",
-                "Balanced requires a newer vodka.exe. Update or choose Fast or Full."
-            );
+        if self.should_translate(kind, &report, &config.launch.prepare_mode)? {
             output.status.done = None;
             output.status.total = None;
             output.message("Translating shaders in compatibility mode");
             output.note("This runtime uses translate. Compatibility mode may leave the gameplay cache unchanged.");
             let mut fallback = prepare_command(config, root, kind)?;
-            fallback
-                .arg("translate")
-                .arg(&config.paths.game_dir)
-                .args(prepare_args(&config.launch.prepare_mode));
+            append_action_args(&mut fallback, config, kind, true);
             let mut report = self.execute(fallback, output, false)?;
             report.compatibility_mode = true;
             return Ok(report);
         }
         Ok(report)
+    }
+
+    fn should_translate(&self, kind: Kind, report: &RunReport, mode: &str) -> Result<bool> {
+        let fallback = kind == Kind::Shaders
+            && !report.exit.success()
+            && report.unknown_prepare
+            && !self.active.lock().unwrap().cancelled;
+        if fallback {
+            ensure!(
+                mode != "balanced",
+                "Balanced requires a newer vodka.exe. Update or choose Fast or Full."
+            );
+        }
+        Ok(fallback)
     }
 
     fn execute(
@@ -1838,6 +1864,9 @@ fn cpp_specific_hint(lower: &str) -> Option<&'static str> {
         None
     }
 }
+
+#[cfg(test)]
+mod tests_contract;
 
 #[cfg(test)]
 mod tests {
