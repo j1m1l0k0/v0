@@ -15,6 +15,7 @@ import {
   upscalingTabFields,
   worldFields,
 } from '../controls'
+import { applyBestPreset } from '../graphics-presets'
 import { setNotice } from '../feedback'
 import { LAUNCHER_LANGUAGES, t } from '../i18n'
 import {
@@ -496,36 +497,6 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
     return
   }
   setLaunchOptionValue(key, value)
-}
-
-function applyBestPreset(): void {
-  const nvidia = isNvidiaGpu()
-  if (nvidia) {
-    state.config.launch.useMfgUnlocker = true
-    void saveConfig(t('MFG-Unlocker: On')).catch(() => undefined)
-    state.pendingSettingWrites.upscaler = 'dlss'
-    state.pendingSettingWrites.upscaler_mode = 'quality'
-    state.pendingSettingWrites.frame_generation = '2x'
-    state.pendingSettingWrites.frame_generator = 'dlss'
-    state.pendingSettingWrites.reflex = 'on'
-    state.values.upscaler = 'dlss'
-    state.values.upscaler_mode = 'quality'
-    state.values.frame_generation = '2x'
-    state.values.frame_generator = 'dlss'
-    state.values.reflex = 'on'
-    void flushSettingWrites(t('DLSS Quality + DLSS FG 2× + Reflex'))
-  } else {
-    state.pendingSettingWrites.upscaler = 'fsr'
-    state.pendingSettingWrites.upscaler_mode = 'quality'
-    state.pendingSettingWrites.frame_generation = '2x'
-    state.pendingSettingWrites.frame_generator = 'fsr'
-    state.values.upscaler = 'fsr'
-    state.values.upscaler_mode = 'quality'
-    state.values.frame_generation = '2x'
-    state.values.frame_generator = 'fsr'
-    void flushSettingWrites(t('FSR Quality + FSR FG 2×'))
-  }
-  refreshSettingsViewPreservingFocus()
 }
 
 async function resetActiveSettingsTab(): Promise<void> {

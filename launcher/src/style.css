@@ -151,14 +151,14 @@ html[dir="rtl"] :is(
   .kb-pad-tag, .kb-pill-key, [data-kb-bind-esc], .kb-toolbar-path,
   .runtime-folder-tag, .runtimes-dir-text:has(+ [data-action="copy-runtime-dir"]),
   .setup-step.done .step-copy small, .rail-update-ver, .console-output,
-  .live-stat-val, .shader-pct, .shader-counter dd, [id^="progress-pct-"],
+  .shader-pct, .shader-counter dd, [id^="progress-pct-"],
   [data-ui-scale]:not([data-ui-scale="auto"]), [data-seg-key="frame_generation"]:not([data-seg-value="default"])
 ) {
   direction: ltr;
   unicode-bidi: isolate;
 }
 
-html[dir="rtl"] :is(.live-stat-val, .shader-counter dd, .setup-step.done .step-copy small, .kb-toolbar-path) {
+html[dir="rtl"] :is(.shader-counter dd, .setup-step.done .step-copy small, .kb-toolbar-path) {
   text-align: end;
 }
 
@@ -1142,13 +1142,6 @@ html[dir="rtl"] .console-empty {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.shader-drawer-right {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex: none;
 }
 
 .shader-pct {
@@ -2607,6 +2600,7 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 }
 
 .update-banner-track {
+  position: relative;
   height: 5px;
   width: 100%;
   border-radius: 999px;

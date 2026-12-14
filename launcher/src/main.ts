@@ -1,7 +1,7 @@
 import type { DiagnosticLogLine, DiagnosticStatus } from './api/diagnostics'
 import { fovSetting, titleSwitchOff } from './controls'
 import { setNotice } from './feedback'
-import { setLanguage, t } from './i18n'
+import { setLanguage } from './i18n'
 import { type ModChange } from './mods'
 import {
   commitCapturedKey,
@@ -18,7 +18,6 @@ import {
   ingestLogMetrics,
   resetLiveMetrics,
   updateFactsBar,
-  updateHeroLiveReadout,
   updateQuickGraphics,
   updateShaderDrawer,
 } from './pages/play'
@@ -46,7 +45,8 @@ import {
 } from './palette'
 import { changePath, pickPath, refreshReady } from './paths'
 import { refreshSettings, saveConfig, saveTitleSetting } from './persistence'
-import { el, focusPath, formatDuration, formatTimestamp } from './render'
+import { el, focusPath, formatTimestamp } from './render'
+import { beginPreparation, finishPreparation } from './preparation'
 import { applyUiScale, writeUiScale } from './scale'
 import {
   app,
@@ -385,17 +385,15 @@ function wireEvents(): void {
   window.setInterval(() => {
     if (!state.process?.active || !state.telemetry.startedAt) return
     updateTopbarLiveChip()
-    updateHeroLiveReadout()
     updateShaderDrawer()
-    const statusText = el('rail-status-text')
-    if (statusText && state.process.kind === 'play') {
-      statusText.textContent = t('Running · {0}', formatDuration(Date.now() - state.telemetry.startedAt))
-    }
   }, 1000)
 }
 
 async function refreshSetup(): Promise<void> {
-  await Promise.all([refreshPcChecks(), refreshSaveSources()])
+  const checks = refreshPcChecks().then(() => {
+    if (state.tab === 'Play') updateFactsBar()
+  })
+  await Promise.all([checks, refreshSaveSources()])
 }
 
 async function main(): Promise<void> {
@@ -410,7 +408,11 @@ async function main(): Promise<void> {
       const wasActive = !!state.process?.active
       state.process = payload
       if (state.tab === 'Mods' && wasActive !== state.process.active) renderPane()
-      if (state.process.active && !wasActive) resetLiveMetrics(state.process.kind)
+      if (state.process.active && !wasActive) {
+        resetLiveMetrics(state.process.kind)
+        if (state.process.kind === 'shaders') beginPreparation()
+      }
+      const autoPlay = wasActive && !state.process.active && state.process.kind === 'shaders' && finishPreparation()
       if (!state.process.active) {
         state.stopping = false
         if (state.process.kind === 'shaders') {
@@ -418,13 +420,16 @@ async function main(): Promise<void> {
           state.shaderResult = { interrupted: state.process.cancelled || state.process.failed }
         }
         state.telemetry.startedAt = null
-        showProcessResult(state.process)
+        const hasSummary = state.process.kind === 'shaders' && state.tab === 'Play' &&
+          !state.process.failed && !state.process.cancelled && state.shaderStats.newlyTranslated != null
+        if (!hasSummary) showProcessResult(state.process)
         if (state.process.kind === 'play') {
           void refreshSettings()
           void refreshBindings()
         }
       }
       updateChrome()
+      if (autoPlay) void launchProcess('play')
     }),
     listen<DiagnosticLogLine[]>('process-log', ({ payload }) => {
       for (const line of payload) ingestLogMetrics(line)
