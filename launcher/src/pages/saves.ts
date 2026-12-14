@@ -260,7 +260,7 @@ async function runSaveAction(name: string, triggerBtn?: HTMLButtonElement): Prom
   try {
     if (name === 'saves-refresh') return await refreshSaveSources()
     if (name === 'saves-browse') {
-      const chosen = await open({ title: t('Select a save folder'), directory: true, multiple: false })
+      const chosen = await open({ title: t('Select a save folder'), directory: true, multiple: false, defaultPath: state.savesExtra || dataDir || state.boot?.platform?.dataDir })
       if (typeof chosen === 'string' && dataDir === state.config.paths.dataDir && !state.setupBusy) {
         state.savesExtra = chosen
         await refreshSaveSources()

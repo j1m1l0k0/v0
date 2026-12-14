@@ -29,10 +29,10 @@ export const pathFields: PathFieldMeta[] = [
   },
   {
     key: 'larpExe',
-    label: 'VODKA Core (vodka.exe)',
-    shortLabel: 'vodka.exe',
+    label: 'VODKA core',
+    shortLabel: 'VODKA core',
     ext: 'exe',
-    help: 'Path to vodka.exe',
+    help: 'Path to the VODKA core',
   },
   {
     key: 'dataDir',
@@ -537,7 +537,7 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
   display_mode: 'Press Alt+Enter to switch between windowed and borderless.',
-  hdr: 'Turn on HDR in Windows first.',
+  hdr: 'Turn on HDR in your display settings first.',
   resolution: '',
   frame_rate: '',
   upscaler: '',

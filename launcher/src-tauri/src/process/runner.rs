@@ -1,6 +1,6 @@
 use super::*;
 
-/// Warns in the launcher console before Play / Prepare Shaders when foreign
+/// Warns in Logs before Play / Prepare Shaders when foreign
 /// files (such as Victory/ReVictory or LarpCity shader packs) are mixed into
 /// VODKA's `shader-replace/` folder.
 pub(super) fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
@@ -17,7 +17,7 @@ pub(super) fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Ou
         ""
     };
     output.note(format!(
-        "Warning: found {} foreign file(s) in shader-replace{marker} — foreign shader packs can cause missing pipelines or a black 3D world. Open PC Setup -> Remove foreign shaders to clean it.",
+        "Warning: found {} foreign file(s) in shader-replace{marker} — foreign shader packs can cause missing pipelines or a black 3D world. Open System → Remove foreign shaders to clean it.",
         audit.foreign_files.len(),
     ));
 }
@@ -326,7 +326,7 @@ impl Runner {
         if fallback {
             ensure!(
                 mode != "balanced",
-                "Balanced requires a newer vodka.exe. Update or choose Fast or Full."
+                "Balanced requires a newer VODKA core. Update or choose Fast or Full."
             );
         }
         Ok(fallback)

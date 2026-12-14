@@ -339,6 +339,7 @@ function renderPane(): void {
 
 async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void> {
   if (isBusyProcess() || state.setupBusy || state.runtimeBusy || state.modsBusy || state.updateInstalling) return
+  if (kind === 'profile' && state.boot?.platform?.profile === false) return
   if (!pathsReady(kind, state.pathStates)) return
   state.starting = true
   updateChrome()
@@ -454,7 +455,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'notice-open-runtimes':
       state.capturingBind = null
       selectTab('Runtimes', true)
-      el('package-agility')?.scrollIntoView({ block: 'nearest' })
+      el(state.boot?.platform?.agility === false ? 'runtime-section' : 'package-agility')?.scrollIntoView({ block: 'nearest' })
       break
     case 'notice-pick-game':
       if (state.capturingBind) {

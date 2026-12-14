@@ -1,3 +1,4 @@
+import { editRunner, reviewLauncherImport, runRunnerAction } from './runner-actions'
 import type { DiagnosticLogLine, DiagnosticStatus } from './api/diagnostics'
 import { listenForProcessStatus } from './api/launcherShell'
 import { fovSetting, percentageKeys, titleSwitchOff } from './controls'
@@ -38,7 +39,7 @@ import {
 } from './pages/settings'
 import {
   drawRuntimeProgress,
-  openRuntimeFolderDialog,
+  openRuntimeFolder,
   refreshPcChecks,
   refreshRuntimes,
   runRuntimeAction,
@@ -109,7 +110,9 @@ function wireEvents(): void {
     if (!button || (state.updateInstalling && !button.closest('.win-controls'))) return
 
     try {
-      if (button.dataset.uiScale) {
+      if (button.dataset.runnerAction) {
+        await runRunnerAction(button.dataset.runnerAction)
+      } else if (button.dataset.uiScale) {
         writeUiScale(button.dataset.uiScale)
         for (const b of document.querySelectorAll<HTMLButtonElement>('[data-ui-scale]')) {
           const selected = b.dataset.uiScale === button.dataset.uiScale
@@ -143,7 +146,7 @@ function wireEvents(): void {
       } else if (button.dataset.runtime) {
         await runRuntimeAction(button.dataset.runtime, button.dataset.package)
       } else if (button.dataset.openRuntimeFolder !== undefined) {
-        await openRuntimeFolderDialog(button.dataset.openRuntimeFolder)
+        await openRuntimeFolder(button.dataset.openRuntimeFolder)
       } else if (button.dataset.segKind && button.dataset.segKey && button.dataset.segValue !== undefined) {
         const kind = button.dataset.segKind
         const key = button.dataset.segKey
@@ -191,7 +194,9 @@ function wireEvents(): void {
   app.addEventListener('change', event => {
     if (state.updateInstalling) return
     const target = event.target as HTMLInputElement | HTMLSelectElement
-    if (target.dataset.mod && target instanceof HTMLInputElement) {
+    if (target.dataset.runnerField) {
+      void editRunner(target.dataset.runnerField, target.value).catch(error => setNotice(error, true))
+    } else if (target.dataset.mod && target instanceof HTMLInputElement) {
       const action: ModChange = JSON.parse(decodeURIComponent(target.dataset.mod))
       const checked = target.checked
       void changeMods(() => setMod(action, checked))
@@ -458,10 +463,18 @@ async function main(): Promise<void> {
   // Quick play can already be running or finishing as the UI opens.
   const deliverStartupStatus = await listenForProcessStatus(handleProcessStatus)
   state.boot = await invoke<Bootstrap>('bootstrap')
-  state.config = state.boot.config
+  state.config = state.boot.config.linux ? structuredClone(state.boot.config) : state.boot.config
   state.config.rememberWindowState ??= true
   state.firstRunPending = state.boot.firstRun
   await setLanguage(state.config.language, state.boot.systemLanguage).catch(() => setLanguage('en', null))
+  if (state.boot.platform?.importPath) {
+    applyThemeToDocument(state.config.theme)
+    try {
+      await reviewLauncherImport()
+    } catch (error) {
+      state.boot.notice = String(error)
+    }
+  }
   mountShell()
   state.definitions = new Map(state.boot.definitions.map(def => [def.key, def]))
 
@@ -494,6 +507,8 @@ async function main(): Promise<void> {
   if (state.boot.notice) {
     setNotice(state.boot.notice + '\n' + state.boot.configPath, true)
   }
+  const repair = state.boot.platform?.messages.find(([id]) => id === 'repairInstall' || id === 'repairPaths' || id === 'coreConflict')
+  if (repair && !state.boot.notice) setNotice(repair[1], true)
   deliverStartupStatus(state.boot.startupStatus)
 
   void refreshReady()
@@ -503,7 +518,7 @@ async function main(): Promise<void> {
     void refreshRuntimes(false)
   }
   drawUpdateUi()
-  window.setTimeout(() => {
+  if (state.boot.platform?.updateMode !== 'manual') window.setTimeout(() => {
     void checkForUpdates(false)
   }, 1200)
 

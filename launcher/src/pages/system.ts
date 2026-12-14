@@ -1,3 +1,4 @@
+import { renderRunnerSetup } from '../runner-settings'
 import { backendText } from '../backend-text'
 import { icons } from '../controls'
 import { setNotice } from '../feedback'
@@ -95,7 +96,7 @@ function renderRuntimes(): string {
       ${optional.map(renderRuntimeRow).join('')}
     </section>` : ''}
     ${!state.packages.length ? `<div class="empty-state">${state.runtimeLoading ? tx('Verifying local runtime SHA-256 digests…')
-      : root ? tx('No components found. Recheck all to try again.') : tx('Configure vodka.exe first to inspect runtimes.')}</div>` : ''}
+      : root ? tx('No components found. Recheck all to try again.') : tx('Check the VODKA core in Settings → Folders first.')}</div>` : ''}
     ${root ? `<div class="runtimes-dir">
       <bdi dir="ltr" class="runtimes-dir-text" title="${esc(root)}">${esc(root)}</bdi>
       <button type="button" class="btn sm icon-only ghost" data-action="copy-runtime-dir" title="${tx('Copy runtime folder path')}" aria-label="${tx('Copy runtime folder path')}">${icons.copy}</button>
@@ -303,27 +304,9 @@ async function runRuntimeAction(act: string, id?: string): Promise<void> {
   }
 }
 
-async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
-  const root = larpRootDir()
-  if (!root) return
-  const pkg = state.packages.find(p => p.id === pkgId)
-  const separator = state.config.paths.larpExe.slice(root.length, root.length + 1)
-  const targetDir = pkg && pkg.status !== 'Missing' && pkg.folder ? root + separator + pkg.folder : root
-  try {
-    await open({
-      title: pkg ? `${t(pkg.title)} — ${targetDir}` : t('Runtime Directory — {0}', root),
-      directory: true,
-      multiple: false,
-      defaultPath: targetDir,
-    })
-  } catch {
-    await open({
-      title: t('Runtime Directory — {0}', root),
-      directory: true,
-      multiple: false,
-      defaultPath: root,
-    })
-  }
+async function openRuntimeFolder(pkgId: string): Promise<void> {
+  if (!larpRootDir()) return
+  await invoke<void>('open_runtime_folder', { larpExe: state.config.paths.larpExe, id: pkgId || null })
 }
 
 /** Mirrors `pcsetup::recommended_preset` (Rust): console and texture detail by VRAM. */
@@ -340,11 +323,13 @@ async function refreshPcChecks(): Promise<void> {
   state.setupLoading = true
   if (state.tab === 'System') views.renderPane()
   try {
-    state.setupChecks = await invoke<SetupCheck[]>('pc_checks', {
+    const snapshot = JSON.stringify(state.config)
+    const checks = await invoke<SetupCheck[]>('pc_checks', {
       config: state.config,
       console: state.config.launch.console,
       texture: settingValue('texture_detail'),
     })
+    if (snapshot === JSON.stringify(state.config)) state.setupChecks = checks
   } catch (error) {
     setNotice(error, true)
   } finally {
@@ -463,6 +448,7 @@ function renderSetup(): string {
   return `
     <div class="runtimes-stack system-page">
       ${renderHardware()}
+      ${state.boot?.platform?.runnerChoices.length ? renderRunnerSetup() : ''}
       <section aria-labelledby="recommendations-heading">
         <div class="card-head">
           <h2 class="card-title" id="recommendations-heading">${tx('PC recommendations')}</h2>
@@ -533,7 +519,7 @@ async function runSetupAction(name: string, triggerBtn?: HTMLButtonElement): Pro
 export {
   drawRuntimeProgress,
   installRuntimeIds,
-  openRuntimeFolderDialog,
+  openRuntimeFolder,
   refreshPcChecks,
   refreshRuntimes,
   runRuntimeAction,

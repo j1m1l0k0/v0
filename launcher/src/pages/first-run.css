@@ -61,3 +61,22 @@ html[dir="rtl"] .guided-setup .setup-step.done .step-copy small {
   .guided-setup .setup-step { grid-template-columns: 28px minmax(0, 1fr); gap: 8px 12px; }
   .setup-actions { grid-column: 2; justify-content: flex-start; max-width: none; }
 }
+
+.runner-setup {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+  padding-block: 12px;
+  border-block-start: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.runner-setup summary, .runner-pins summary {
+  cursor: pointer;
+  color: var(--fg-muted);
+  font-size: 13px;
+}
+.runner-setup .runtime-actions { flex-wrap: wrap; }
+.runner-setup .path-input-group { min-width: 0; }
+.runner-setup [role="alert"] { color: var(--danger); white-space: pre-wrap; }
+.runner-setup .setting-row { padding-block: 6px; }
+.runner-pins { padding-block: 12px; }

@@ -15,6 +15,10 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
   // can offer a startup action, never an HRESULT quoted in another message.
   const logs = { label: 'Open Logs Folder', action: 'open-logs' }
   if (startupError === 'agility') {
+    if (state.boot?.platform?.agility === false) return {
+      text: t('Direct3D 12 could not start. Check the runner and vkd3d-proton in System.'),
+      actions: [{ label: 'Open System', action: 'notice-open-setup', primary: true }, logs],
+    }
     return {
       text: 'Direct3D 12 failed to start (0x887E0003). Check the Agility SDK and install or repair it if needed.',
       actions: [{ label: 'Open Runtimes', action: 'notice-open-runtimes', primary: true }, logs],

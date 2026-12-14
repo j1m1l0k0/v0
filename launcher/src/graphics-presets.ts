@@ -73,6 +73,7 @@ function applyPreset({ launch, settings }: GraphicsPreset, label: string): void 
     void saveConfig().catch(() => undefined) // saveConfig reports the error.
   }
   for (const [key, value] of Object.entries(settings)) {
+    if (state.config.linux && Object.hasOwn(state.config.linux.pins, key)) continue
     state.pendingSettingWrites[key] = value
     if (value === 'default') delete state.values[key]
     else state.values[key] = value

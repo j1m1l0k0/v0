@@ -87,7 +87,7 @@ fn title_executable_is_never_the_runner_for_play_or_preparation() {
     cfg.paths.larp_exe = title.clone();
     assert!(!config::migrate_core_exe(&mut cfg.paths, Some(&folder)));
     assert_eq!(cfg.paths.larp_exe, title);
-    let message = "Select the VODKA executable (vodka.exe)";
+    let message = "Check the VODKA core in Settings → Folders.";
     assert_eq!(runtime_dir(&title).unwrap_err().to_string(), message);
     for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
         let err = prepare_command(&cfg, root, kind).unwrap_err();

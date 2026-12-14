@@ -707,6 +707,8 @@ fn main() {
             stop_process,
             diagnostics::build_diagnostics,
             runtime_status,
+            runtimes::open_runtime_folder,
+            first_run::resolve_game_path,
             install_runtimes,
             import_runtime,
             check_update,

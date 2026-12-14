@@ -1,3 +1,4 @@
+import { renderPins } from '../../runner-settings'
 import {
   advancedEngineFields, advancedGroup, advancedGroups, advancedOverrideFields,
   gameTabLaunchFields, gameTabPathKeys, icons,
@@ -100,12 +101,15 @@ function gameRows(): string {
           <span class="setting-label">${tx('VODKA version')}</span>
         </div>
         <div class="setting-control-cell">
-          <button type="button" class="btn sm" data-action="previous-versions">
+          ${state.boot?.platform?.updateMode === 'manual'
+            ? `<button type="button" class="btn sm" data-action="open-link" data-link="releases">${icons.download}${tx('Open releases')}</button>`
+            : `<button type="button" class="btn sm" data-action="previous-versions">
             ${icons.revert}<span>${tx('Other versions')}</span>
-          </button>
+          </button>`}
         </div>
       </div>
       ${renderLauncherRows()}
+      ${state.boot?.platform?.runnerChoices.length ? renderPins() : ''}
       ${gameTabLaunchFields.map(renderFieldByKey).join('')}
     </div>`
 }
@@ -123,7 +127,7 @@ function folderRows(): string {
           </button>
         </div>
       </div>
-      ${isNvidiaGpu() ? `<div class="setting-row" data-row-key="driverProfile">
+      ${state.boot?.platform?.profile !== false && isNvidiaGpu() ? `<div class="setting-row" data-row-key="driverProfile">
         <div class="setting-info">
           <div class="setting-label-row">
             <span class="setting-label">${tx('NVIDIA Driver Shader Profile')}</span>

@@ -195,13 +195,24 @@ pub(super) fn diagnose_run(
     }
     let lower = crash_tail.to_ascii_lowercase();
     if commit_failure(&lower) {
-        return "Windows ran out of virtual memory / pagefile (os error 1455): Your Windows commit limit was exhausted. Set Windows pagefile to System Managed in PC Setup (with 20+ GB free on your Windows drive), close heavy background apps, and restart Windows.".into();
+        return if crate::platform::WRAPPED {
+            "The game ran out of virtual memory (os error 1455). Close heavy apps and check RAM and swap in System."
+        } else {
+            "Windows ran out of virtual memory / pagefile (os error 1455): Your Windows commit limit was exhausted. Set Windows pagefile to System Managed under PC recommendations in System (with 20+ GB free on your Windows drive), close heavy background apps, and restart Windows."
+        }.into();
     }
     if lower.contains("llvm error: out of memory") {
-        return format!(
-            "{} stopped because LLVM ran out of memory (0x{hex:08X}). Close heavy apps and check the Windows pagefile.",
-            kind.label()
-        );
+        return if crate::platform::WRAPPED {
+            format!(
+                "{} stopped because LLVM ran out of memory (0x{hex:08X}). Close heavy apps and check RAM and swap in System.",
+                kind.label()
+            )
+        } else {
+            format!(
+                "{} stopped because LLVM ran out of memory (0x{hex:08X}). Close heavy apps and check the Windows pagefile.",
+                kind.label()
+            )
+        };
     }
     // Mip and audio workers can recover from panics. A subsequent fault,
     // GPU failure or unrelated exit code takes precedence over that panic.
@@ -240,7 +251,11 @@ pub(super) fn diagnose_run(
             "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.".into()
         }
         0xC000_0005 if kind == Kind::Shaders => {
-            "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.".into()
+            if crate::platform::WRAPPED {
+                "Shader preparation crashed (0xC0000005). Click Prepare Shaders again to resume. Check your GPU driver, RAM and swap if this repeats."
+            } else {
+                "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps."
+            }.into()
         }
         0xC000_0005 => {
             if matches!(game_offset, Some(0x2215c35 | 0x23cf683)) {
@@ -250,9 +265,17 @@ pub(super) fn diagnose_run(
             } else if matches!(module, "nvwgf2umx.dll" | "sl.interposer.dll") || module.contains("mfgunlocker") {
                 "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
             } else if game_offset.is_some() {
-                "Crash (0xC0000005 inside game code): Check that your Windows pagefile is System Managed (at least 2x RAM) and verify your game .rpf files are not corrupted.".into()
+                if crate::platform::WRAPPED {
+                    "Crash (0xC0000005 inside game code): Check free memory and verify the game files."
+                } else {
+                    "Crash (0xC0000005 inside game code): Check that your Windows pagefile is System Managed (at least 2x RAM) and verify your game .rpf files are not corrupted."
+                }.into()
             } else {
-                "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.".into()
+                if crate::platform::WRAPPED {
+                    "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker and check crashes.log in Logs."
+                } else {
+                    "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder."
+                }.into()
             }
         }
         0xC000_0409 => {
@@ -314,7 +337,11 @@ pub(super) fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     let hint = if let Some(hint) = cpp_specific_hint(&lower) {
         hint
     } else if lower.lines().next().is_some_and(sdk_throw) {
-        "Direct3D 12 reported an invalid SDK configuration (0x887E0003). Check the Agility SDK in Runtimes."
+        if crate::platform::WRAPPED {
+            "Direct3D 12 reported an invalid SDK configuration (0x887E0003). Check the runner and vkd3d-proton in System."
+        } else {
+            "Direct3D 12 reported an invalid SDK configuration (0x887E0003). Check the Agility SDK under Components in System."
+        }
     } else {
         "Update your GPU driver, try with Frame Generation and Built-in MFG-Unlocker off, and click Play again. If it keeps happening, report it on GitHub with your logs (Logs -> Open Logs Folder)."
     };
@@ -337,9 +364,11 @@ pub(super) fn cpp_specific_hint(lower: &str) -> Option<&'static str> {
         || lower.contains("bad_alloc")
         || lower.contains("out of memory")
     {
-        Some(
-            "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps.",
-        )
+        Some(if crate::platform::WRAPPED {
+            "The game ran out of memory. Close heavy apps and check available RAM and swap in System."
+        } else {
+            "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps."
+        })
     } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {
         Some(
             "It came from DLSS / Frame Generation: turn off Built-in MFG-Unlocker or Frame Generation and update your NVIDIA driver.",

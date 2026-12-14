@@ -129,7 +129,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             if crate::platform::WRAPPED {
                 "The shader-replace folder has no VODKA shader files. Restore shader-replace from the matching Linux archive."
             } else {
-                "The shader-replace folder has no VODKA shader files. Re-extract shader-replace from vodka-win64.zip."
+                "The shader-replace folder has no VODKA shader files. Extract shader-replace again from the complete release archive."
             },
         );
     }

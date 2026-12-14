@@ -1,3 +1,4 @@
+import { renderRunnerSetup } from '../runner-settings'
 import type { ImportResult } from '../api/saves'
 import { backendText } from '../backend-text'
 import { icons } from '../controls'
@@ -76,18 +77,25 @@ function pathStep(key: SetupPath, current: boolean): string {
   const check = state.pathStates[key]
   const done = check.state === 'ok'
   const checking = check.detail === 'Checking…'
-  const path = state.config.paths[key]
-  const title = game ? t('Choose your game folder') : done ? t('VODKA core found') : t('VODKA core')
+  const facts = state.boot?.platform
+  const fixed = !game && facts && !facts.pickers.some(([id]) => id === key)
+  const file = game && facts?.pickers.some(([id, type]) => id === key && type === 'fileOrDirectory')
+  const path = (game && state.config.linux?.gameFile) || state.config.paths[key]
+  const title = file ? t('Choose your game folder or file') : game ? t('Choose your game folder') : done ? t('VODKA core found') : t('VODKA core')
   const error = pathError?.key === key ? pathError.message : check.state === 'error' ? check.detail : ''
   const detail = done
     ? `<small><bdi dir="ltr" class="save-path">${esc(path)}</bdi>${check.version ? ' · ' + tx('Version {0}', check.version) : ''}</small>`
     : checking ? `<small>${tx('Checking…')}</small>`
-    : error ? '' : `<small>${game ? tx('Select the folder where the game is installed.') : tx('Choose the VODKA core from your installation.')}</small>`
+    : error ? '' : `<small>${file ? tx('Choose the game executable or its folder') : game ? tx('Select the folder where the game is installed.') : tx('Choose the VODKA core from your installation.')}</small>`
+  if (fixed && !done) {
+    return step(2, current ? 'now' : 'later', title, checking ? detail : errorLine(error || t('Check the bundled core and extract the complete archive.')),
+      facts.runtimeDir && !checking ? `<button type="button" class="btn sm" data-runner-action="repair">${tx('Use bundled core')}</button>` : '')
+  }
   const button = !game && (done || !current || checking) ? '' : `
     <button type="button" class="btn sm${done ? ' ghost' : ' primary'}" id="${game ? 'choose-game' : 'choose-core'}"
       data-onboard="${key}"${checking || state.setupBusy === 'setup-path' || isBusyProcess() ? ' disabled' : ''}>
       ${done ? tx('Change') : icons.folder + (game ? tx('Choose folder') : tx('Locate core'))}
-    </button>`
+    </button>${file ? `<button type="button" class="btn sm" data-runner-action="gameFile">${tx('Choose file')}</button>` : ''}`
   return step(game ? 1 : 2, done ? 'done' : current ? 'now' : 'later', title, detail + (error ? errorLine(error) : ''), button)
 }
 
@@ -187,6 +195,7 @@ export function renderFirstRunSetup(): string {
       ${savesStep()}
       ${shaderStep()}
     </ol>
+    ${state.boot?.platform?.runnerChoices.length ? renderRunnerSetup() : ''}
     ${pcNote()}
   </section>`
 }

@@ -83,7 +83,7 @@ impl Environment {
                 .context("Invalid path")?,
         ))
     }
-    pub(super) fn game(&self, input: &Path) -> Result<PathBuf> {
+    pub(crate) fn game(&self, input: &Path) -> Result<PathBuf> {
         let p = self.expand(input)?;
         let file = if p.is_dir() {
             if p.join(GAME_EXE).is_file() {
@@ -358,6 +358,7 @@ pub(crate) fn check_path(key: &str, path: &Path) -> Result<()> {
             env.game(path)?;
         }
         "larpExe" => {
+            ensure!(!path.as_os_str().is_empty(), "Check the VODKA core in Settings → Folders.");
             super::validate_runtime(path)?;
         }
         "proton" | "wine" | "protonPrefix" | "winePrefix" | "fsr" => {

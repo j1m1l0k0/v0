@@ -1,4 +1,4 @@
-//! PC Setup: checks of the PC that the usual crashes and slowdowns come from
+//! System: checks of the PC that the usual crashes and slowdowns come from
 //! (pagefile, NVIDIA shader heap profile, GPU choice, hardware scheduling,
 //! driver, game files, remappers and overlays, RAM and disk), each with its
 //! fix where one can be applied from here, and the import of saves from a
@@ -160,7 +160,7 @@ pub(crate) fn check_game_files(game_dir: &Path) -> Check {
             "gamefiles",
             title,
             Status::Info,
-            "Choose the game folder in Settings → Game & Paths first.",
+            "Choose the game folder in Settings → Folders first.",
         );
     }
     check_game_executable(&game_dir.join(GAME_EXE))

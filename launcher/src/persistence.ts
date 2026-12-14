@@ -4,7 +4,7 @@ import { t } from './i18n'
 import { formatChoiceLabel, frameGenerationOptions, settingValue } from './render'
 import { vendor } from './runtimePlan'
 import { state } from './state'
-import { type Values } from './types'
+import { type LinuxOptions, type Values } from './types'
 import { views } from './views'
 import { invoke } from '@tauri-apps/api/core'
 
@@ -13,7 +13,7 @@ function reportSaveFailure(error: unknown): void {
   setNotice(error, true)
 }
 
-type ConfigEdit = { key: 'cacheDir' | 'larpExe' | 'gameDir', value: string } | { key: 'rememberWindowState', value: boolean }
+type ConfigEdit = { key: 'cacheDir' | 'larpExe' | 'gameDir', value: string, gameFile?: string } | { key: 'linux', value: LinuxOptions } | { key: 'rememberWindowState', value: boolean }
 
 function saveConfig(flashLabel?: string, edit?: ConfigEdit): Promise<void> {
   const snapshot = structuredClone(state.config)
@@ -25,12 +25,24 @@ function saveConfig(flashLabel?: string, edit?: ConfigEdit): Promise<void> {
     snapshot.paths.cacheDir = state.config.paths.cacheDir
     snapshot.paths.larpExe = state.config.paths.larpExe
     snapshot.paths.gameDir = state.config.paths.gameDir
+    if (state.config.linux) snapshot.linux = structuredClone(state.config.linux)
     snapshot.rememberWindowState = state.config.rememberWindowState
     if (edit?.key === 'rememberWindowState') snapshot.rememberWindowState = edit.value
-    else if (edit) snapshot.paths[edit.key] = edit.value
+    else if (edit?.key === 'linux') snapshot.linux = edit.value
+    else if (edit) {
+      snapshot.paths[edit.key] = edit.value
+      if (edit.key === 'gameDir' && snapshot.linux) {
+        snapshot.linux.gameFile = edit.gameFile ?? ''
+        if (snapshot.linux.automatic) delete snapshot.linux.automatic.gameDir
+      }
+    }
     await invoke<void>('save_config', { config: snapshot })
     if (edit?.key === 'rememberWindowState') state.config.rememberWindowState = edit.value
-    else if (edit) state.config.paths[edit.key] = edit.value
+    else if (edit?.key === 'linux') state.config.linux = snapshot.linux
+    else if (edit) {
+      state.config.paths[edit.key] = edit.value
+      if (edit.key === 'gameDir' && snapshot.linux) state.config.linux = snapshot.linux
+    }
   })
   state.configQueue = write
     .then(() => {
@@ -82,13 +94,14 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
 }
 
 function saveTitleSetting(key: string, nextValue: string, label?: string, debounceMs = 0): void {
+  if (state.config?.linux && Object.hasOwn(state.config.linux.pins, key)) return
   state.settingsRequest++ // Invalidate older reads and writes even while this edit is debounced.
   if (nextValue === 'default') delete state.values[key]
   else state.values[key] = nextValue
   state.pendingSettingWrites[key] = nextValue
 
   // An unidentified GPU may still support DLSS. Preserve its multiplier on Auto.
-  if (key === 'frame_generator' && (nextValue !== 'default' || vendor(state.hardware) !== 'unknown')) {
+  if (key === 'frame_generator' && !state.config?.linux?.pins.frame_generation && (nextValue !== 'default' || vendor(state.hardware) !== 'unknown')) {
     const fg = settingValue('frame_generation')
     if (frameGenerationOptions().some(opt => opt.value === fg && opt.disabled)) {
       state.values.frame_generation = '2x'
