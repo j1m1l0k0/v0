@@ -1012,9 +1012,6 @@ fn collect_sources(
 ) -> Vec<SaveSource> {
     // Different data roots can share a title directory through a junction.
     let mut seen = std::collections::HashSet::new();
-    if let Ok(saves) = fs::canonicalize(current.join(TITLE).join("saves")) {
-        seen.insert(saves);
-    }
     let mut found: Vec<SaveSource> = Vec::new();
     // Deduplication keeps the first match, so give the explicit selection priority.
     let chosen = extra
@@ -1025,14 +1022,13 @@ fn collect_sources(
         .into_iter()
         .map(|(dir, label)| (dir, label, false));
     for (dir, label, chosen) in chosen.chain(automatic) {
-        let saves = dir.join(TITLE).join("saves");
-        if !saves.is_dir() {
-            continue;
-        }
-        let Ok(canonical) = fs::canonicalize(&saves) else {
+        let Ok(saves) = crate::save_import::separate_source(&dir, current) else {
             continue;
         };
-        if !seen.insert(canonical) {
+        let Ok(identity) = same_file::Handle::from_path(&saves) else {
+            continue;
+        };
+        if !seen.insert(identity) {
             continue;
         }
         let (slots, newest) = story_slots(&saves);
@@ -1279,7 +1275,24 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(windows)]
+    #[test]
+    fn picker_and_import_reject_current_folder_with_different_casing() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let slot = data.join(TITLE).join("saves/profile/game/SARC0001");
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(slot.join("save"), b"story").unwrap();
+        let case = temp.path().join("DATA");
+        assert!(collect_sources(&data, vec![(case.clone(), "case".into())], Some(&case)).is_empty());
+        assert!(crate::save_import::import_saves(&case, &data).is_err());
+        let canonical = data.canonicalize().unwrap();
+        assert!(collect_sources(&data, vec![], Some(&canonical)).is_empty());
+        assert!(crate::save_import::import_saves(&canonical, &data).is_err());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[cfg_attr(windows, ignore = "requires a temp volume that supports creating directory junctions")]
     #[test]
     fn picker_excludes_and_deduplicates_aliased_title_directories() {
         let temp = tempfile::tempdir().unwrap();
@@ -1289,7 +1302,19 @@ mod tests {
         fs::create_dir_all(&slot).unwrap();
         fs::write(slot.join("save"), b"story").unwrap();
         fs::create_dir(&alias).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(data.join(TITLE), alias.join(TITLE)).unwrap();
+        #[cfg(windows)]
+        {
+            let result = command("cmd.exe")
+                .current_dir(temp.path())
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(alias.join(TITLE))
+                .arg(data.join(TITLE))
+                .output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        }
+        assert!(crate::save_import::import_saves(&alias, &data).is_err());
 
         assert!(collect_sources(&data, vec![], Some(&alias)).is_empty());
         let automatic = vec![(data, "automatic".into())];
