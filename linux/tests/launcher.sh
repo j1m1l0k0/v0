@@ -199,6 +199,32 @@ grep -Fxq 'C:\native\dlss' "$RECORD.paths"
 grep -Fxq "Z:${scratch//\//\\}\\my keys.ini" "$RECORD.paths"
 grep -Fq '/run/media/deck/External Drive/fsr' "$RECORD.env"
 
+# Native launcher compatibility modes use the same normalization as --prepare.
+reject 'absolute Linux path' bash "$run" --translate 'Title %1'
+reject 'Invalid game path' bash "$run" "$game"$'\n'
+reject 'newlines' env LARP_LINUX_DATA="$scratch/data"$'\r' bash "$setup"
+reject 'absolute Linux' env LARP_FSR_PATH=relative bash "$run" --print-env "$game"
+mapfile -d '' -t paths < <(bash "$setup" --print-layout)
+[[ ${paths[0]} == "$package/vodka.exe" && ${paths[1]} == "$package/shader-replace" ]]
+env -u LARP_LINUX_DATA -u LARP_LINUX_CACHE -u WINEPREFIX XDG_DATA_HOME=bad XDG_CACHE_HOME=bad \
+    bash "$setup" --check > "$scratch/xdg"
+grep -Fxq "Saves: $HOME/.local/share/vodka/data" "$scratch/xdg"
+grep -Fxq "Cache: $HOME/.cache/vodka" "$scratch/xdg"
+[[ ! -e $HOME/.cache/vodka && ! -e $HOME/.local/share/vodka ]]
+for mode in prepare-shaders translate; do
+    LARP_GAME_DIR=/wrong bash "$run" "--$mode" "$scratch/Title %1" -- --pipelines
+    mapfile -d '' -t args < "$RECORD"
+    [[ ${#args[@]} == 4 && ${args[1]} == "$mode" && ${args[2]} == "Z:${game_dir//\//\\}" && ${args[3]} == --pipelines ]]
+done
+pack="$scratch/external ' 日本 \$shader"
+mkdir "$pack"
+printf shader > "$pack/test.dxil"
+LARP_SHADER_REPLACE="$pack" LARP_MFG_UNLOCKER=/run/media/test/mfg/file.dll \
+    LARP_DLSS_INT8_DIR=/run/media/test/int8 bash "$run" --prepare-shaders "$game" -- --prepare-mode balanced
+grep -Fxq "Z:${pack//\//\\}" "$RECORD.env"
+grep -Eq '/run/media/test/mfg(:|$)' "$RECORD.env"
+grep -Fq '/run/media/test/int8' "$RECORD.env"
+
 # Also exercise a Linux source checkout with a custom Cargo target directory.
 touch "$package/.larp-root"
 ln -s "$package" "$scratch/checkout"
