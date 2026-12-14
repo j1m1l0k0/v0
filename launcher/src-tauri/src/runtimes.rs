@@ -307,6 +307,16 @@ enum State {
     Missing,
 }
 
+impl State {
+    fn needs_explicit_install(self) -> bool {
+        self != State::Verified
+    }
+
+    fn needs_bulk_install(self) -> bool {
+        self == State::Missing
+    }
+}
+
 #[derive(Serialize)]
 pub struct Status {
     id: &'static str,
@@ -621,7 +631,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
     if let Some(id) = id {
         let package = lookup(id)?;
         let current = status(root, package);
-        if current.status != State::Verified {
+        if current.status.needs_explicit_install() {
             install_one(app, &client, root, package, &current)?;
         }
         return Ok(());
@@ -629,7 +639,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
     let mut errors = Vec::new();
     for package in PACKAGES {
         let current = status(root, package);
-        if current.status == State::Missing
+        if current.status.needs_bulk_install()
             && let Err(error) = install_one(app, &client, root, package, &current)
         {
             errors.push(format!("{}: {error:#}", package.title));
@@ -678,6 +688,9 @@ pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Resu
     }
     commit(&dir, staged)
 }
+
+#[cfg(test)]
+mod tests_contract;
 
 #[cfg(test)]
 mod tests {

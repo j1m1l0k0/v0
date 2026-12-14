@@ -13,6 +13,9 @@ mod save_import;
 mod settings;
 mod updater;
 
+#[cfg(test)]
+mod tests_contract;
+
 use std::{
     fs,
     path::{Path, PathBuf},

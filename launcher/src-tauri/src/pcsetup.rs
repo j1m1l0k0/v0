@@ -310,8 +310,11 @@ fn managed_pagefile_drives(paging_files: &str, existing: Option<&str>, sys_drive
 }
 
 fn check_pagefile(facts: &Facts) -> Check {
+    pagefile_check(facts, reg_value(MEMORY_KEY, "PagingFiles"))
+}
+
+fn pagefile_check(facts: &Facts, raw: Option<String>) -> Check {
     let title = "Windows pagefile";
-    let raw = reg_value(MEMORY_KEY, "PagingFiles");
     let state = raw.as_deref().map(parse_pagefile);
     let ram_mb = (facts.ram_gb.max(0.0) * 1024.0) as u64;
     let min_commit_mb: u64 = 36 * 1024;
@@ -411,14 +414,18 @@ fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
     if facts.vendor != 0x10de {
         return None;
     }
-    let title = "NVIDIA shader cache profile";
     let code = command(exe).current_dir(root).arg("nvprofile").status().ok()?.code();
-    Some(match code {
+    Some(nvprofile_check(code))
+}
+
+fn nvprofile_check(code: Option<i32>) -> Check {
+    let title = "NVIDIA shader cache profile";
+    match code {
         Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets)."),
         Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.")
             .fix("Apply NVIDIA profile", true, false),
         _ => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
-    })
+    }
 }
 
 // Registry value names are full executable paths. Let Windows match them
@@ -846,6 +853,10 @@ fn setup_runner(exe: &Path) -> Result<&Path> {
     Ok(exe)
 }
 
+fn cpu_check(reason: String) -> Check {
+    Check::new("cpu", "CPU", Status::Bad, reason)
+}
+
 /// Every check, for the launcher's config and the settings it read.
 pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
     let facts = facts();
@@ -856,7 +867,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.push(check_pagefile(&facts));
     if let Ok(exe) = setup_runner(&config.paths.larp_exe) {
         if let Some(reason) = crate::cpu::incompatibility(exe) {
-            checks.push(Check::new("cpu", "CPU", Status::Bad, reason));
+            checks.push(cpu_check(reason));
         } else {
             checks.extend(check_nvprofile(&facts, exe, root));
         }
@@ -1045,6 +1056,9 @@ fn collect_sources(
     found.sort_by(|a, b| b.newest.cmp(&a.newest));
     found
 }
+
+#[cfg(test)]
+mod tests_contract;
 
 #[cfg(test)]
 mod tests {
