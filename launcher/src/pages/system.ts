@@ -1,9 +1,10 @@
 import { backendText } from '../backend-text'
-import { icons, runtimeHighlights } from '../controls'
+import { icons } from '../controls'
 import { setNotice } from '../feedback'
 import { t } from '../i18n'
 import { flushSettingWrites, saveConfig, saveTitleSetting } from '../persistence'
 import {
+  compactGpuName,
   el,
   formatBytes,
   isBulkSetupFix,
@@ -20,118 +21,110 @@ import { type Page, views } from '../views'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 
-function runtimeFolderFor(pkg: Package): string {
-  const root = larpRootDir()
-  if (!root) return ''
-  return pkg.folder ? `${root}\\${pkg.folder}` : root
-}
+import './system.css'
 
 function renderRuntimeBadgeHtml(status: string): string {
-  if (status === 'Verified') return `${icons.shieldCheck}<span>${tx('SHA-256 Verified')}</span>`
-  if (status === 'Downloading') return `<span class="dot live"></span><span>${tx('Downloading')}</span>`
-  if (status === 'Installed') return `<span class="dot warn"></span><span>${tx('Hash Mismatch')}</span>`
-  return `<span class="dot hollow"></span><span>${tx('Missing')}</span>`
+  if (state.runtimeLoading) return tx('Checking…')
+  if (status === 'Verified') return tx('Verified')
+  if (status === 'Downloading') return tx('Downloading')
+  if (status === 'Installed') return tx('Needs repair')
+  return tx('Not installed')
+}
+
+function runtimeDot(status: string): string {
+  return status === 'Verified' ? 'ok' : status === 'Installed' ? 'warn' : status === 'Downloading' ? 'live' : 'hollow'
+}
+
+function renderRuntimeRow(pkg: Package): string {
+  const id = esc(pkg.id)
+  const status = state.runtimeBusy && state.runtimeProgress?.id === pkg.id ? 'Downloading' : pkg.status
+  const unavailable = !state.config.paths.larpExe || state.runtimeLoading
+  return `
+    <article class="runtime-row">
+      <div class="runtime-info">
+        <div class="runtime-title-line">
+          <span class="dot ${runtimeDot(status)}" id="rt-dot-${id}"></span>
+          <h3 class="runtime-title" id="package-${id}">${tx(pkg.title)}</h3>
+        </div>
+        ${pkg.detail && pkg.detail !== pkg.title ? `<p class="runtime-detail">${tx(pkg.detail)}</p>` : ''}
+        ${pkg.missing.length ? `<p class="runtime-files-note">${tx('Missing: {0}', pkg.missing.join(', '))}</p>` : ''}
+        ${pkg.mismatched.length ? `<p class="runtime-files-note">${tx('SHA-256 differs: {0}', pkg.mismatched.join(', '))}</p>` : ''}
+      </div>
+      <div class="runtime-actions" role="group" aria-labelledby="package-${id}">
+        <span class="component-status" id="badge-${id}" data-status="${esc(status)}">${renderRuntimeBadgeHtml(status)}</span>
+        ${pkg.status !== 'Verified' ? `<button type="button" class="btn sm ${pkg.status === 'Installed' ? 'primary' : ''}" data-runtime="${id}" data-unavailable="${unavailable}">
+          ${pkg.status === 'Installed' ? tx('Repair') : icons.download + tx('Install')}
+        </button>` : ''}
+        <button type="button" class="btn sm ghost icon-only component-more" id="more-${id}" popovertarget="actions-${id}" aria-label="${tx('More actions for {0}', t(pkg.title))}">⋯</button>
+        <div popover="auto" id="actions-${id}" class="component-menu" role="group" aria-labelledby="package-${id}">
+          <button type="button" class="btn sm ghost" data-runtime="import" data-package="${id}" data-unavailable="${unavailable}">${icons.upload}${tx('Import file…')}</button>
+          <button type="button" class="btn sm ghost" data-open-runtime-folder="${id}"${!larpRootDir() ? ' disabled' : ''}>${icons.folder}${tx('Open folder')}</button>
+          <button type="button" class="btn sm ghost" data-action="refresh-runtimes"${unavailable || state.runtimeBusy ? ' disabled' : ''}>${icons.shieldCheck}${tx('Verify again')}</button>
+        </div>
+      </div>
+      <div class="runtime-progress-slot" id="progress-${id}" hidden role="status">
+        <div class="runtime-progress-meta">
+          <span id="progress-label-${id}"></span>
+          <span id="progress-pct-${id}"></span>
+        </div>
+        <div class="progress-track indeterminate" id="progress-track-${id}">
+          <div class="progress-fill" id="progress-fill-${id}"></div>
+        </div>
+      </div>
+    </article>`
 }
 
 function renderRuntimes(): string {
   const root = larpRootDir()
-  const { recommended, optional, pending, verified: verifiedCount } = selectedRuntimes()
-  const canInstallAll = pending.length > 0 && !!root && state.runtimesChecked && !state.runtimeLoading
+  const { recommended, optional, pending, verified } = selectedRuntimes()
+  const ready = !!root && state.runtimesChecked && !state.runtimeLoading
+  return `<div id="runtime-section" class="runtimes-stack">
+    ${recommended.length ? `<section aria-labelledby="recommended-heading">
+      <div class="card-head">
+        <h2 class="card-title" id="recommended-heading">${tx('Recommended for your GPU')}</h2>
+        <span class="component-status" data-status="${!pending.length && ready ? 'Verified' : ''}">${state.runtimeLoading ? tx('Checking…') : tx('{0}/{1} Verified', verified, recommended.length)}</span>
+        ${pending.length && ready ? `<button type="button" class="btn sm" data-runtime="all">${icons.download}${tx('Install recommended')}</button>` : ''}
+      </div>
+      ${recommended.map(renderRuntimeRow).join('')}
+    </section>` : ''}
+    ${optional.length ? `<section aria-labelledby="optional-heading">
+      <div class="card-head"><h2 class="card-title" id="optional-heading">${tx('Optional')}</h2></div>
+      ${optional.map(renderRuntimeRow).join('')}
+    </section>` : ''}
+    ${!state.packages.length ? `<div class="empty-state">${state.runtimeLoading ? tx('Verifying local runtime SHA-256 digests…')
+      : root ? tx('No components found. Recheck all to try again.') : tx('Configure vodka.exe first to inspect runtimes.')}</div>` : ''}
+    ${root ? `<div class="runtimes-dir">
+      <bdi dir="ltr" class="runtimes-dir-text" title="${esc(root)}">${esc(root)}</bdi>
+      <button type="button" class="btn sm icon-only ghost" data-action="copy-runtime-dir" title="${tx('Copy runtime folder path')}" aria-label="${tx('Copy runtime folder path')}">${icons.copy}</button>
+      <button type="button" class="btn sm" data-open-runtime-folder="">${icons.folder}${tx('Open folder')}</button>
+    </div>` : ''}
+  </div>`
+}
 
-  const listHtml = state.packages.length
-    ? [...recommended, ...optional]
-        .map((pkg, index) => {
-          const isDownloading = state.runtimeBusy && state.runtimeProgress?.id === pkg.id
-          const status = isDownloading ? 'Downloading' : pkg.status
-          const installLabel = pkg.status === 'Installed' ? t('Repair') : t('Install')
-          const highlight = runtimeHighlights[pkg.id]
-          const folderDisp = pkg.folder ? `${pkg.folder}\\` : '.\\'
-          const dotCls =
-            status === 'Verified'
-              ? 'ok'
-              : status === 'Downloading'
-                ? 'live'
-                : status === 'Installed'
-                  ? 'warn'
-                  : 'hollow'
-          const missingNote = pkg.missing.length ? t('Missing: {0}', pkg.missing.join(', ')) : ''
-          const mismatchNote = pkg.mismatched.length ? t('SHA-256 differs: {0}', pkg.mismatched.join(', ')) : ''
-
-          return `
-            ${index === recommended.length ? `<h3 class="adv-section-title">${tx('Other downloads')}</h3>` : ''}
-            <article class="runtime-row">
-              <div class="runtime-info">
-                <div class="runtime-title-line">
-                  <span class="dot ${dotCls}" id="rt-dot-${esc(pkg.id)}"></span>
-                  <h2 class="runtime-title" id="package-${esc(pkg.id)}">${tx(pkg.title)}</h2>
-                  ${highlight ? `<span class="runtime-tag">${tx(highlight)}</span>` : ''}
-                  <span class="runtime-folder-tag">${esc(folderDisp)}</span>
-                </div>
-                <p class="runtime-detail">${tx(pkg.detail)}</p>
-                ${missingNote ? `<p class="runtime-files-note">${esc(missingNote)}</p>` : ''}
-                ${mismatchNote ? `<p class="runtime-files-note">${esc(mismatchNote)}</p>` : ''}
-              </div>
-              <div class="runtime-actions" role="group" aria-labelledby="package-${esc(pkg.id)}">
-                <span class="verify-badge" id="badge-${esc(pkg.id)}" data-status="${esc(status)}">${renderRuntimeBadgeHtml(status)}</span>
-                ${
-                  pkg.status !== 'Verified'
-                    ? `<button type="button" class="btn sm primary" data-runtime="${esc(pkg.id)}" data-unavailable="${!state.config.paths.larpExe}">${icons.download}<span>${installLabel}</span></button>`
-                    : ''
-                }
-                <button type="button" class="btn sm" data-runtime="import" data-package="${esc(pkg.id)}" data-unavailable="${!state.config.paths.larpExe}" title="${tx('Import local verified files')}">
-                  ${icons.upload}<span>${tx('Import')}</span>
-                </button>
-                <button type="button" class="btn sm ghost" id="folder-${esc(pkg.id)}" data-open-runtime-folder="${esc(pkg.id)}" ${!root ? 'disabled' : ''} title="${tx('Open {0}', runtimeFolderFor(pkg) || t('runtime folder'))}">
-                  ${icons.folder}<span>${tx('Folder')}</span>
-                </button>
-              </div>
-              <div class="runtime-progress-slot" id="progress-${esc(pkg.id)}" hidden>
-                <div class="runtime-progress-meta">
-                  <span id="progress-label-${esc(pkg.id)}"></span>
-                  <span id="progress-pct-${esc(pkg.id)}"></span>
-                </div>
-                <div class="progress-track indeterminate" id="progress-track-${esc(pkg.id)}">
-                  <div class="progress-fill" id="progress-fill-${esc(pkg.id)}"></div>
-                </div>
-              </div>
-            </article>`
-        })
-        .join('')
-    : `<div class="empty-state">${state.runtimeLoading ? t('Verifying local runtime SHA-256 digests…') : t('Configure vodka.exe first to inspect runtimes.')}</div>`
-
-  return `
-    <div class="runtimes-stack" id="runtime-section">
-      <section class="runtimes-header-bar">
-        <div class="runtimes-summary">
-          <div class="runtimes-summary-top">
-            <span class="card-title">${tx('Recommended for your GPU')}</span>
-            <span class="readiness-pill">
-              <span class="dot ${verifiedCount === recommended.length && recommended.length > 0 ? 'ok' : 'warn'}"></span>
-              <span>${tx('{0}/{1} Verified', verifiedCount, recommended.length)}</span>
-            </span>
-          </div>
-          <div class="runtimes-dir">
-            <span class="runtimes-dir-text" title="${esc(root || t('Not configured'))}">${esc(root || t('Configure vodka.exe to set runtime directory'))}</span>
-            ${root ? `<button type="button" class="btn sm icon-only ghost" data-action="copy-runtime-dir" title="${tx('Copy runtime folder path')}" aria-label="${tx('Copy runtime folder path')}">${icons.copy}</button>` : ''}
-          </div>
-        </div>
-        <div class="runtimes-top-actions">
-          <button type="button" class="btn sm" data-action="refresh-runtimes"${state.runtimeLoading ? ' disabled' : ''}>
-            ${icons.refresh}<span>${tx('Recheck')}</span>
-          </button>
-          <button type="button" class="btn sm" data-open-runtime-folder="" ${!root ? 'disabled' : ''}>
-            ${icons.folder}<span>${tx('Open Folder')}</span>
-          </button>
-          <button type="button" class="btn primary" data-runtime="all" data-unavailable="${!canInstallAll}">
-            ${icons.download}<span>${pending.length ? tx('Install recommended') : recommended.length && state.runtimesChecked ? tx('All recommended runtimes are verified.') : tx('Checking runtimes…')}</span>
-          </button>
-        </div>
-      </section>
-
-      <section class="card" id="runtime-list" aria-label="${tx('Runtime packages')}">
-        ${listHtml}
-      </section>
-    </div>`
+// Use a native popover for Escape, focus order and outside clicks. Position it
+// against the trigger without depending on CSS anchor support in the webview.
+function wireComponentMenus(): void {
+  for (const button of document.querySelectorAll<HTMLButtonElement>('.component-more')) {
+    const menu = button.popoverTargetElement as HTMLElement
+    menu.addEventListener('toggle', () => {
+      if (!menu.matches(':popover-open')) return
+      const canvas = el('canvas')
+      const close = () => { if (menu.isConnected) menu.hidePopover() }
+      canvas?.addEventListener('scroll', close, { once: true })
+      menu.addEventListener('beforetoggle', () => canvas?.removeEventListener('scroll', close), { once: true })
+      const rect = button.getBoundingClientRect()
+      const x = document.dir === 'rtl' ? rect.left : rect.right - menu.offsetWidth
+      menu.style.left = Math.max(4, Math.min(x, innerWidth - menu.offsetWidth - 4)) + 'px'
+      menu.style.top = (rect.bottom + menu.offsetHeight + 4 <= innerHeight
+        ? rect.bottom + 4 : Math.max(4, rect.top - menu.offsetHeight - 4)) + 'px'
+    })
+    menu.addEventListener('click', event => {
+      if ((event.target as Element).closest('button')) {
+        menu.hidePopover()
+        button.focus({ preventScroll: true })
+      }
+    })
+  }
 }
 
 function drawRuntimeProgress(): void {
@@ -141,7 +134,11 @@ function drawRuntimeProgress(): void {
     const dot = el('rt-dot-' + pkg.id)
     if (!slot || !badge) continue
 
+    const verify = el('actions-' + pkg.id)?.querySelector<HTMLButtonElement>('[data-action="refresh-runtimes"]')
+    if (verify) verify.disabled = state.runtimeBusy || state.runtimeLoading || !state.config.paths.larpExe
     const update = state.runtimeProgress
+    const action = badge.parentElement?.querySelector<HTMLButtonElement>(':scope > [data-runtime]')
+    if (action) action.hidden = pkg.status === 'Verified' || (state.runtimeBusy && update?.id === pkg.id)
     if (state.runtimeBusy && update?.id === pkg.id) {
       slot.hidden = false
       badge.dataset.status = 'Downloading'
@@ -173,7 +170,7 @@ function drawRuntimeProgress(): void {
       badge.dataset.status = pkg.status
       badge.innerHTML = renderRuntimeBadgeHtml(pkg.status)
       if (dot) {
-        dot.className = 'dot ' + (pkg.status === 'Verified' ? 'ok' : pkg.status === 'Installed' ? 'warn' : 'hollow')
+        dot.className = 'dot ' + runtimeDot(pkg.status)
       }
     }
   }
@@ -210,7 +207,7 @@ async function refreshRuntimes(rerender = true): Promise<void> {
 }
 
 async function installRuntimeIds(ids: string[]): Promise<void> {
-  if (state.runtimeBusy || isBusyProcess() || !state.config.paths.larpExe || !ids.length) return
+  if (state.runtimeBusy || state.setupBusy || state.updateInstalling || isBusyProcess() || !state.config.paths.larpExe || !ids.length) return
   state.runtimeBusy = true
   state.runtimeRequest++
   state.runtimeLoading = false
@@ -247,7 +244,7 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
 }
 
 async function runRuntimeAction(act: string, id?: string): Promise<void> {
-  if (state.runtimeBusy || isBusyProcess() || !state.config.paths.larpExe) return
+  if (state.runtimeBusy || state.setupBusy || state.updateInstalling || isBusyProcess() || !state.config.paths.larpExe) return
   if (act === 'all') {
     await installRuntimeIds(selectedRuntimes().pending.map(pkg => pkg.id))
     return
@@ -260,7 +257,7 @@ async function runRuntimeAction(act: string, id?: string): Promise<void> {
       filters: [{ name: t('Runtime files'), extensions: ['dll', 'zip', 'nupkg', 'txt'] }],
     })
     files = Array.isArray(selection) ? selection : selection ? [selection] : []
-    if (!files.length || state.runtimeBusy || isBusyProcess()) return
+    if (!files.length || state.runtimeBusy || state.setupBusy || state.updateInstalling || isBusyProcess()) return
   }
 
   state.runtimeBusy = true
@@ -307,7 +304,8 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
   const root = larpRootDir()
   if (!root) return
   const pkg = state.packages.find(p => p.id === pkgId)
-  const targetDir = pkg && pkg.status !== 'Missing' && pkg.folder ? `${root}\\${pkg.folder}` : root
+  const separator = state.config.paths.larpExe.slice(root.length, root.length + 1)
+  const targetDir = pkg && pkg.status !== 'Missing' && pkg.folder ? root + separator + pkg.folder : root
   try {
     await open({
       title: pkg ? `${t(pkg.title)} — ${targetDir}` : t('Runtime Directory — {0}', root),
@@ -393,6 +391,7 @@ async function applySetupFix(id: string): Promise<boolean> {
     state.setupBusy = null
     // An import button mounted during the PC fix was disabled by the shared lock.
     if (state.tab === 'Saves') views.renderPane()
+    else if (state.tab !== 'System') views.updateChrome()
   }
 }
 
@@ -411,78 +410,98 @@ async function applyAllSetupFixes(): Promise<void> {
   setNotice(reboot ? t('Recommended fixes applied. Restart Windows so the pagefile / GPU scheduling changes take effect.') : t('Recommended fixes applied.'))
 }
 
+function renderHardware(): string {
+  const hw = state.hardware
+  const unknown = state.hardwarePending ? t('Detecting…') : t('Not reported')
+  const driver = state.setupChecks.find(check => check.id === 'driver')
+  // The driver check supplies a version followed by any recommendation.
+  const version = driver?.detail.match(/^Version (\d+(?:\.\d+)*)\.(?: |$)/)?.[1]
+  const facts = [
+    [t('Graphics'), compactGpuName(hw?.gpu)],
+    [t('Video memory'), hw?.vramBytes ? formatBytes(hw.vramBytes) : unknown],
+    [t('Driver'), version || (driver?.detail ? backendText(driver.detail) : state.setupLoading ? t('Checking…') : t('Not reported'))],
+    [t('CPU'), hw?.logicalCores ? t('{0} threads', hw.logicalCores) : unknown],
+    [t('OS'), hw?.os || unknown],
+  ]
+  return `<dl class="system-hardware">${facts.map(([label, value]) =>
+    `<div><dt>${esc(label)}</dt><dd><bdi>${esc(value)}</bdi></dd></div>`).join('')}</dl>`
+}
+
 function renderSetupRow(check: SetupCheck): string {
   const dot = check.status === 'ok' ? 'ok' : check.status === 'info' ? 'hollow' : 'warn'
-  const label = check.status === 'ok' ? t('OK') : check.status === 'bad' ? t('Fix needed') : check.status === 'warn' ? t('Recommended') : t('Info')
   const busy = state.setupBusy === check.id
   const result = state.setupResults[check.id]
-  const flags = [check.admin ? t('asks for admin') : '', check.reboot ? t('needs a restart') : ''].filter(Boolean).join(' · ')
+  const flags = [check.admin ? t('Admin') : '', check.reboot ? t('Restart') : ''].filter(Boolean)
   return `
     <article class="runtime-row setup-row" data-status="${esc(check.status)}">
       <div class="runtime-info">
         <div class="runtime-title-line">
           <span class="dot ${dot}"></span>
-          <h2 class="runtime-title">${tx(check.title)}</h2>
-          <span class="runtime-tag setup-tag-${esc(check.status)}">${esc(label)}</span>
+          <h3 class="runtime-title">${tx(check.title)}</h3>
+          ${check.status === 'bad' ? `<span class="runtime-tag setup-tag-bad">${tx('Fix needed')}</span>` : ''}
+          ${check.status === 'info' ? `<span class="runtime-tag">${tx('Info')}</span>` : ''}
         </div>
-        <p class="runtime-detail">${esc(backendText(check.detail))}</p>
+        ${check.detail && check.detail !== check.title ? `<p class="runtime-detail">${esc(backendText(check.detail))}</p>` : ''}
         ${result ? `<p class="runtime-files-note">${esc(backendText(result))}</p>` : ''}
       </div>
-      <div class="runtime-actions" role="group" aria-label="${tx(check.title)}">
-        ${
-          check.fix
-            ? `<button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" data-action="setup-fix" data-fix="${esc(check.id)}"${busy || state.setupBusy ? ' disabled' : ''} title="${esc(flags)}">
-                ${busy ? icons.refresh : icons.check}<span>${esc(busy ? t('Applying…') : t(check.fix))}</span>
-              </button>`
-            : ''
-        }
-        ${flags && check.fix ? `<span class="setup-flags">${esc(flags)}</span>` : ''}
-      </div>
+      ${check.fix ? `<div class="runtime-actions" role="group" aria-label="${tx(check.title)}">
+        ${flags.map(flag => `<span class="runtime-tag">${esc(flag)}</span>`).join('')}
+        <button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" data-action="setup-fix" data-fix="${esc(check.id)}"${state.setupBusy || state.setupLoading ? ' disabled' : ''}>
+          ${busy ? icons.refresh : ''}<span>${busy ? tx('Applying…') : tx(check.fix)}</span>
+        </button>
+      </div>` : ''}
     </article>`
 }
 
 function renderSetup(): string {
-  const problems = state.setupChecks.filter(c => c.status === 'bad' || c.status === 'warn')
   const fixable = state.setupChecks.filter(isBulkSetupFix)
-  const needsAdmin = fixable.some(c => c.admin)
-  const list = state.setupChecks.length
-    ? state.setupChecks.map(renderSetupRow).join('')
-    : `<div class="empty-state">${state.setupLoading ? t('Checking your PC…') : t('Press Recheck to check your PC.')}</div>`
+  const passed = state.setupChecks.filter(check => check.status === 'ok')
+  const remaining = ['bad', 'warn', 'info'].flatMap(status => state.setupChecks.filter(check => check.status === status))
   return `
-    <div class="runtimes-stack">
-      <section class="runtimes-header-bar">
-        <div class="runtimes-summary">
-          <div class="runtimes-summary-top">
-            <span class="card-title">${tx('PC Setup')}</span>
-            <span class="readiness-pill">
-              <span class="dot ${problems.length ? 'warn' : state.setupChecks.length ? 'ok' : 'hollow'}"></span>
-              <span>${state.setupLoading ? t('Checking…') : problems.length ? t('{0} to look at', problems.length) : state.setupChecks.length ? t('Checks complete') : t('Not checked')}</span>
-            </span>
-          </div>
-          <p class="runtime-detail">${needsAdmin ? tx('Some fixes ask for administrator approval once. ') : ''}${tx('Nothing changes until you press a button.')}</p>
+    <div class="runtimes-stack system-page">
+      ${renderHardware()}
+      <section aria-labelledby="recommendations-heading">
+        <div class="card-head">
+          <h2 class="card-title" id="recommendations-heading">${tx('PC recommendations')}</h2>
+          ${state.setupLoading ? `<span class="runtime-detail" role="status">${tx('Checking…')}</span>` : ''}
+          ${fixable.length > 1 ? `<button type="button" class="btn sm" id="setup-apply-all" data-action="setup-apply-all"${state.setupBusy || state.setupLoading ? ' disabled' : ''}>
+            ${icons.check}<span>${tx('Apply all recommended ({0})', fixable.length)}</span>
+          </button>` : ''}
         </div>
-        <div class="runtimes-top-actions">
-          <button type="button" class="btn sm" id="setup-recheck" data-action="setup-recheck"${state.setupLoading ? ' disabled' : ''}>${icons.refresh}<span>${tx('Recheck')}</span></button>
-          <button type="button" class="btn primary" id="setup-apply-all" data-action="setup-apply-all"${!fixable.length || state.setupBusy || state.setupLoading ? ' disabled' : ''}>
-            ${icons.check}<span>${fixable.length ? t('Apply all recommended ({0})', fixable.length) : t('No automatic fixes')}</span>
-          </button>
-        </div>
+        ${remaining.map(renderSetupRow).join('')}
+        ${!state.setupChecks.length && !state.setupLoading ? `<p class="runtime-detail">${tx('No PC checks available.')}</p>` : ''}
+        ${passed.length ? `<details id="passed-checks"${state.passedChecksOpen ? ' open' : ''}>
+          <summary>${icons.check}${passed.length === 1 ? tx('1 check passed') : tx('{0} checks passed', passed.length)}
+            <span class="checks-show">${tx('Show')}</span><span class="checks-hide">${tx('Hide')}</span>
+          </summary>
+          ${passed.map(renderSetupRow).join('')}
+        </details>` : ''}
       </section>
-      <section class="card" aria-label="${tx('PC checks')}">${list}</section>
-      <button type="button" class="btn sm" data-tab="Saves">${icons.folder}<span>${tx('Import saves')}</span></button>
       ${renderRuntimes()}
+      <div><button type="button" class="btn sm ghost" data-tab="Saves">${icons.folder}<span>${tx('Saves')}</span></button></div>
     </div>`
 }
 
 const systemPage: Page = {
-  render: renderSetup, restoreFocus: true, mounted: drawRuntimeProgress,
+  render: renderSetup,
+  restoreFocus: true,
+  mounted() {
+    const checks = el<HTMLDetailsElement>('passed-checks')
+    if (checks) checks.ontoggle = () => {
+      if (checks.isConnected) state.passedChecksOpen = checks.open
+    }
+    wireComponentMenus()
+    drawRuntimeProgress()
+  },
 }
 
 async function runSetupAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {
+  if (state.setupBusy || state.updateInstalling) return
   switch (name) {
     case 'setup-recheck':
-      state.setupResults = {}
-      await refreshPcChecks()
+      if (state.setupLoading || state.runtimeLoading || state.runtimeBusy) return
+      for (const check of state.setupChecks) delete state.setupResults[check.id]
+      await Promise.all([refreshPcChecks(), refreshRuntimes()])
       break
     case 'setup-pagefile':
       if (state.setupChecks.some(c => c.id === 'pagefile' && c.fix)) {
@@ -494,8 +513,11 @@ async function runSetupAction(name: string, triggerBtn?: HTMLButtonElement): Pro
     case 'setup-fix': {
       const id = triggerBtn?.dataset.fix ?? ''
       if (id) {
-        await applySetupFix(id)
+        const ok = await applySetupFix(id)
         await refreshPcChecks()
+        if (state.setupResults[id] && (!ok || state.setupChecks.some(c => c.id === id && c.status === 'ok'))) {
+          setNotice(state.setupResults[id], !ok)
+        }
       }
       break
     }

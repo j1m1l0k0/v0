@@ -1,4 +1,5 @@
 import type { DiagnosticStatus } from './api/diagnostics'
+import type { CurrentSaves, SaveBackup } from './api/saves'
 import { type ModList } from './mods'
 import { ShaderStats } from './shaderStats'
 import {
@@ -100,8 +101,18 @@ class LauncherState {
   modsRequest = 0
   setupChecks: SetupCheck[] = []
   setupLoading = false
+  passedChecksOpen = false
   setupBusy: string | null = null
   setupResults: Record<string, string> = {}
+  saveOverview?: {
+    dataDir: string
+    current?: CurrentSaves
+    currentError?: string
+    backups?: SaveBackup[]
+    backupsError?: string
+    sourcesError?: string
+  }
+  saveUndo?: { dataDir: string; backupId: string }
   saveSources: SaveSource[] | null = null
   savesExtra: string | null = null
   saveSourcesRequest = 0
