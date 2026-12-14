@@ -1,4 +1,5 @@
 import type { DiagnosticLogLine, DiagnosticStatus } from './api/diagnostics'
+import { listenForProcessStatus } from './api/launcherShell'
 import { fovSetting, percentageKeys, titleSwitchOff } from './controls'
 import { setNotice } from './feedback'
 import { setLanguage, t } from './i18n'
@@ -414,7 +415,31 @@ async function refreshSetup(): Promise<void> {
   await Promise.all([refreshPcChecks(), refreshSaveSources()])
 }
 
+function handleProcessStatus(payload: DiagnosticStatus): void {
+  const wasActive = !!state.process?.active
+  state.process = payload
+  if (state.tab === 'Mods' && wasActive !== state.process.active) renderPane()
+  if (state.process.active && !wasActive) resetLiveMetrics(state.process.kind)
+  if (!state.process.active) {
+    state.stopping = false
+    if (state.process.kind === 'shaders') {
+      state.shaderStats.compileLimit = null
+      state.shaderResult = { interrupted: state.process.cancelled || state.process.failed }
+    }
+    state.telemetry.startedAt = null
+    showProcessResult(state.process)
+    if (state.process.kind === 'play') {
+      if (state.tab === 'Saves') void refreshSaveSources()
+      void refreshSettings()
+      void refreshBindings()
+    }
+  }
+  updateChrome()
+}
+
 async function main(): Promise<void> {
+  // Quick play can already be running or finishing as the UI opens.
+  const deliverStartupStatus = await listenForProcessStatus(handleProcessStatus)
   state.boot = await invoke<Bootstrap>('bootstrap')
   state.config = state.boot.config
   await setLanguage(state.config.language, state.boot.systemLanguage).catch(() => setLanguage('en', null))
@@ -422,27 +447,6 @@ async function main(): Promise<void> {
   state.definitions = new Map(state.boot.definitions.map(def => [def.key, def]))
 
   await Promise.all([
-    listen<DiagnosticStatus>('process-status', ({ payload }) => {
-      const wasActive = !!state.process?.active
-      state.process = payload
-      if (state.tab === 'Mods' && wasActive !== state.process.active) renderPane()
-      if (state.process.active && !wasActive) resetLiveMetrics(state.process.kind)
-      if (!state.process.active) {
-        state.stopping = false
-        if (state.process.kind === 'shaders') {
-          state.shaderStats.compileLimit = null
-          state.shaderResult = { interrupted: state.process.cancelled || state.process.failed }
-        }
-        state.telemetry.startedAt = null
-        showProcessResult(state.process)
-        if (state.process.kind === 'play') {
-          if (state.tab === 'Saves') void refreshSaveSources()
-          void refreshSettings()
-          void refreshBindings()
-        }
-      }
-      updateChrome()
-    }),
     listen<DiagnosticLogLine[]>('process-log', ({ payload }) => {
       for (const line of payload) ingestLogMetrics(line)
       appendLogs(payload, formatTimestamp())
@@ -471,6 +475,7 @@ async function main(): Promise<void> {
   if (state.boot.notice) {
     setNotice(state.boot.notice + '\n' + state.boot.configPath, true)
   }
+  deliverStartupStatus(state.boot.startupStatus)
 
   void refreshReady()
   void refreshSettings()

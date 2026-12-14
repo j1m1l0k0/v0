@@ -1,13 +1,24 @@
 import { invoke } from '@tauri-apps/api/core'
-import type { Bootstrap, ProcessStatus } from '../types'
+import { listen } from '@tauri-apps/api/event'
+import type { DiagnosticStatus } from './diagnostics'
 
-// Call once after mounting the shell, with the same handler as process-status.
-// Only bootstrap.notice describes a config error and needs configPath appended.
-export function applyStartupStatus(
-  boot: Bootstrap & { startupStatus?: ProcessStatus | null },
-  onStatus: (status: ProcessStatus) => void,
-): void {
-  if (boot.startupStatus) onStatus(boot.startupStatus)
+// Subscribe before bootstrap can consume the hidden owner's snapshot. Keep
+// live events in order until the shell is ready, then switch to direct delivery.
+export async function listenForProcessStatus(onStatus: (status: DiagnosticStatus) => void) {
+  let pending: DiagnosticStatus[] | undefined = []
+  await listen<DiagnosticStatus>('process-status', ({ payload }) => {
+    if (pending) pending.push(payload)
+    else onStatus(payload)
+  })
+  return (snapshot: DiagnosticStatus | null) => {
+    if (!pending) return
+    const events = pending
+    pending = undefined
+    // The snapshot can overlap events received during bootstrap. In particular,
+    // never replay an older "running" snapshot over an exit.
+    if (!events.length && snapshot) onStatus(snapshot)
+    for (const event of events) onStatus(event)
+  }
 }
 
 // Mix into Config. Persist changes through the usual save_config queue.
