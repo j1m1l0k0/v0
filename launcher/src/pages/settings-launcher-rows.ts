@@ -1,5 +1,5 @@
 import { createDesktopShortcut, removeDesktopShortcut, type CreateShortcutResult, type RemoveShortcutResult } from '../api/launcherShell'
-import { setNotice } from '../feedback'
+import { flashSaved, setNotice } from '../feedback'
 import { t } from '../i18n'
 import { saveConfig } from '../persistence'
 import { el, tx } from '../render'
@@ -39,7 +39,8 @@ export async function setWindowPreference(input: HTMLInputElement): Promise<void
   savingWindowState = input.checked
   input.disabled = true
   try {
-    await saveConfig(t('Remember window size and maximized state'), { key: 'rememberWindowState', value: input.checked })
+    await saveConfig(undefined, { key: 'rememberWindowState', value: input.checked })
+    flashSaved(t('Saved'))
   } catch {
     // The shared queue reports the error and leaves the committed value intact.
   } finally {
@@ -85,6 +86,7 @@ export async function editShortcut(action: string, flush: () => Promise<void>): 
   } catch (error) {
     setNotice(error, true)
     shortcutError = state.notice
+    el('notice')?.scrollIntoView({ block: 'nearest' })
   } finally {
     disable(false)
     if (document.activeElement === document.body) el('shortcut-' + action)?.focus({ preventScroll: true })

@@ -11,6 +11,7 @@ import {
 } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
 import { PALETTE_PRESETS } from '../src/palette.ts'
+import { bindingConflicts } from '../src/pages/settings/bindings.ts'
 import { ShaderStats } from '../src/shaderStats.ts'
 
 // Resolve the extensionless imports that Vite normally handles.
@@ -156,7 +157,8 @@ test('the Play page keeps preparation results and cancellation available while t
     showFirstRun: () => !state.ready || state.firstRunPending,
     renderQuickGraphicsInner: () => 'QUICK',
   }
-  runInNewContext(launcherScript(render.getText()), state)
+  const bar = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'actionbar')
+  runInNewContext(launcherScript(render.getText() + '\n' + bar.getText()), state)
   const ok = { state: 'ok' }
   for (const dataDir of [{ state: 'missing' }, ok]) {
     const paths = { gameDir: ok, larpExe: ok, cacheDir: ok, dataDir }
@@ -165,7 +167,12 @@ test('the Play page keeps preparation results and cancellation available while t
     const html = state.renderPlay()
     assert.equal(html.includes('SETUP'), !state.ready)
     assert.equal(html.includes('QUICK'), state.ready)
-    for (const id of ['shader-result', 'shader-drawer', 'shader-compile-limit', 'shader-cancel']) {
+    const footer = state.actionbar()
+    assert.equal(footer.split('data-action="topbar-launch"').length, 2)
+    for (const id of ['shader-progress', 'shader-pct', 'shader-track', 'shader-eta', 'play-after']) {
+      assert.equal(footer.split(`id="${id}"`).length, 2, id)
+    }
+    for (const id of ['shader-result', 'shader-drawer', 'shader-compile-limit']) {
       assert.equal(html.split(`id="${id}"`).length, 2, id)
     }
   }
@@ -606,7 +613,7 @@ test('on-foot layout is a single localized switch reflecting the saved preferenc
     ts.isFunctionDeclaration(node) && ['renderBindingSwitch', 'renderKeybindsTab'].includes(node.name?.text))
   const state = {
     bindingsLoading: false, bindingsSource: undefined, bindingsState: { keys: {}, aimSensitivity: 0.0015, sensitivity: 0.135 },
-    autoPadLayoutControl, keybindGroups, boot: { singleKeyActions: [] }, capturingBind: null, lookKeysOpen: false,
+    bindingConflicts, autoPadLayoutControl, keybindGroups, boot: { singleKeyActions: [] }, capturingBind: null, lookKeysOpen: false,
     promptStyleOptions, autoCenterOptions, sprintModeOptions, icons: {}, dualsenseFields: [], renderFieldByKey: () => '',
     t, tx: (...args) => esc(t(...args)), esc, renderSwitch, renderChoices,
   }

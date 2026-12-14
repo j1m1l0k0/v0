@@ -48,7 +48,7 @@ class LauncherState {
   updateInstalling = false
   updateRevision = 0
   updateProgress: UpdateProgress | undefined
-  updateDismissed = false
+  dismissedVersion = ''
   packages: Package[] = []
   runtimesChecked = false
   runtimeRequest = 0
@@ -79,7 +79,7 @@ class LauncherState {
   autoScroll = true
   search = ''
   settingsTab: SettingsTab = 'graphics'
-  untestedOpen = false
+  changedOnly = false
   paletteOpen = false
   tokensOpen = false
   colorSaveTimer: number | undefined

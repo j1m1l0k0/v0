@@ -53,7 +53,7 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
   state.pendingSettingWrites = {}
 
   if (!state.config.paths.dataDir) {
-    reportSaveFailure(t('Configure Data Directory in Settings → Game & Paths to save settings.ini.'))
+    reportSaveFailure(t('Configure Data Directory in Settings → Folders to save settings.ini.'))
     return Promise.resolve()
   }
 
@@ -131,7 +131,7 @@ async function refreshSettings(report = false): Promise<void> {
     state.values = snapshot
     if (changed) {
       if (state.tab === 'Play') views.updateQuickGraphics()
-      else if (state.tab === 'Settings' && state.settingsTab !== 'keybinds' && state.settingsTab !== 'game') views.refreshSettingsViewPreservingFocus()
+      else if (state.tab === 'Settings' && (state.search || state.changedOnly || state.settingsTab !== 'folders')) views.refreshSettingsViewPreservingFocus()
     }
     if (report) setNotice(t('Reloaded settings.ini from disk.'))
   } catch (error) {

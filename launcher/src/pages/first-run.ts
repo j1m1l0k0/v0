@@ -4,6 +4,7 @@ import { icons } from '../controls'
 import { setNotice } from '../feedback'
 import { t } from '../i18n'
 import { saveConfig } from '../persistence'
+import { shadersReady } from '../preparation'
 import { el, isBusyProcess, tx } from '../render'
 import { state } from '../state'
 import { esc } from '../ui'
@@ -42,7 +43,7 @@ export function firstRunPlayHint(): string {
 }
 
 function redrawSetup(focus?: string): void {
-  if (state.tab !== 'Play') return
+  if (state.tab !== 'Play') return views.updateChrome()
   views.renderPane()
   if (focus && document.activeElement === document.body) el(focus)?.focus()
 }
@@ -95,14 +96,18 @@ function pathIssue(key: 'dataDir' | 'cacheDir'): string {
   if (check.state === 'ok' || check.detail === 'Checking…') return ''
   const description = key === 'dataDir' ? t('Data directory: {0}', backendText(check.detail)) : t('Cache directory: {0}', backendText(check.detail))
   return `<div class="setup-extra-issue">${errorLine(description)}
-    <button type="button" class="link-btn" data-jump-settings="game" data-focus-path="${key}">${tx('Fix in Settings')}</button>
+    <button type="button" class="link-btn" data-jump-settings="folders" data-focus-path="${key}">${tx('Fix in Settings')}</button>
   </div>`
 }
 
 function savesStep(): string {
   const dataDir = state.config.paths.dataDir
   const title = t('Bring your saves')
-  if (!state.ready) return step(3, 'later', title, `<small>${tx('Optional')}</small>` + pathIssue('dataDir'))
+  if (!state.ready) {
+    const issue = pathIssue('dataDir')
+    const current = state.pathStates.gameDir.state === 'ok' && state.pathStates.larpExe.state === 'ok'
+    return step(3, current && issue ? 'now' : 'later', title, issue || `<small>${tx('Optional')}</small>`)
+  }
   if (saves?.destination === dataDir) {
     const result = saves.result
     const summary = result
@@ -122,9 +127,12 @@ function savesStep(): string {
   } else if (sources.length) {
     const description = (src: typeof sources[number]) => tx('{0} · {1} · newest {2}', t(src.label), slotCount(src.slots), saveDate(src.newest))
     detail = sources.length === 1 ? `<small>${description(sources[0])}</small>` : `
-      <select class="select-native" id="setup-source" aria-label="${tx('Save source')}"${disabled}>
-        ${sources.map(src => `<option value="${esc(src.dataDir)}"${src.dataDir === selectedSource ? ' selected' : ''}>${description(src)} · ${esc(src.dataDir)}</option>`).join('')}
-      </select>`
+      <div class="select-wrap">
+        <select class="select-native" id="setup-source" aria-label="${tx('Save source')}"${disabled}>
+          ${sources.map(src => `<option value="${esc(src.dataDir)}"${src.dataDir === selectedSource ? ' selected' : ''}>${description(src)} · ${esc(src.dataDir)}</option>`).join('')}
+        </select>
+        <span class="select-chevron">${icons.chevron}</span>
+      </div>`
     actions += `<button type="button" class="btn sm primary" id="setup-import" data-onboard="import" data-destination="${esc(dataDir)}"
       data-source="${esc(sources[0].dataDir)}"${disabled}>${tx('Import…')}</button>`
   } else if (state.saveSources === null) {
@@ -139,12 +147,16 @@ function savesStep(): string {
 
 function shaderStep(): string {
   const current = state.ready && saves?.destination === state.config.paths.dataDir
+  const issue = pathIssue('cacheDir')
+  const needsCache = !!issue && state.pathStates.gameDir.state === 'ok' &&
+    state.pathStates.larpExe.state === 'ok' && state.pathStates.dataDir.state === 'ok'
   const process = state.process?.kind === 'shaders' ? state.process : undefined
-  const prepared = !!state.shaderResult && !state.shaderResult.interrupted && !process?.active
+  const prepared = shadersReady()
   let detail = `<small>${tx('Recommended to reduce stutter in new areas.')}</small>`
   if (process?.active) detail = `<small role="status">${tx('Preparation continues after setup.')}</small>`
   else if (prepareError) detail = errorLine(prepareError)
-  else if (process?.failed || process?.cancelled) detail = errorLine(process.message)
+  else if (process?.cancelled) detail = `<small role="status">${esc(backendText(process.message))}</small>`
+  else if (process?.failed) detail = errorLine(process.message)
   else if (prepared) detail = ''
   const later = !prepared && !process?.active
   const actions = current ? `
@@ -154,7 +166,8 @@ function shaderStep(): string {
     ${later ? `<button type="button" class="btn sm primary" id="setup-prepare" data-onboard="prepare" data-process="shaders">
       ${icons.shaders}${tx('Prepare')}
     </button>` : ''}` : ''
-  return step(4, prepared ? 'done' : current ? 'now' : 'later', t('Prepare shaders'), detail + pathIssue('cacheDir'), actions)
+  const status = current || needsCache ? 'now' : 'later'
+  return step(4, prepared && !issue ? 'done' : status, t('Prepare shaders'), issue || detail, actions)
 }
 
 function pcNote(): string {
@@ -198,6 +211,8 @@ async function finishSetup(): Promise<void> {
 
 export function firstRunProcessChanged(): void {
   prepareError = undefined
+  if (state.tab === 'Play' && state.process?.kind === 'shaders' && state.process.cancelled &&
+      state.notice?.text === state.process.message && !state.notice.actions?.length) setNotice()
   if (state.process?.kind === 'play' && state.process.active) void finishSetup()
   else redrawSetup()
 }
@@ -220,8 +235,10 @@ export async function runFirstRunAction(button: HTMLButtonElement, pick: PickPat
       pathError = { key: action, message: String(error) }
     } finally {
       state.setupBusy = null
-      redrawSetup(state.ready ? state.saveSources?.length ? 'setup-import' : 'setup-skip'
-        : state.pathStates.gameDir.state === 'ok' ? 'choose-core' : 'choose-game')
+      const next = state.ready
+        ? state.saveSources?.length ? 'setup-import' : 'setup-skip'
+        : state.pathStates.gameDir.state === 'ok' ? 'choose-core' : 'choose-game'
+      redrawSetup(next)
     }
     return
   }
@@ -245,7 +262,8 @@ export async function runFirstRunAction(button: HTMLButtonElement, pick: PickPat
     if (destination !== state.config.paths.dataDir) return
     if (result) saves = { destination, result }
     else {
-      const message = takeStepError(before)
+      const key = 'saves:' + JSON.stringify([destination, src.dataDir])
+      const message = state.setupResults[key] === state.notice?.text ? takeStepError(before) : undefined
       if (message) importError = { destination, message }
     }
     redrawSetup(result ? 'setup-prepare' : 'setup-import')

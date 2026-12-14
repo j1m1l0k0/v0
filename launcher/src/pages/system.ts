@@ -196,7 +196,7 @@ async function refreshRuntimes(rerender = true): Promise<void> {
         views.updateQuickGraphics()
         views.updateFactsBar()
       } else if (state.tab === 'Settings' && (state.settingsTab === 'upscaling' ||
-        (state.settingsTab === 'keybinds' && state.config.launch.dsInput === 'sdl'))) {
+        state.search || state.changedOnly || (state.settingsTab === 'controller' && state.config.launch.dsInput === 'sdl'))) {
         views.drawSettingsTabContent()
         views.updateChrome()
       } else {

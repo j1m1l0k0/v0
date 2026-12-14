@@ -18,13 +18,13 @@ function fixture() {
   const elements = {}
   const state = {
     boot: { firstRun: true }, config: { paths, rememberWindowState: true }, tab: 'Play',
-    firstRunPending: true, setupBusy: null, setupChecks: [{ title: 'Driver', status: 'bad' }],
+    firstRunPending: true, setupBusy: null, setupResults: {}, setupChecks: [{ title: 'Driver', status: 'bad' }],
     calls, buttons, elements, pathsReady, pathFields, icons: { check: '✓', setup: '', folder: '', shaders: '' },
     ready: true, pathStates: Object.fromEntries(Object.keys(paths).map(k => [k, { state: 'ok', detail: 'Ready' }])),
     saveSources: [{ label: 'Source <1>', dataDir: '/source', newest: 42, slots: 2 }],
     configQueue: Promise.resolve(), savingCount: 0, updateRevision: 0, structuredClone,
     t: (key, ...args) => key.replace(/\{(\d+)\}/g, (_, pos) => String(args[pos])),
-    backendText: String, saveDate: String, el: id => elements[id], updateChrome() {}, renderPane() {},
+    backendText: String, saveDate: String, shadersReady: () => false, el: id => elements[id], updateChrome() {}, renderPane() {},
     updateSyncPill() {}, flashSaved() {}, updateFactsBar() {}, reportSaveFailure: error => state.setNotice(error, true),
     setNotice(text, error = false) { state.notice = text ? { text: String(text), error } : undefined },
     document: {
@@ -104,7 +104,11 @@ test('only a successful shared import for the current destination advances setup
   await s.click('import', args)
   assert.deepEqual(calls, [s.saveSources[0]])
   assert.doesNotMatch(s.renderFirstRunSetup(), /setup-prepare/)
-  s.importSaveSource = async () => { s.setNotice('Save files changed', true); return null }
+  s.importSaveSource = async () => {
+    s.setupResults['saves:["/current","/source"]'] = 'Save files changed'
+    s.setNotice('Save files changed', true)
+    return null
+  }
   await s.click('import', args)
   assert.match(s.renderFirstRunSetup(), /Save files changed/)
   s.importSaveSource = async () => ({ slots: 2, backupId: null })

@@ -56,7 +56,7 @@ async function refreshReady(): Promise<void> {
     views.updateChrome()
   } else {
     if (state.tab === 'Settings' && state.settingsTab === 'advanced') drawSettingsTabContent()
-    if (state.tab === 'Settings' && state.settingsTab === 'game') {
+    if (state.tab === 'Settings' && (state.settingsTab === 'folders' || state.search || state.changedOnly)) {
       // A blur can finish validation between mousedown and click. Leave the
       // controls mounted and refresh only the path indicators.
       for (const key of gameTabPathKeys) {
@@ -203,13 +203,14 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<boolean | und
   const before = key === 'cacheDir' ? state.cacheEdit : undefined
   const field = pathFields.find(f => f.key === key)
   const ext = key === 'mfgUnlocker' ? 'dll' : field?.ext
+  const locatingCore = key === 'larpExe' && state.firstRunPending
   const current = key === 'mfgUnlocker' ? state.config.launch.mfgUnlocker : state.config.paths[key]
   const chosen = await open({
-    title: t('Select {0}', t(field?.label ?? 'MFG-Unlocker DLL')),
+    title: locatingCore ? t('Locate core') : t('Select {0}', t(field?.label ?? 'MFG-Unlocker DLL')),
     directory: !ext,
     multiple: false,
     defaultPath: current || undefined,
-    filters: ext ? [{ name: t('{0} files', ext.toUpperCase()), extensions: [ext] }] : undefined,
+    filters: ext && !locatingCore ? [{ name: t('{0} files', ext.toUpperCase()), extensions: [ext] }] : undefined,
   })
   if (key === 'cacheDir' && state.cacheEdit !== before) return
   if (revision !== state.updateRevision || typeof chosen !== 'string') return

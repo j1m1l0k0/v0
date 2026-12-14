@@ -1,11 +1,14 @@
-import { backendText } from './backend-text'
+import { actionbar, updateActionbar, updateTopbarLiveChip } from './actionbar'
+import { applyGraphicsPreset } from './graphics-presets'
+import { setPlayWhenDone } from './preparation'
+import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, showPreviousVersions, showUpdate, updateLocksClose, updateMenu } from './updates'
 import { icons, pathsReady } from './controls'
 import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback'
 import { setLanguage, t } from './i18n'
 import { refreshBindings } from './pages/keybinds'
 import { logsPage, renderLogActions, runLogAction } from './pages/logs'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
-import { playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
+import { playHeading, playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
 import { refreshSaveSources, runSaveAction, savesPage } from './pages/saves'
 import {
   applyBestPreset,
@@ -13,6 +16,8 @@ import {
   flushPendingWrites,
   refreshSettingsViewPreservingFocus,
   resetActiveSettingsTab,
+  resetSetting,
+  syncSettingsCounts,
   settingsPage,
 } from './pages/settings'
 import {
@@ -44,8 +49,6 @@ import {
   dlssFgStackState,
   el,
   focusPath,
-  formatBytes,
-  formatDuration,
   isBusyProcess,
   isNvidiaGpu,
   larpRootDir,
@@ -54,7 +57,7 @@ import {
   tx,
 } from './render'
 import { state } from './state'
-import { type ProcessKind, type Tab, type UpdateInfo } from './types'
+import { type ProcessKind, type Tab } from './types'
 import { esc } from './ui'
 import { connectViews, type Page } from './views'
 import { invoke } from '@tauri-apps/api/core'
@@ -72,25 +75,18 @@ const pages: Record<Tab, { label: string; icon: string; page: Page }> = {
 const app = document.querySelector<HTMLDivElement>('#app')!
 
 function getPageTitleHtml(): string {
-  if (state.tab !== 'Play') return esc(t(state.tab))
-  if (state.process?.active && state.process.kind === 'play') return tx('Playing')
-  if (state.process?.active && state.process.kind === 'shaders') return esc(t('Prepare Shaders'))
-  if (state.process?.crash) return tx('The game closed unexpectedly')
-  if (!state.ready) return tx('Set up VODKA')
-  return esc(t('Ready to play'))
+  return esc(state.tab === 'Play' ? playHeading()[0] : t(state.tab))
 }
 
 function getTopbarSubtitle(): string {
   switch (state.tab) {
     case 'Play':
-      if (state.process?.crash) return ''
-      return state.ready
-        ? t('Changes save automatically')
-        : t('Select the game folder and vodka.exe.')
+      return playHeading()[1]
     case 'System':
       return ''
     case 'Settings':
-      return t('Saves automatically. Restart the game to apply changes.')
+      // Launcher writes load at startup; only the in-game F10 menu applies changes live.
+      return state.process?.active && state.process.kind === 'play' ? t('Changes here apply the next time you start the game. Press F10 in game to change settings now.') : ''
     case 'Mods':
       return t('Changes apply the next time you play.')
     case 'Saves':
@@ -100,42 +96,13 @@ function getTopbarSubtitle(): string {
   }
 }
 
-function updateTopbarLiveChip(): void {
-  const chip = el('topbar-live-chip')
-  if (!chip) return
-  if (state.process?.active) {
-    chip.hidden = false
-    const label = el('topbar-live-label')
-    if (label) {
-      if (state.process.kind === 'play') {
-        const elapsed = state.telemetry.startedAt ? formatDuration(Date.now() - state.telemetry.startedAt) : '00:00'
-        const fpsPart = state.telemetry.fps != null ? ` · ${state.telemetry.fps.toFixed(0)} FPS` : ''
-        label.textContent = t('Running {0}{1}', elapsed, fpsPart)
-      } else if (state.process.kind === 'shaders') {
-        const pct =
-          state.process.done != null && state.process.total != null && state.process.total > 0
-            ? ` ${Math.round((Math.min(state.process.done, state.process.total) / state.process.total) * 100)}%`
-            : ''
-        label.textContent = t('Shaders{0}', pct)
-      } else {
-        label.textContent = t('NV Profile…')
-      }
-    }
-  } else if (state.runtimeBusy) {
-    chip.hidden = false
-    const label = el('topbar-live-label')
-    if (label) label.textContent = state.runtimeProgress?.message ? t('Installing · {0}', backendText(state.runtimeProgress.message)) : t('Installing runtimes…')
-  } else {
-    chip.hidden = true
-  }
-}
-
 function updatePaletteTrigger(): void {
   const active = detectActivePreset(state.config.theme)
   const custom = hasCustomTokenOverrides(state.config.theme)
   const preset = getPreset(active)
   const resolved = resolveEffectiveTokens(state.config.theme)
   const nameEl = el('palette-trigger-name')
+  if (nameEl || document.querySelector('.theme-chip[data-preset]')) syncSettingsCounts()
   const swatchesEl = el('palette-trigger-swatches')
   if (nameEl) nameEl.textContent = custom ? t('{0} (Custom)', t(preset.name)) : t(preset.name)
   if (swatchesEl) {
@@ -169,48 +136,8 @@ function updateChrome(): void {
   const consoleDot = el('nav-dot-console')
   if (consoleDot) consoleDot.hidden = !state.process?.active
 
-  const statusDot = el('rail-status-dot')
-  const statusText = el('rail-status-text')
-  if (statusDot && statusText) {
-    statusDot.className = 'dot'
-    if (state.stopping) {
-      statusDot.classList.add('warn')
-      statusText.textContent = t('Stopping…')
-    } else if (state.process?.active) {
-      statusDot.classList.add('live')
-      if (state.process.kind === 'play') {
-        const elapsed = state.telemetry.startedAt ? formatDuration(Date.now() - state.telemetry.startedAt) : '00:00'
-        statusText.textContent = t('Running · {0}', elapsed)
-      } else if (state.process.kind === 'shaders') {
-        const pct =
-          state.process.done != null && state.process.total != null && state.process.total > 0
-            ? ` · ${Math.round((Math.min(state.process.done, state.process.total) / state.process.total) * 100)}%`
-            : ''
-        statusText.textContent = t('Shaders{0}', pct)
-      } else {
-        statusText.textContent = t('NV Profile…')
-      }
-    } else if (state.starting) {
-      statusDot.classList.add('live')
-      statusText.textContent = t('Starting…')
-    } else if (state.updateInstalling) {
-      statusDot.classList.add('live')
-      statusText.textContent = t('Updating…')
-    } else if (state.runtimeBusy) {
-      statusDot.classList.add('live')
-      statusText.textContent = t('Installing…')
-    } else if (state.process?.failed) {
-      statusDot.classList.add('danger')
-      statusText.textContent = t('Last run failed')
-    } else if (state.ready) {
-      statusDot.classList.add('ok')
-      statusText.textContent = t('Ready to play')
-    } else {
-      statusDot.classList.add('warn')
-      statusText.textContent = t('Setup required')
-    }
-  }
-
+  updateActionbar()
+  if (state.tab !== 'Play') el('play-facts')?.setAttribute('hidden', '')
   const titleEl = el('topbar-title')
   const metaEl = el('topbar-meta')
   if (titleEl) titleEl.innerHTML = getPageTitleHtml()
@@ -220,24 +147,7 @@ function updateChrome(): void {
     recheck.hidden = state.tab !== 'System'
     recheck.disabled = state.setupLoading || !!state.setupBusy || state.runtimeLoading || state.runtimeBusy
   }
-  updateTopbarLiveChip()
   updatePaletteTrigger()
-
-  const quickLaunch = el<HTMLButtonElement>('topbar-launch')
-  if (quickLaunch) {
-    const isRunning = !!state.process?.active
-    const label = isRunning
-      ? state.stopping
-        ? state.process?.kind === 'play' ? t('Stopping…') : t('Canceling…')
-        : state.process?.kind === 'play' ? t('Stop') : t('Cancel')
-      : state.starting
-        ? t('Starting…')
-        : t('Play')
-    quickLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${esc(label)}</span>`
-    quickLaunch.classList.toggle('is-running', isRunning)
-    quickLaunch.disabled = state.stopping || state.starting || state.runtimeBusy || state.updateInstalling || (!isRunning && (!state.ready || !!state.setupBusy))
-    quickLaunch.title = !isRunning && !state.ready ? t('Finish setup on the Play page first') : ''
-  }
 
   pages[state.tab].page.update?.()
   updateSyncPill()
@@ -418,7 +328,7 @@ function renderPane(): void {
   updateChrome()
 }
 
-async function launchProcess(kind: ProcessKind): Promise<void> {
+async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void> {
   if (isBusyProcess() || state.setupBusy || state.runtimeBusy || state.modsBusy || state.updateInstalling) return
   if (!pathsReady(kind, state.pathStates)) return
   state.starting = true
@@ -442,8 +352,10 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
     // previous run's counters until launch passes validation. The first active
     // status resets the counters for the new child.
     setNotice()
+    if (kind === 'shaders') setPlayWhenDone(playAfter)
     await invoke<void>('start_process', { config: state.config, kind, changes: {} })
   } catch (error) {
+    if (kind === 'shaders') setPlayWhenDone(false)
     state.telemetry.startedAt = null
     setNotice(error, true)
   } finally {
@@ -454,6 +366,7 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
 
 async function stopProcess(): Promise<void> {
   if (state.stopping || !state.process?.active) return
+  setPlayWhenDone(false)
   state.stopping = true
   updateChrome()
   try {
@@ -538,10 +451,16 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'notice-open-graphics':
       state.capturingBind = null
+      state.search = ''
+      state.changedOnly = false
       state.settingsTab = 'graphics'
       if (state.tab === 'Settings') drawSettingsTabContent()
       else selectTab('Settings')
       el('category-graphics')?.focus()
+      break
+    case 'prepare-play':
+      if (!state.ready || isBusyProcess()) return
+      await launchProcess('shaders', true)
       break
     case 'hero-play':
     case 'topbar-launch':
@@ -597,6 +516,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       drawSettingsTabContent()
       break
     }
+    case 'graphics-preset':
+      applyGraphicsPreset(triggerBtn?.dataset.profile ?? '')
+      break
     case 'apply-best-preset':
       applyBestPreset()
       break
@@ -604,8 +526,14 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       const stack = dlssFgStackState()
       const toInstall = stack.missingIds.length ? stack.missingIds : ['streamline', 'mfg']
       await installRuntimeIds(toInstall)
-      if (isNvidiaGpu()) {
-        applyBestPreset()
+      const installed = dlssFgStackState()
+      if (isNvidiaGpu() && installed.checked && !installed.missingIds.length) {
+        if (!triggerBtn?.dataset.quick) applyBestPreset()
+        else if (!state.config.launch.useMfgUnlocker) {
+          state.config.launch.useMfgUnlocker = true
+          await saveConfig(t('MFG-Unlocker: On'))
+          updateQuickGraphics()
+        }
       }
       break
     }
@@ -617,7 +545,15 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await refreshBindings(true)
       break
     case 'reset-tab':
-      await resetActiveSettingsTab()
+      await resetActiveSettingsTab({ changeLanguage, changePath })
+      break
+    case 'reset-setting':
+      if (triggerBtn?.dataset.revertKey) await resetSetting(triggerBtn.dataset.revertKey, { changeLanguage, changePath })
+      break
+    case 'changed-filter':
+      state.changedOnly = !state.changedOnly
+      drawSettingsTabContent()
+      el('canvas')?.scrollTo(0, 0)
       break
     case 'refresh-runtimes':
       await refreshRuntimes()
@@ -670,8 +606,11 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'show-saves':
       if (state.pathStates.dataDir.state !== 'ok') {
-        state.settingsTab = 'game'
+        state.search = ''
+        state.changedOnly = false
+        state.settingsTab = 'folders'
         if (state.tab !== 'Settings') selectTab('Settings')
+        else drawSettingsTabContent()
         focusPath('dataDir')
       } else {
         selectTab('Saves')
@@ -693,221 +632,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'check-update':
       await checkForUpdates(true)
       break
-    case 'install-update':
-      await installUpdate()
+    case 'review-update':
+      showUpdate()
       break
     case 'dismiss-update':
-      state.updateDismissed = true
-      drawUpdateUi()
+      dismissUpdate()
       break
-  }
-}
-
-// Lock the editable regions, keeping the progress banner and window buttons
-// available. A picker opened before the lock may return even after a failed
-// update. Its result belongs to the previous revision and must be discarded.
-function setUpdateEditingLocked(locked: boolean): void {
-  state.updateInstalling = locked
-  if (locked) {
-    state.updateRevision++
-    state.cacheEdit = undefined
-    const cache = el<HTMLInputElement>('path-cacheDir')
-    if (cache) cache.value = cache.title = state.config.paths.cacheDir
-    state.capturingBind = null
-  }
-  for (const region of document.querySelectorAll<HTMLElement>('.rail, .page-head, #pane, .actionbar, #palette-drawer')) {
-    region.inert = locked
-  }
-}
-
-function updateLocksClose(): boolean {
-  return state.updateInstalling && (state.updateProgress?.stage === 'installing' || state.updateProgress?.stage === 'restarting')
-}
-
-function drawUpdateUi(): void {
-  const close = document.querySelector<HTMLButtonElement>('[data-action="win-close"]')
-  if (close) close.disabled = updateLocksClose()
-  const version = state.boot?.appVersion || '0.2.0'
-  const railBtn = el<HTMLButtonElement>('rail-update-btn')
-  if (railBtn) {
-    railBtn.disabled = state.updateChecking || state.updateInstalling
-    railBtn.classList.toggle('has-update', Boolean(state.updateInfo?.updateAvailable))
-    if (state.updateInstalling) {
-      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">${tx('Updating…')}</span>`
-    } else if (state.updateChecking) {
-      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${tx('Checking…')}</span>`
-    } else if (state.updateInfo?.updateAvailable) {
-      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">${tx('Update v{0}', state.updateInfo.latestVersion)}</span>`
-      railBtn.title = t('VODKA v{0} is available — click to install', state.updateInfo.latestVersion)
-    } else {
-      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${tx('Check updates')}</span>`
-      railBtn.title = t('VODKA v{0} — check for updates (GitHub, mirror git.gtahub.st)', version)
-    }
-  }
-
-  const banner = el('update-banner')
-  if (!banner) return
-  const show = state.updateInstalling || (Boolean(state.updateInfo?.updateAvailable) && !state.updateDismissed)
-  banner.hidden = !show
-  if (!show) return
-
-  if (state.updateInstalling) {
-    const p = state.updateProgress
-    const msg = p?.message ? backendText(p.message) : t('Preparing update…')
-    const hasTotal = p?.total != null && p.total > 0
-    const pct = hasTotal ? Math.min(100, Math.round((p!.bytes / p!.total!) * 100)) : null
-    const detail =
-      p?.stage === 'downloading' && hasTotal
-        ? `${formatBytes(p.bytes)} / ${formatBytes(p.total!)} (${pct}%)`
-        : p?.stage === 'downloading' && p.bytes > 0
-          ? formatBytes(p.bytes)
-          : ''
-    banner.innerHTML = `
-      <div class="update-banner-head">
-        <div class="update-banner-copy">
-          <strong>${esc(msg)}</strong>
-          ${detail ? `<small>${esc(detail)}</small>` : ''}
-        </div>
-      </div>
-      <div class="update-banner-track${pct == null ? ' indeterminate' : ''}">
-        <div class="update-banner-fill" style="width:${pct ?? 35}%"></div>
-      </div>`
-    return
-  }
-
-  if (state.updateInfo?.updateAvailable) {
-    const sizeText = state.updateInfo.assetSize ? ` · ${formatBytes(state.updateInfo.assetSize)}` : ''
-    const busy = isBusyProcess() || state.runtimeBusy || state.modsBusy || !!state.setupBusy
-    banner.innerHTML = `
-      <div class="update-banner-head">
-        <div class="update-banner-copy">
-          <strong>${tx('VODKA v{0} is available', state.updateInfo.latestVersion)}</strong>
-          <small>${tx('Installed v{0}{1} · Verified with SHA-256 from {2}', state.updateInfo.currentVersion, sizeText, state.updateInfo.source ?? 'GitHub')}</small>
-        </div>
-        <div class="update-banner-actions">
-          <button type="button" class="btn sm ghost" data-action="dismiss-update">${tx('Later')}</button>
-          <button type="button" class="btn sm primary" data-action="install-update"${busy ? ' disabled' : ''}>
-            <span>${tx('Update & Restart')}</span>
-          </button>
-        </div>
-      </div>`
-  }
-}
-
-async function checkForUpdates(manual: boolean): Promise<void> {
-  if (state.updateChecking || state.updateInstalling) return
-  if (manual && state.updateInfo?.updateAvailable && state.updateDismissed) {
-    state.updateDismissed = false
-    drawUpdateUi()
-    return
-  }
-  state.updateChecking = true
-  drawUpdateUi()
-  try {
-    const info = await invoke<UpdateInfo>('check_update')
-    state.updateInfo = info
-    if (info.updateAvailable) {
-      state.updateDismissed = false
-    } else if (manual) {
-      setNotice(t('VODKA v{0} is up to date.', info.currentVersion))
-    }
-  } catch (error) {
-    if (manual) setNotice(error, true)
-  } finally {
-    state.updateChecking = false
-    drawUpdateUi()
-  }
-}
-
-// Fetch only on request. Keep the selected tag local to this dialog, separate
-// from the latest-version banner and any in-flight startup update check.
-async function showPreviousVersions(): Promise<void> {
-  if (state.updateInstalling || state.modsBusy || state.setupBusy || document.querySelector('dialog.version-picker')) return
-  const dialog = document.createElement('dialog')
-  dialog.className = 'version-picker'
-  dialog.setAttribute('aria-labelledby', 'version-title')
-  dialog.innerHTML = `
-    <h2 id="version-title">${tx('Previous versions')}</h2>
-    <p role="status">${tx('Loading versions…')}</p>
-    <div class="select-wrap" hidden>
-      <select class="select-native" aria-label="${tx('Choose a version')}"></select>
-      <span class="select-chevron">${icons.chevron}</span>
-    </div>
-    <div class="version-actions">
-      <button class="btn" type="button" autofocus>${tx('Cancel')}</button>
-      <button class="btn primary" type="button" hidden disabled>${tx('Roll back')}</button>
-    </div>`
-  const title = dialog.querySelector('h2')!
-  const status = dialog.querySelector('p')!
-  const picker = dialog.querySelector('select')!
-  const [cancel, next] = dialog.querySelectorAll('button')
-  dialog.onkeydown = event => {
-    if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault()
-  }
-  cancel.onclick = () => dialog.close()
-  dialog.onclose = () => dialog.remove()
-  app.append(dialog)
-  dialog.showModal()
-  try {
-    const versions = await invoke<UpdateInfo[]>('previous_releases')
-    if (!dialog.open) return
-    if (!versions.length) {
-      status.textContent = t('No older versions available.')
-      return
-    }
-    status.textContent = t('Choose a version')
-    picker.add(new Option(t('Choose a version'), '', true, true))
-    for (const { latestVersion, assetSize } of versions) {
-      const size = assetSize ? ' · ' + formatBytes(assetSize) : ''
-      const option = new Option('v' + latestVersion + size, latestVersion)
-      option.dir = 'ltr'
-      picker.add(option)
-    }
-    picker.parentElement!.hidden = next.hidden = false
-    picker.onchange = () => { next.disabled = !picker.value }
-    picker.focus()
-    next.onclick = () => {
-      const version = picker.value
-      if (!versions.some(v => v.latestVersion === version)) return
-      title.textContent = t('Install VODKA v{0}?', version)
-      status.textContent = t('This replaces VODKA and its launcher. Your game and saves stay in place. Older versions may ignore newer settings.')
-      picker.parentElement!.hidden = true
-      next.textContent = t('Install and restart')
-      cancel.focus()
-      next.onclick = event => {
-        // A double-click on Roll back must not approve the replacement.
-        if (!dialog.open || event.detail > 1) return
-        dialog.close()
-        void installUpdate('v' + version)
-      }
-    }
-  } catch {
-    status.textContent = t('Could not load previous versions. Check your connection and try again.')
-  }
-}
-
-async function installUpdate(version?: string): Promise<void> {
-  if (state.updateInstalling || state.modsBusy || state.setupBusy) return
-  if (isBusyProcess()) {
-    setNotice(t('Stop VODKA before installing an update.'), true)
-    return
-  }
-  if (state.runtimeBusy) {
-    setNotice(t('Wait for runtime installation to finish before updating.'), true)
-    return
-  }
-  setUpdateEditingLocked(true)
-  state.updateDismissed = false
-  state.updateProgress = { stage: 'checking', message: 'Starting update…', bytes: 0, total: null }
-  updateChrome()
-  try {
-    await flushPendingWrites()
-    await invoke<UpdateInfo>('install_update', { larpExe: state.config.paths.larpExe, version: version ?? null })
-  } catch (error) {
-    setUpdateEditingLocked(false)
-    state.updateProgress = undefined
-    setNotice(error, true)
-    updateChrome()
   }
 }
 
@@ -972,10 +702,7 @@ function mountShell(): void {
                 <span class="rail-link-text"><strong>${tx('Support VODKA')}</strong><small>${tx('Buy me a Ko-fi')}</small></span>
               </button>
             </div>
-            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${tx('Check for updates (GitHub, mirror git.gtahub.st)')}">
-              <span class="rail-update-ver">v0.2.0</span>
-              <span class="rail-update-label">${tx('Check updates')}</span>
-            </button>
+            ${updateMenu()}
           </div>
         </aside>
 
@@ -987,8 +714,8 @@ function mountShell(): void {
                 <p class="page-meta" id="topbar-meta"></p>
                 ${renderLogActions()}
                 <button type="button" class="btn sm" id="setup-recheck" data-action="setup-recheck" hidden>${icons.refresh}<span>${tx('Recheck all')}</span></button>
+                <div class="facts-bar" id="play-facts" hidden></div>
               </header>
-              <div class="update-banner" id="update-banner" role="region" aria-label="${tx('VODKA update')}" hidden></div>
               <div class="notice" id="notice" role="status" hidden></div>
               <div id="pane" role="tabpanel"></div>
             </div>
@@ -996,22 +723,8 @@ function mountShell(): void {
         </div>
       </div>
 
-      <footer class="actionbar">
-        <button type="button" class="foot-status" data-action="rail-status" title="${tx('Show details')}">
-          <span class="dot" id="rail-status-dot"></span>
-          <span class="rail-status-text" id="rail-status-text" aria-live="polite">${tx('Initializing…')}</span>
-          <span class="live-chip" id="topbar-live-chip" hidden>
-            <span class="dot live"></span>
-            <span class="live-chip-label" id="topbar-live-label"></span>
-          </span>
-        </button>
-        <button type="button" class="btn text" data-process="shaders" disabled>
-          ${icons.shaders}<span>${tx('Prepare Shaders')}</span>
-        </button>
-        <button type="button" class="btn primary btn-launch" id="topbar-launch" data-action="topbar-launch">
-          ${icons.play}<span>${tx('Play')}</span>
-        </button>
-      </footer>
+      ${actionbar()}
+      <div class="update-banner" id="update-progress" role="status" hidden></div>
     </div>
 
     <div class="drawer-backdrop" id="drawer-backdrop"></div>
@@ -1026,6 +739,24 @@ function mountShell(): void {
         <button type="button" class="btn sm primary" data-action="palette-copy">${icons.copy}<span>${tx('Copy CSS Tokens')}</span></button>
       </div>
     </aside>`
+
+  el<HTMLInputElement>('play-after')!.onchange = event => {
+    setPlayWhenDone((event.target as HTMLInputElement).checked)
+    updateChrome()
+  }
+  el('update-menu')!.addEventListener('beforetoggle', drawUpdateUi)
+  for (const menu of app.querySelectorAll<HTMLElement>('.action-menu')) {
+    menu.onclick = event => {
+      const button = (event.target as Element).closest('button')
+      if (button && button.id !== 'menu-check') {
+        menu.hidePopover()
+        el(menu.id === 'update-menu' ? 'rail-update-btn' : 'topbar-launch')?.focus({ preventScroll: true })
+      }
+    }
+  }
+  app.onkeydown = event => {
+    if ((event.target as Element).closest('#update-menu, #rail-update-btn, #update-banner, [data-action="previous-versions"]')) guardRepeat(event)
+  }
 }
 
 async function changeLanguage(value: string): Promise<void> {
@@ -1055,6 +786,7 @@ connectViews({
   updateQuickGraphics,
   updateFactsBar,
   drawSettingsTabContent,
+  syncSettingsCounts,
   refreshSettingsViewPreservingFocus,
 })
 
