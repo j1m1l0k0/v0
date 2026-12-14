@@ -548,12 +548,13 @@ fn process_status_and_batched_log_payloads() {
         failed: false,
         cancelled: false,
         startup_error: None,
+        crash: None,
     };
     assert_eq!(
         to_value(&status).unwrap(),
         json!({
             "kind": "shaders", "active": true, "message": "Preparing", "done": 1, "total": 4,
-            "failed": false, "cancelled": false, "startupError": null
+            "failed": false, "cancelled": false, "startupError": null, "crash": null
         })
     );
     status.kind = Kind::Play;
@@ -576,7 +577,7 @@ fn process_status_and_batched_log_payloads() {
             to_value(&status).unwrap(),
             json!({
                 "kind": "play", "active": false, "message": "Failed", "done": null, "total": null,
-                "failed": true, "cancelled": false, "startupError": wire
+                "failed": true, "cancelled": false, "startupError": wire, "crash": null
             })
         );
     }
