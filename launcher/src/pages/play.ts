@@ -6,7 +6,6 @@ import { getLanguage, t } from '../i18n'
 import {
   compactGpuName,
   displayChoice,
-  dlssFgStackState,
   el,
   formatBytes,
   formatDuration,
@@ -17,6 +16,7 @@ import {
   renderSegmentedHtml,
   renderUpscalerModeSelectHtml,
   replaceContent,
+  runtimeNote,
   selectedRuntimes,
   settingValue,
   tx,
@@ -202,23 +202,6 @@ function generatorSelect(disabled: boolean): string {
   </div>`
 }
 
-function runtimeNote(id: 'dlss' | 'xess'): string {
-  if (!state.runtimesChecked) return ''
-  if (id === 'xess') {
-    if (!state.packages.some(pkg => pkg.id === 'xess' && pkg.status === 'Missing')) return ''
-    return `<div class="quick-runtime" role="note">
-      <span>${tx('Install {0} to use this option.', 'Intel XeSS')}</span>
-      <button class="btn sm" type="button" data-runtime="xess" data-unavailable="${!state.config.paths.larpExe}">${tx('Install XeSS')}</button>
-    </div>`
-  }
-  const stack = dlssFgStackState()
-  if (!isNvidiaGpu() || !stack.checked || (stack.streamlineReady && stack.mfgReady)) return ''
-  return `<div class="quick-runtime" role="note">
-    <span>${tx("RTX 20/30/40 needs Streamline and MFG-Unlocker for DLSS Frame Generation. Until they're installed, the game uses FSR.")}</span>
-    <button class="btn sm" type="button" data-action="install-dlss-fg" data-quick="true">${tx('Install & Unlock')}</button>
-  </div>`
-}
-
 function renderQuickGraphicsInner(): string {
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
@@ -251,7 +234,7 @@ function renderQuickGraphicsInner(): string {
       up === 'xess' && !wantsXessFg ? runtimeNote('xess') : '')}
     ${row(t('Frame generation'), '',
       renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) + generatorSelect(generatorDisabled),
-      wantsXessFg ? runtimeNote('xess') : !generatorDisabled && gen === 'dlss' ? runtimeNote('dlss') : '')}
+      wantsXessFg ? runtimeNote('xess') : runtimeNote('dlss'))}
     ${row(t('FPS cap'), '', renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate))}
   </div>`
 }

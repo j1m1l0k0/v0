@@ -615,7 +615,7 @@ test('trigger hints keep the correct pressure shortcuts in every language', asyn
   }
 })
 
-test('on-foot layout is a single localized switch reflecting the saved preference', async () => {
+function keyboardFixture() {
   const functions = statements.filter(node =>
     ts.isFunctionDeclaration(node) && ['renderBindingSwitch', 'renderKeybindsTab'].includes(node.name?.text))
   const state = {
@@ -625,6 +625,11 @@ test('on-foot layout is a single localized switch reflecting the saved preferenc
     t, tx: (...args) => esc(t(...args)), esc, renderSwitch, renderChoices,
   }
   runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  return state
+}
+
+test('on-foot layout is a single localized switch reflecting the saved preference', async () => {
+  const state = keyboardFixture()
   for (const code of ['en', ...languages]) {
     await setLanguage(code, null)
     for (const enabled of [false, true]) {
@@ -638,6 +643,17 @@ test('on-foot layout is a single localized switch reflecting the saved preferenc
       assert.ok(html.includes(esc(t(autoPadLayoutControl.description))), code)
     }
   }
+})
+
+test('conflict buttons name the binding they remove and distinguish multiple keys', async () => {
+  await setLanguage('en', null)
+  const state = keyboardFixture()
+  state.bindingsState.keys = { Headlights: ['H'], Horn: ['H'], B: ['Space', 'Backspace'], X: ['Space'] }
+  state.formatKeyLabel = String
+  const html = state.renderKeybindsTab()
+  assert.match(html, /data-kb-remove="B" data-kb-index="0"\s*aria-label="(Clear [^"]+) · Space">\1<\/button>/)
+  assert.match(html, /Also bound to Horn ·\s*<button [^>]*data-kb-remove="Headlights" data-kb-index="0"\s*>Clear Headlights<\/button>/)
+  assert.match(html, /Also bound to Headlights ·\s*<button [^>]*data-kb-remove="Horn" data-kb-index="0"\s*>Clear Horn<\/button>/)
 })
 
 test('aircraft bindings match F10 defaults and have translated controls', async () => {

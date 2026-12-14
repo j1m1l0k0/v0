@@ -12,7 +12,7 @@ import { state } from '../../state'
 import { esc } from '../../ui'
 import { renderKeybindsTab } from '../keybinds'
 import { renderLauncherRows } from '../settings-launcher-rows'
-import { renderDlssRuntimeCallouts, renderUpscalingCallout } from './presets'
+import { renderDlssRuntimeCallouts, renderUpscalingPreset } from './presets'
 import type { Section } from './sections'
 
 function renderAppearanceSection(): string {
@@ -98,11 +98,10 @@ function gameRows(): string {
       <div class="setting-row" data-row-key="version">
         <div class="setting-info">
           <span class="setting-label">${tx('VODKA version')}</span>
-          <p class="setting-desc"><bdi dir="ltr">v${esc(state.boot.appVersion)}</bdi></p>
         </div>
         <div class="setting-control-cell">
           <button type="button" class="btn sm" data-action="previous-versions">
-            ${icons.revert}<span>${tx('Previous versions')}</span>
+            ${icons.revert}<span>${tx('Other versions')}</span>
           </button>
         </div>
       </div>
@@ -149,7 +148,7 @@ function group(label: string, contents: string): string {
 export function renderSection(section: Section, filtering: boolean): string {
   switch (section.id) {
     case 'upscaling':
-      return (filtering ? '' : renderUpscalingCallout() + renderDlssRuntimeCallouts()) + fields(section.keys)
+      return (filtering ? '' : renderUpscalingPreset() + renderDlssRuntimeCallouts()) + fields(section.keys)
     case 'keybinds':
       return renderKeybindsTab()
     case 'game':
@@ -164,7 +163,7 @@ export function renderSection(section: Section, filtering: boolean): string {
     case 'experimental':
       return `<div class="experimental-warning" role="note">
           <strong>${tx('Untested engine settings')}</strong>
-          ${tx('Their effect on PC is unknown. They can break rendering.')}
+          ${tx('Untested on PC. May cause rendering errors.')}
         </div>` + advancedGroups.map(label => {
           const keys = section.keys.filter(key => advancedGroup(state.definitions.get(key)!) === label)
           return keys.length ? group(label, fields(keys)) : ''

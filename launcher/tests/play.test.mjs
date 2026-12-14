@@ -7,7 +7,7 @@ import { ShaderStats } from '../src/shaderStats.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the actual page logic, mocking only the host, storage and queues.
-const names = ['applyGraphicsPreset', 'applyBestPreset', 'applyPreset', 'upscalingPreset', 'graphicsPresets',
+const names = ['getFieldDimState', 'runAction', 'upscalingPresetLabel', 'applyGraphicsPreset', 'applyBestPreset', 'applyPreset', 'upscalingPreset', 'graphicsPresets',
   'showFirstRun', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
   'matchesPreset', 'graphicsSnapshot', 'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
@@ -207,6 +207,9 @@ test('inline downloads require a known missing runtime and never offer DLSS on a
   assert.equal(s.runtimeNote('dlss'), '')
   s.runtimesChecked = true
   s.packages = [{ id: 'xess', status: 'Missing' }]
+  s.values.frame_generator = 'dlss'
+  assert.equal(s.runtimeNote('dlss'), '')
+  s.values.frame_generation = '3x'
   assert.match(s.runtimeNote('dlss'), /data-action="install-dlss-fg"/)
   assert.match(s.runtimeNote('xess'), /data-runtime="xess"/)
   s.packages = ['streamline', 'mfg', 'dlss', 'xess'].map(id => ({ id, status: 'Verified' }))
@@ -215,4 +218,35 @@ test('inline downloads require a known missing runtime and never offer DLSS on a
   s.isNvidiaGpu = () => false
   s.packages = [{ id: 'mfg', status: 'Missing' }]
   assert.equal(s.runtimeNote('dlss'), '')
+})
+
+test('Play and Settings install only missing components and preserve a custom graphics mix', async () => {
+  for (const tab of ['Play', 'Settings']) {
+    const s = fixture()
+    s.tab = tab
+    s.runtimesChecked = true
+    s.packages = [{ id: 'dlss', status: 'Verified' }, { id: 'mfg', status: 'Installed' }, { id: 'streamline', status: 'Missing' }]
+    s.config.launch.useMfgUnlocker = false
+    Object.assign(s.values, {
+      frame_generation: '3x', frame_generator: 'dlss', upscaler: 'fsr', upscaler_mode: 'performance', reflex: 'off',
+    })
+    const before = structuredClone([s.config, s.values])
+    const installs = []
+    s.installRuntimeIds = async ids => {
+      installs.push(...ids)
+      for (const pkg of s.packages) if (ids.includes(pkg.id)) pkg.status = 'Verified'
+    }
+    const note = s.runtimeNote('dlss')
+    assert.match(note, /Until they're installed, the game uses FSR/)
+    assert.equal(note.match(/data-action="install-dlss-fg"/g)?.length, 1)
+    await s.runAction('install-dlss-fg', { dataset: {} })
+    assert.deepEqual(installs, ['streamline', 'mfg'])
+    assert.deepEqual([s.config, s.values], before)
+    assert.deepEqual(s.writes, [])
+    assert.equal(s.runtimeNote('dlss'), '')
+    await s.runAction('apply-best-preset')
+    assert.equal(s.config.launch.useMfgUnlocker, true)
+    assert.equal(s.values.frame_generation, '2x')
+    assert.equal(s.writes.length, 2)
+  }
 })

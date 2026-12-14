@@ -218,7 +218,7 @@ function drawSettingsTabContent(): void {
     const empty = document.createElement('div')
     empty.className = 'empty-state'
     empty.setAttribute('role', 'status')
-    empty.textContent = terms.length ? t('No settings match “{0}”.', state.search.trim()) : t('Nothing changed from defaults.')
+    empty.textContent = terms.length ? t('No settings match “{0}”.', state.search.trim()) : t('All settings are at default.')
     fragment.append(empty)
   }
   host.setAttribute('role', filtering ? 'region' : 'tabpanel')
@@ -231,7 +231,7 @@ function drawSettingsTabContent(): void {
   }
   syncSettingsCounts()
   updateSyncPill()
-  if (host.querySelector('[data-process], [data-runtime]')) views.updateChrome()
+  if (host.querySelector('[data-process], [data-runtime], [data-action="install-dlss-fg"]')) views.updateChrome()
 }
 
 export function selectSettingsSection(section: SettingsTab, selectTab: (tab: 'Settings') => void, path?: string): void {

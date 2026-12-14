@@ -89,11 +89,16 @@ function applyGraphicsPreset(id: string): void {
   views.refreshSettingsViewPreservingFocus()
 }
 
+function upscalingPresetLabel(nvidia: boolean): string {
+  return nvidia ? t('DLSS Quality + DLSS FG 2× + Reflex + MFG-Unlocker') : t('FSR Quality + FSR FG 2×')
+}
+
 // The Settings shortcut changes only upscaling and frame generation.
 function applyBestPreset(): void {
+  if (state.hardwarePending) return
   const nvidia = isNvidiaGpu()
-  applyPreset(upscalingPreset(nvidia, 'quality'), nvidia ? t('DLSS Quality + DLSS FG 2× + Reflex') : t('FSR Quality + FSR FG 2×'))
+  applyPreset(upscalingPreset(nvidia, 'quality'), upscalingPresetLabel(nvidia))
   views.refreshSettingsViewPreservingFocus()
 }
 
-export { applyBestPreset, applyGraphicsPreset, graphicsPresets, matchesPreset }
+export { applyBestPreset, applyGraphicsPreset, graphicsPresets, matchesPreset, upscalingPresetLabel }

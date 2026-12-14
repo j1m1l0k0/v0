@@ -53,7 +53,7 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
   state.pendingSettingWrites = {}
 
   if (!state.config.paths.dataDir) {
-    reportSaveFailure(t('Configure Data Directory in Settings → Folders to save settings.ini.'))
+    reportSaveFailure(t('Set the data folder in Settings → Folders to save settings.ini.'))
     return Promise.resolve()
   }
 

@@ -49,11 +49,16 @@ test('components group by plan and preserve each secondary action and inline pro
   const html = s.renderRuntimes()
   assert.match(html, /id="runtime-section"[^]*Recommended for your GPU[^]*package-core[^]*Optional[^]*package-fx[^]*Needs repair[^]*Repair[^]*package-extra[^]*Not installed[^]*Install/)
   assert.doesNotMatch(html, /data-runtime="core"|data-runtime="all"|All recommended runtimes are verified/)
+  assert.equal(html.match(/data-action="refresh-runtimes"/g)?.length, 1)
+  assert.match(html, /class="card-head"[^]*data-action="refresh-runtimes"[^]*Verify all runtimes[^]*Recommended for your GPU/)
   for (const { id } of s.packages) {
     const row = html.split('id="package-' + id + '"')[1].split('</article>')[0]
     assert.ok(row.includes('id="progress-' + id + '"'))
-    assert.match(row, /popover="auto"[^]*data-runtime="import"[^]*data-open-runtime-folder[^]*Verify again/)
+    assert.match(row, /popover="auto"[^]*data-runtime="import"[^]*data-open-runtime-folder[^]*Open folder/)
+    assert.doesNotMatch(row, /refresh-runtimes|Verify again/)
   }
+  s.runtimeBusy = true
+  assert.match(s.renderRuntimes(), /data-action="refresh-runtimes" disabled/)
 })
 
 test('Recheck all refreshes both inventories and never wipes a save result', async () => {
