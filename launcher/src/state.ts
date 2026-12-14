@@ -48,7 +48,7 @@ class LauncherState {
   updateInstalling = false
   updateRevision = 0
   updateProgress: UpdateProgress | undefined
-  updateDismissed = false
+  dismissedVersion = ''
   packages: Package[] = []
   runtimesChecked = false
   runtimeRequest = 0

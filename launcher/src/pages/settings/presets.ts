@@ -1,11 +1,9 @@
 import { icons } from '../../controls'
 import { t } from '../../i18n'
-import { flushSettingWrites, saveConfig } from '../../persistence'
 import { dlssFgStackState, getFieldDimState, isBusyProcess, isNvidiaGpu, settingValue, tx } from '../../render'
 import { vendor } from '../../runtimePlan'
 import { state } from '../../state'
 import { esc } from '../../ui'
-import { views } from '../../views'
 
 function renderUpscalingCallout(): string {
   const nvidia = isNvidiaGpu()
@@ -76,34 +74,6 @@ function renderDlssRuntimeCallouts(): string {
     .join('')
 }
 
-function applyBestPreset(): void {
-  const nvidia = isNvidiaGpu()
-  if (nvidia) {
-    state.config.launch.useMfgUnlocker = true
-    void saveConfig(t('MFG-Unlocker: On')).catch(() => undefined)
-    state.pendingSettingWrites.upscaler = 'dlss'
-    state.pendingSettingWrites.upscaler_mode = 'quality'
-    state.pendingSettingWrites.frame_generation = '2x'
-    state.pendingSettingWrites.frame_generator = 'dlss'
-    state.pendingSettingWrites.reflex = 'on'
-    state.values.upscaler = 'dlss'
-    state.values.upscaler_mode = 'quality'
-    state.values.frame_generation = '2x'
-    state.values.frame_generator = 'dlss'
-    state.values.reflex = 'on'
-    void flushSettingWrites(t('DLSS Quality + DLSS FG 2× + Reflex'))
-  } else {
-    state.pendingSettingWrites.upscaler = 'fsr'
-    state.pendingSettingWrites.upscaler_mode = 'quality'
-    state.pendingSettingWrites.frame_generation = '2x'
-    state.pendingSettingWrites.frame_generator = 'fsr'
-    state.values.upscaler = 'fsr'
-    state.values.upscaler_mode = 'quality'
-    state.values.frame_generation = '2x'
-    state.values.frame_generator = 'fsr'
-    void flushSettingWrites(t('FSR Quality + FSR FG 2×'))
-  }
-  views.refreshSettingsViewPreservingFocus()
-}
-
-export { applyBestPreset, renderDlssRuntimeCallouts, renderUpscalingCallout }
+// One preset implementation serves Play and Settings.
+export { applyBestPreset } from '../../graphics-presets'
+export { renderDlssRuntimeCallouts, renderUpscalingCallout }

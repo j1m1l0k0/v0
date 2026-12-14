@@ -49,6 +49,8 @@ function flashSaved(label: string): void {
 function updateSyncPill(): void {
   const pill = el('settings-sync-pill')
   if (!pill) return
+  pill.hidden = state.tab === 'Play' && !state.savingCount && !state.saveFlashText
+  if (pill.hidden) return
   if (state.savingCount > 0) {
     pill.classList.add('is-busy')
     pill.innerHTML = `<span class="dot live"></span><span>${tx('Saving…')}</span>`
@@ -60,7 +62,7 @@ function updateSyncPill(): void {
     pill.innerHTML = `<span class="dot ok"></span><span>${tx('Auto-saved')}</span>`
   }
   pill.classList.toggle('is-flash', state.savingCount === 0 && !!state.saveFlashText)
-  pill.title = t('Changes save automatically')
+  pill.title = state.saveFlashText || t('Changes save automatically')
 }
 
 // A second click while "Copied" is showing must restore the original label, not "Copied".
