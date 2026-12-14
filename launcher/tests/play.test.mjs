@@ -7,8 +7,8 @@ import { ShaderStats } from '../src/shaderStats.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the actual page logic, mocking only the host, storage and queues.
-const names = ['getFieldDimState', 'runAction', 'upscalingPresetLabel', 'applyGraphicsPreset', 'applyBestPreset', 'applyPreset', 'upscalingPreset', 'graphicsPresets',
-  'showFirstRun', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
+const names = ['getFieldDimState', 'runAction', 'upscalingPresetLabel', 'applyGraphicsPreset', 'applyBestPreset', 'applyPreset', 'presetOverrides', 'upscalingPreset', 'graphicsPresets',
+  'showFirstRun', 'requiredSetupFailure', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
   'matchesPreset', 'graphicsSnapshot', 'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
   'playHeading', 'statusText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
@@ -248,5 +248,34 @@ test('Play and Settings install only missing components and preserve a custom gr
     assert.equal(s.config.launch.useMfgUnlocker, true)
     assert.equal(s.values.frame_generation, '2x')
     assert.equal(s.writes.length, 2)
+  }
+})
+
+test('N05 presets describe, write and match the effective values with pinned frame generation', () => {
+  for (const nvidia of [true, false]) {
+    const s = fixture(nvidia)
+    s.config.linux = { pins: { frame_generation: 'off' } }
+    s.definitions = new Map([['frame_generation', { label: 'Frame generation' }]])
+    const feedback = []
+    const flush = s.flushSettingWrites
+    s.flushSettingWrites = label => { feedback.push(label); flush() }
+    s.applyBestPreset()
+    s.applyGraphicsPreset('balanced')
+    const selected = s.graphicsPresets().find(s.matchesPreset)
+    assert.equal(selected.id, 'balanced')
+    for (const text of [selected.description, ...feedback]) {
+      assert.doesNotMatch(text, /2[×x]/)
+      assert.match(text, /Unchanged by preset · Frame generation: Off/)
+    }
+    assert.equal(feedback.length, 2)
+    for (const changes of s.writes.filter(write => typeof write === 'object')) {
+      assert.equal('frame_generation' in changes, false)
+      assert.equal(changes.upscaler, nvidia ? 'dlss' : 'fsr')
+    }
+    assert.equal(s.settingValue('frame_generation'), 'off')
+    delete s.config.linux.pins.frame_generation
+    s.applyBestPreset()
+    assert.equal(s.settingValue('frame_generation'), '2x')
+    assert.match(feedback.at(-1), /2×/)
   }
 })

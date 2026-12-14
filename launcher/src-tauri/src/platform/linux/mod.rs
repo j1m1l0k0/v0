@@ -42,6 +42,7 @@ pub(crate) fn host_facts(
     ];
     f.required_checks = vec!["gamefiles", "shaders", "setup"];
     f.runner_choices = vec!["proton", "wine"];
+    f.default_pins = Options::default().pins;
     f.pickers = vec![
         ("gameDir", "fileOrDirectory"),
         ("proton", "directory"),

@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core'
 import { t } from './i18n'
 import { esc } from './ui'
 
@@ -15,6 +16,15 @@ export function confirmAction(heading: string, body: string, action: string, can
       <button class="btn sm" value="cancel" autofocus>${esc(cancel)}</button>
       <button class="btn sm primary" value="confirm">${esc(action)}</button>
     </form>`
+  const link = dialog.querySelector<HTMLButtonElement>('button[data-link]')
+  if (link) link.onclick = async () => {
+    try {
+      await invoke('open_link', { name: link.dataset.link })
+    } catch (error) {
+      const message = dialog.querySelector<HTMLElement>('[role="alert"]')
+      if (message) message.textContent = String(error)
+    }
+  }
   dialog.onkeydown = event => {
     if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault()
   }

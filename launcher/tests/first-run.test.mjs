@@ -6,7 +6,7 @@ import { launcherScript, modules, statements } from './launcher-source.mjs'
 import { pathsReady, pathFields } from '../src/controls.ts'
 
 const setup = modules.filter(file => ['pages/first-run.ts', 'pages/settings-launcher-rows.ts'].includes(file.fileName))
-const shared = ['saveConfig', 'refreshReady', 'isBusyProcess', 'esc', 'renderSwitch', 'slotCount', 'tx']
+const shared = ['requiredSetupFailure', 'saveConfig', 'refreshReady', 'isBusyProcess', 'esc', 'renderSwitch', 'slotCount', 'tx']
 const source = [...setup.flatMap(file => [...file.statements].filter(n => !ts.isImportDeclaration(n))),
   ...statements.filter(n => ts.isFunctionDeclaration(n) && shared.includes(n.name.text))]
 const script = new Script(launcherScript(source.map(n => n.getText().replace(/^export /, '')).join('\n')))

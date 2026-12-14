@@ -33,6 +33,7 @@ export function searchAliases(key: string, def?: Definition): string[] {
     ...(def?.choices ?? []), ...(launch?.choices?.flat() ?? []),
     ...(segmentedTitleControls[key] ?? []).map(o => o.label),
   ]
+  if (key.startsWith('runner-')) parts.push('Launch overrides', 'Inherit')
   if (key === 'importSaves') parts.push('Import saves')
   if (key === 'version') parts.push('Other versions', 'Previous versions')
   if (key === 'desktopShortcut') parts.push('Desktop shortcut', 'Create shortcut', 'Remove shortcut')
@@ -45,14 +46,14 @@ export function searchAliases(key: string, def?: Definition): string[] {
 export function filterRow(row: HTMLElement, key: string, def: Definition | undefined, terms: string[], section: string): boolean {
   const info = row.querySelector<HTMLElement>('.setting-info')!
   const visible = [...info.querySelectorAll<HTMLElement>('.setting-label, .setting-desc, .kb-pad-tag')]
-  const group = row.closest('.adv-section, details')?.querySelector('.adv-section-title, .card-title')
+  const group = row.closest('.adv-section, details')?.querySelector('.adv-section-title, .card-title, summary')
   const heading = [section, t(section), group?.textContent ?? '']
   const aliases = searchAliases(key, def)
   const text = visible.map(item => item.textContent ?? '')
   const keys = [...row.querySelectorAll<HTMLElement>('.kb-pill-key')].map(item => item.textContent ?? '')
   if (!matchesTerms([...text, ...keys, ...heading, ...aliases], terms)) return false
   const buttons = [...row.querySelectorAll('button')].map(button => button.textContent ?? '')
-  const hidden = terms.filter(term => !matchesTerms([...text, ...keys, ...buttons, t(section)], [term]))
+  const hidden = terms.filter(term => !matchesTerms([...text, ...keys, ...buttons, t(section), group?.textContent ?? ''], [term]))
   if (hidden.length) {
     const match = [...aliases, ...heading].find(part => hidden.some(term => part.toLowerCase().includes(term)))
     if (match) {

@@ -1,3 +1,4 @@
+import { pinKeys } from '../runner-settings'
 import { icons, launchFields, settingsTabs } from '../controls'
 import { setNotice, updateSyncPill } from '../feedback'
 import { t } from '../i18n'
@@ -131,7 +132,7 @@ function renderSettings(): string {
 
 export function syncSettingsCounts(): void {
   if (!el('settings-content')) return
-  const sections = settingsSections(state.definitions.values())
+  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [])
   const changed = changedSettings(sections)
   const filtering = !!state.search.trim() || state.changedOnly
   el('changed-count')!.textContent = String(changed.size)
@@ -181,7 +182,7 @@ function drawSettingsTabContent(): void {
   if (input && input.value !== state.search) input.value = state.search
   const terms = searchTerms(state.search)
   const filtering = terms.length > 0 || state.changedOnly
-  const sections = settingsSections(state.definitions.values())
+  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [])
   const changed = state.changedOnly ? changedSettings(sections) : undefined
   const fragment = document.createDocumentFragment()
   for (const section of sections) {
@@ -223,6 +224,11 @@ function drawSettingsTabContent(): void {
   }
   host.setAttribute('role', filtering ? 'region' : 'tabpanel')
   host.setAttribute('aria-labelledby', filtering ? 'setting-search' : 'category-' + state.settingsTab)
+  // Reopen disclosures before replaceContent restores the focused select.
+  if (host.querySelector('.runner-pins[open]')) {
+    const pins = fragment.querySelector<HTMLDetailsElement>('.runner-pins')
+    if (pins) pins.open = true
+  }
   const wasEditing = host.contains(document.activeElement)
   replaceContent(host, fragment)
   if (wasEditing && document.activeElement === document.body) {

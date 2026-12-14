@@ -103,6 +103,7 @@ export interface PlatformFacts {
   cacheDir: string
   logs: string
   runnerChoices: LinuxOptions['runner'][]
+  defaultPins: LinuxOptions['pins']
   pickers: [string, 'directory' | 'fileOrDirectory' | 'file' | 'exe'][]
   prefixes: [string, string] | null
   importPath: string | null

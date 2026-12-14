@@ -25,7 +25,7 @@ function fixture() {
   const button = Object.assign(new HTMLElement({ action: 'open-cache' }), { id: 'open-cache', isConnected: true })
   const label = {}, dot = {}
   const state = {
-    pathFields, gameTabPathKeys, pathStates: { cacheDir: { state: 'missing', detail: 'Not set' } },
+    requiredSetupFailure: () => undefined, pathFields, gameTabPathKeys, pathStates: { cacheDir: { state: 'missing', detail: 'Not set' } },
     config: { paths: { cacheDir: input.value } }, ready: false, pathsReady: () => true,
     updateInstalling: false, updateRevision: 0, cacheEdit: undefined, capturingBind: null, capturedButton: null,
     tab: 'Settings', settingsTab: 'folders', HTMLElement, icons: {}, t: String, tx: String, esc: String, backendText: String,

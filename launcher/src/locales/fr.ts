@@ -1,6 +1,16 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Apply FSR preset": "Apply FSR preset",
+  "Check setup again after changing the runner or paths.": "Check setup again after changing the runner or paths.",
+  "Check the runner in System before playing.": "Check the runner in System before playing.",
+  "Downloading and installing shader compiler…": "Downloading and installing shader compiler…",
+  "Fix the runner setup and check again before playing.": "Fix the runner setup and check again before playing.",
+  "Read the Windows SDK license": "Read the Windows SDK license",
+  "Review previous settings": "Review previous settings",
+  "Review the previous settings before saving or playing.": "Review the previous settings before saving or playing.",
+  "This skips the import and keeps the original file. Cancel to decide later.": "This skips the import and keeps the original file. Cancel to decide later.",
+  "Unchanged by preset · {0}": "Unchanged by preset · {0}",
   "PC checks needing attention · {0} · Runtimes pending · {1}": "Contrôles du PC à examiner · {0} · Composants en attente · {1}",
   "View crash details": "Voir les détails du plantage",
   "Translating shaders": "Traduction des shaders",
@@ -61,7 +71,6 @@ export default {
   "Proton folder": "Dossier de Proton",
   "Proton prefix": "Préfixe Proton",
   "RAM {0}, swap {1}, free cache space {2}": "RAM : {0}, espace d’échange : {1}, espace libre pour le cache : {2}",
-  "Restart to review the previous settings before saving or playing.": "Redémarrez le lanceur pour vérifier les anciens paramètres avant d’enregistrer ou de jouer.",
   "Review the Microsoft Windows SDK license before continuing.": "Consultez la licence de Microsoft Windows SDK avant de continuer.",
   "Runner": "Couche de compatibilité",
   "Runner paths": "Chemins de la couche de compatibilité",
@@ -73,7 +82,6 @@ export default {
   "The game ran out of memory. Close heavy apps and check available RAM and swap in System.": "Le jeu a manqué de mémoire. Fermez les applications gourmandes et vérifiez la RAM et l’espace d’échange disponibles dans Système.",
   "The game ran out of virtual memory (os error 1455). Close heavy apps and check RAM and swap in System.": "Le jeu a épuisé la mémoire virtuelle (erreur système 1455). Fermez les applications gourmandes et vérifiez la RAM et l’espace d’échange dans Système.",
   "The shader-replace folder has no VODKA shader files. Extract shader-replace again from the complete release archive.": "Le dossier shader-replace ne contient aucun shader VODKA. Extrayez à nouveau shader-replace de l’archive complète de la version.",
-  "This skips the import and keeps the original file. Cancel to review it on the next start.": "L’importation sera ignorée et le fichier d’origine conservé. Annulez pour le consulter au prochain démarrage.",
   "Turn on HDR in your display settings first.": "Activez d’abord le HDR dans les paramètres d’affichage.",
   "Use bundled core": "Utiliser le cœur fourni",
   "Use defaults": "Utiliser les valeurs par défaut",

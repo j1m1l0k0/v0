@@ -1,4 +1,4 @@
-import { renderRunnerSetup } from '../runner-settings'
+import { renderRunnerSetup, requiredSetupFailure } from '../runner-settings'
 import type { ImportResult } from '../api/saves'
 import { backendText } from '../backend-text'
 import { icons } from '../controls'
@@ -32,7 +32,7 @@ export function showFirstRun(): boolean {
 }
 
 export function firstRunReady(): boolean {
-  return state.ready
+  return state.ready && !state.boot?.platform?.importPath && !requiredSetupFailure()
 }
 
 export function firstRunSubtitle(): string {
@@ -40,6 +40,7 @@ export function firstRunSubtitle(): string {
 }
 
 export function firstRunPlayHint(): string {
+  if (requiredSetupFailure()) return t('Check the runner in System before playing.')
   return t('Finish setup to play')
 }
 
@@ -179,7 +180,8 @@ function shaderStep(): string {
 }
 
 function pcNote(): string {
-  const issue = state.setupChecks.find(check => check.status === 'bad') ?? state.setupChecks.find(check => check.status === 'warn')
+  const optional = state.setupChecks.filter(check => !state.boot?.platform?.requiredChecks?.includes(check.id))
+  const issue = optional.find(check => check.status === 'bad') ?? optional.find(check => check.status === 'warn')
   return `<div class="setup-pc-note" role="note">
     ${icons.setup}
     <span>${issue ? tx('{0} · Review later in System.', t(issue.title)) : tx('PC recommendations are optional.')}</span>
@@ -201,7 +203,7 @@ export function renderFirstRunSetup(): string {
 }
 
 async function finishSetup(): Promise<void> {
-  if (!state.firstRunPending || finishing || !state.ready) return
+  if (!state.firstRunPending || finishing || !firstRunReady()) return
   finishing = true
   try {
     // A fully auto-detected installation may never have needed a config write.

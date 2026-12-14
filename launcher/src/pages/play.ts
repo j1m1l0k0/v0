@@ -1,7 +1,7 @@
 import { backendText } from '../backend-text'
 import { icons, segmentedTitleControls } from '../controls'
 import { updateFrameMetrics } from '../frameMetrics'
-import { graphicsPresets, matchesPreset } from '../graphics-presets'
+import { graphicsPresets, matchesPreset, presetOverrides } from '../graphics-presets'
 import { getLanguage, t } from '../i18n'
 import {
   compactGpuName,
@@ -212,6 +212,8 @@ function renderQuickGraphicsInner(): string {
   const preset = renderPresetRow()
   const pins = state.config.linux?.pins
   const pinned = t('Pinned in Settings → Game & Launcher')
+  const overrides = presetOverrides().length
+    ? `<button type="button" class="link-btn" data-jump-settings="game" data-show-overrides>${tx('Launch overrides')}</button>` : ''
   const wantsXessFg = !generatorDisabled && gen === 'xess'
   // Launcher writes are loaded on startup. Only the in-game F10 menu
   // queues changes in the running process, even for When::Now settings.
@@ -225,7 +227,7 @@ function renderQuickGraphicsInner(): string {
       ${note}
     </div>`
   return `<div class="quick-grid">
-    ${row(t('Preset'), preset.hint, preset.control)}
+    ${row(t('Preset'), preset.hint, preset.control, overrides)}
     ${row(t('Console profile'), t('Series S uses less video memory. Series X shows more detail.'),
       renderSegmentedHtml('option', 'console', state.config.launch.console, [
         { value: 'series-s', label: 'Series S' }, { value: 'series-x', label: 'Series X' },

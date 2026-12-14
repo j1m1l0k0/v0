@@ -1,4 +1,4 @@
-import { editRunner, reviewLauncherImport, runRunnerAction } from './runner-actions'
+import { editRunner, resolvePendingImport, runRunnerAction } from './runner-actions'
 import type { DiagnosticLogLine, DiagnosticStatus } from './api/diagnostics'
 import { listenForProcessStatus } from './api/launcherShell'
 import { fovSetting, percentageKeys, titleSwitchOff } from './controls'
@@ -127,6 +127,14 @@ function wireEvents(): void {
         return
       } else if (button.dataset.jumpSettings || button.dataset.settingsTab) {
         selectSettingsSection((button.dataset.jumpSettings || button.dataset.settingsTab) as SettingsTab, selectTab, button.dataset.focusPath)
+        if (button.hasAttribute('data-show-overrides')) {
+          const pins = document.querySelector<HTMLDetailsElement>('.runner-pins')
+          if (pins) {
+            pins.open = true
+            pins.querySelector('summary')?.focus()
+            pins.scrollIntoView({ block: 'center' })
+          }
+        }
       } else if (button.dataset.tab) {
         state.capturingBind = null
         selectTab(button.dataset.tab, button.getAttribute('role') !== 'tab')
@@ -469,11 +477,7 @@ async function main(): Promise<void> {
   await setLanguage(state.config.language, state.boot.systemLanguage).catch(() => setLanguage('en', null))
   if (state.boot.platform?.importPath) {
     applyThemeToDocument(state.config.theme)
-    try {
-      await reviewLauncherImport()
-    } catch (error) {
-      state.boot.notice = String(error)
-    }
+    await resolvePendingImport(app)
   }
   mountShell()
   state.definitions = new Map(state.boot.definitions.map(def => [def.key, def]))

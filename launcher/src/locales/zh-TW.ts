@@ -1,6 +1,16 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Apply FSR preset": "Apply FSR preset",
+  "Check setup again after changing the runner or paths.": "Check setup again after changing the runner or paths.",
+  "Check the runner in System before playing.": "Check the runner in System before playing.",
+  "Downloading and installing shader compiler…": "Downloading and installing shader compiler…",
+  "Fix the runner setup and check again before playing.": "Fix the runner setup and check again before playing.",
+  "Read the Windows SDK license": "Read the Windows SDK license",
+  "Review previous settings": "Review previous settings",
+  "Review the previous settings before saving or playing.": "Review the previous settings before saving or playing.",
+  "This skips the import and keeps the original file. Cancel to decide later.": "This skips the import and keeps the original file. Cancel to decide later.",
+  "Unchanged by preset · {0}": "Unchanged by preset · {0}",
   "PC checks needing attention · {0} · Runtimes pending · {1}": "需留意的電腦檢查項目 · {0} 項 · 待處理的執行環境 · {1} 項",
   "View crash details": "查看當機詳情",
   "Translating shaders": "正在轉換著色器",
@@ -63,7 +73,6 @@ export default {
   "Proton folder": "Proton 資料夾",
   "Proton prefix": "Proton 前綴目錄",
   "RAM {0}, swap {1}, free cache space {2}": "記憶體 {0}，交換空間 {1}，快取可用空間 {2}",
-  "Restart to review the previous settings before saving or playing.": "請重新啟動啟動器，在儲存或開始遊戲前檢視先前的設定。",
   "Review the Microsoft Windows SDK license before continuing.": "繼續前請先閱讀 Microsoft Windows SDK 授權條款。",
   "Runner": "相容層",
   "Runner paths": "相容層路徑",
@@ -76,7 +85,6 @@ export default {
   "The game ran out of memory. Close heavy apps and check available RAM and swap in System.": "遊戲的記憶體不足。請關閉占用大量記憶體的應用程式，並在「系統」中檢查可用記憶體和交換空間。",
   "The game ran out of virtual memory (os error 1455). Close heavy apps and check RAM and swap in System.": "遊戲的虛擬記憶體不足（系統錯誤 1455）。請關閉占用大量記憶體的應用程式，並在「系統」中檢查記憶體和交換空間。",
   "The shader-replace folder has no VODKA shader files. Extract shader-replace again from the complete release archive.": "shader-replace 資料夾內沒有 VODKA 著色器檔案。請從完整的發行套件重新解壓縮 shader-replace 資料夾。",
-  "This skips the import and keeps the original file. Cancel to review it on the next start.": "這會略過匯入並保留原始檔案。若要在下次啟動時檢視，請選擇「取消」。",
   "Turn on HDR in your display settings first.": "請先在顯示設定中開啟 HDR。",
   "Use bundled core": "使用隨附的核心",
   "Use defaults": "使用預設值",
