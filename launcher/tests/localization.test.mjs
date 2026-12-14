@@ -32,6 +32,7 @@ test('Windows display language, regional aliases and manual overrides', async ()
     ['zh-HK', 'zh-TW'], ['zh-Hans-HK', 'zh-CN'], ['zh-Hant', 'zh-TW'], ['xx', 'en'],
   ]) assert.equal(systemLocale([tag]), expected)
   assert.equal(systemLocale(['?', 'ko-KR']), 'ko')
+  assert.equal(systemLocale(['ja-JP']), 'ja')
   assert.equal(await setLanguage('auto', 'ar-EG'), 'auto')
   assert.deepEqual(document.documentElement, { lang: 'ar', dir: 'rtl' })
   assert.match(t('Play'), /\p{Script=Arabic}/u)

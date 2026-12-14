@@ -101,6 +101,21 @@ function isNvidiaGpu(): boolean {
   return vendor(state.hardware) === 'nvidia'
 }
 
+// Keep workstation models and suffixes in sync with dlss/nr/runtime.rs.
+function neuralRenderingGpu(gpu: string): boolean {
+  const name = gpu.replace(/\0+$/, '').replace(/[ \t\n\r\f]+/g, ' ').replace(/^ | $/g, '')
+  if (!/^(?:NVIDIA )?RTX /i.test(name)) {
+    const match = /(?:^| )GeForce (.*)$/i.exec(name)
+    return match !== null && /^RTX [2-5]0[1-9]\d(?:Ti|D)?(?: |$)/i.test(match[1])
+  }
+  const workstation = name.replace(/^(?:NVIDIA )?RTX /i, '')
+  if (/^PRO (?:6000 Blackwell (?:Max-Q )?Workstation|4000 Blackwell SFF) Edition$/i.test(workstation)) return true
+  const model = workstation.replace(/ (?:Laptop|Mobile)(?: GPU)?$/i, '')
+  return /^(?:A400|A500|A1000(?: 6GB)?|A2000(?: (?:8|12)GB)?|A3000(?: 12GB)?|A4000|A4500|A5000|A5500|A6000)$/i.test(model)
+    || /^(?:2000|3000|3500|4000(?: SFF)?|5000|6000) Ada(?: Generation)?$/i.test(model)
+    || /^PRO (?:500|1000|2000|3000|4000|4500|5000|6000) Blackwell(?: Generation)?$/i.test(model)
+}
+
 function isIntelGpu(): boolean {
   return vendor(state.hardware) === 'intel'
 }
@@ -222,7 +237,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (state.boot?.platform?.runnerChoices?.length !== 0) {
       return { disabled: true, offHint: t(friendlyDescriptions.neural_rendering) }
     }
-    if (state.hardware?.vendorId !== 0x10de || !/(?:^|\s)GeForce\s+RTX\s+[2-5]0[1-9]\d(?:Ti|D)?(?:\s|$)/i.test(state.hardware.gpu ?? '')) {
+    if (state.hardware?.vendorId !== 0x10de || !neuralRenderingGpu(state.hardware.gpu ?? '')) {
       return { disabled: true, offHint: t(friendlyDescriptions.neural_rendering) }
     }
     if (!['default', 'dlss', 'fsr', 'xess'].includes(up)) {

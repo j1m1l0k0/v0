@@ -8,7 +8,7 @@ import { vendor } from '../src/runtimePlan.ts'
 
 // Evaluate the real launcher handlers without booting Tauri (same pattern as rollback.test.mjs).
 const names = [
-  'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu',
+  'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu',
   'generatorSelect', 'detectHardware', 'compactGpuName', 'getFieldDimState', 'presetOverrides', 'renderQuickGraphicsInner', 'renderTitleSettingRow', 'refreshSettings',
 ]
 const variables = ['TITLE_CASE']
@@ -211,7 +211,30 @@ test('the save flash uses the short label and keeps the full detail in the toolt
   assert.equal(pill.title, 'Changes save automatically')
 })
 
-test('Neural Rendering is opt-in on native GeForce RTX 20–50 with an upscaler and stale preferences can be disabled', () => {
+test('Neural Rendering recognizes only explicitly branded RTX workstation models', () => {
+  const app = launcher(nvidia)
+  for (const name of [
+    'RTX A400', 'RTX A500 Laptop GPU', 'RTX A1000 6GB Laptop GPU', 'RTX A2000', 'RTX A2000 8GB Laptop GPU',
+    'RTX A2000 12GB', 'RTX A3000 12GB Laptop GPU', 'RTX A4000 Mobile', 'NVIDIA RTX A4500',
+    '  nViDia  rTx\ta4500 Laptop GPU\0\0', 'RTX A5000', 'RTX A5500 Mobile GPU', 'RTX A6000',
+    'RTX 2000 Ada Generation', 'RTX 3000 Ada Generation Laptop GPU', 'RTX 3500 Ada Laptop GPU',
+    'NVIDIA RTX 4000 Ada Generation', 'RTX 4000 SFF Ada Generation', 'RTX 5000 Ada', 'RTX 6000 ADA GENERATION',
+    'RTX PRO 500 Blackwell Generation Laptop GPU', 'RTX PRO 1000 Blackwell Mobile', 'RTX PRO 2000 Blackwell',
+    'RTX PRO 3000 Blackwell Laptop GPU', 'RTX PRO 4000 Blackwell SFF Edition', 'RTX PRO 4500 Blackwell',
+    ' nvidia RTX pro  5000 Blackwell Generation Laptop GPU ', 'NVIDIA RTX PRO 6000 Blackwell Workstation Edition',
+    'RTX PRO 6000 Blackwell Max-Q Workstation Edition',
+  ]) assert.equal(app.neuralRenderingGpu(name), true, name)
+  for (const name of [
+    'GeForce RTX 5000', 'RTX 5000', 'RTX 4000 SFF', 'GeForce RTX 5000 Ada', 'NVIDIA Quadro RTX 5000',
+    'NVIDIA XRTX A4500', 'RTX A4500fake', 'RTX A45000', 'RTX A9999', 'RTX A4500 Laptop GPU extra',
+    'RTX A4500 Blackwell', 'RTX 5000 SFF Ada Generation', 'RTX 5000 AdaFake', 'RTX 5000 Ada GenerationX',
+    'RTX 9000 Ada Generation', 'RTX PRO 6000', 'RTX PRO 6000 Ada Generation', 'RTX PRO 6000 BlackwellFake',
+    'RTX PRO 6000 Blackwell Server Edition', 'RTX PRO 6000 Blackwell Workstation Edition Laptop GPU',
+    'RTX PRO 60000 Blackwell', 'RTX PRO 7000 Blackwell', 'RTX 5000 Blackwell', '',
+  ]) assert.equal(app.neuralRenderingGpu(name), false, name)
+})
+
+test('Neural Rendering is opt-in on eligible native RTX GPUs with an upscaler and stale preferences can be disabled', () => {
   const rtx = { ...nvidia, gpu: 'NVIDIA GeForce RTX 5070 Ti' }
   const dim = (gpu, saved = {}, runnerChoices = []) => {
     const app = launcher(gpu, saved)
@@ -222,7 +245,8 @@ test('Neural Rendering is opt-in on native GeForce RTX 20–50 with an upscaler 
   }
   for (const gpu of [
     amd, intel, undefined, { gpu: rtx.gpu }, { ...amd, gpu: rtx.gpu }, { ...intel, gpu: rtx.gpu },
-    ...['GeForce GTX 1660 Ti', 'GeForce GTX 2080', 'RTX 5000 Ada', 'GeForce RTX 2000',
+    { ...amd, gpu: 'NVIDIA RTX A4500' }, { ...intel, gpu: 'RTX PRO 6000 Blackwell' },
+    ...['GeForce GTX 1660 Ti', 'GeForce GTX 2080', 'RTX 5000', 'GeForce RTX 2000',
       'GeForce RTX 50900', 'GeForce RTX 4070fake', 'GeForce RTX 6090'].map(gpu => ({ ...nvidia, gpu })),
   ]) {
     assert.equal(dim(gpu)('neural_rendering'), true)
@@ -230,16 +254,21 @@ test('Neural Rendering is opt-in on native GeForce RTX 20–50 with an upscaler 
     assert.equal(dim(gpu, { neural_rendering: 'on' })('neural_rendering_scale'), true)
   }
   for (const name of ['GeForce RTX 2050 Laptop GPU', 'GeForce RTX 2080Ti', 'nvidia geforce rtx 3060',
-    'NVIDIA GeForce RTX 4080 SUPER', 'GeForce RTX 4090D', rtx.gpu]) {
+    'NVIDIA GeForce RTX 4080 SUPER', 'GeForce RTX 4090D', rtx.gpu, 'NVIDIA RTX A4500',
+    'RTX 5000 Ada Generation', 'RTX PRO 6000 Blackwell Workstation Edition']) {
     const gpu = { ...nvidia, gpu: name }
+    const wine = ['proton', 'wine']
+    assert.equal(dim(gpu, {}, wine)('neural_rendering'), true, name)
+    const stale = dim(gpu, { neural_rendering: 'on' }, wine)
+    assert.equal(stale('neural_rendering'), false, name)
+    assert.equal(stale('neural_rendering_scale'), true, name)
     for (const upscaler of ['default', 'dlss', 'fsr', 'xess']) {
-      assert.equal(dim(gpu, { upscaler })('neural_rendering'), false, name)
-      assert.equal(dim(gpu, { upscaler })('neural_rendering_scale'), true, name)
+      const off = dim(gpu, { upscaler })
+      assert.equal(off('neural_rendering'), false, name)
+      assert.equal(off('neural_rendering_scale'), true, name)
       assert.equal(dim(gpu, { upscaler, neural_rendering: 'on' })('neural_rendering_scale'), false, name)
     }
   }
-  assert.equal(dim(rtx, {}, ['proton', 'wine'])('neural_rendering'), true)
-  assert.equal(dim(rtx, { neural_rendering: 'on' }, ['proton', 'wine'])('neural_rendering'), false)
   for (const upscaler of ['off', 'unknown']) {
     assert.equal(dim(rtx, { upscaler })('neural_rendering'), true)
     assert.equal(dim(rtx, { upscaler, neural_rendering: 'on' })('neural_rendering'), false)

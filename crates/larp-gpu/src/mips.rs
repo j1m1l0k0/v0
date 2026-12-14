@@ -2218,7 +2218,36 @@ struct Store {
     limit: u64,
 }
 
+#[test]
+fn dropped_mips_share_only_matching_retirement_points() {
+    let mut store = Store::default();
+    for _ in 0..1024 {
+        store.note_drop(7, 10, 64);
+    }
+    store.note_drop(8, 10, 32);
+    store.note_drop(8, 11, 16);
+    assert_eq!(store.going.len(), 3);
+    for (finished, frame, expected) in [(6, 14, 65584), (7, 13, 48), (8, 13, 16), (8, 14, 0)] {
+        let pending: u64 = store.going.iter()
+            .filter(|&&(started, at, _)| finished < started || frame < at + GOING_FRAMES)
+            .map(|entry| entry.2).sum();
+        assert_eq!(pending, expected);
+    }
+}
+
 impl Store {
+    // trim only needs the total bytes for each retirement point.
+    fn note_drop(&mut self, started: u64, frame: u64, bytes: u64) {
+        if let Some((last, at, total)) = self.going.back_mut()
+            && *last == started && *at == frame
+            && let Some(sum) = total.checked_add(bytes)
+        {
+            *total = sum;
+            return;
+        }
+        self.going.push_back((started, frame, bytes));
+    }
+
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
@@ -2370,7 +2399,7 @@ impl Store {
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        self.note_drop(crate::host::started(), frame, s.bytes);
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
