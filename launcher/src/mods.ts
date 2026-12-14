@@ -86,7 +86,7 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
       </div>
     </section>
     ${visePanel}
-    <div class="mod-head"><p class="setting-desc">${esc(t('Check the console for mods that failed to load.'))}</p>
-      <button class="btn sm" data-tab="Console">${esc(t('Console'))}</button></div>
+    <div class="mod-head"><p class="setting-desc">${esc(t('Check Logs for mods that failed to load.'))}</p>
+      <button class="btn sm" data-tab="Logs">${esc(t('Logs'))}</button></div>
   </div>`
 }

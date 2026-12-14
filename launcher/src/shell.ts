@@ -3,7 +3,7 @@ import { icons, pathsReady } from './controls'
 import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback'
 import { setLanguage, t } from './i18n'
 import { refreshBindings } from './pages/keybinds'
-import { logSubtitle, logsPage, runLogAction } from './pages/logs'
+import { logsPage, renderLogActions, runLogAction } from './pages/logs'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
 import { playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
 import { refreshSaveSources, runSaveAction, savesPage } from './pages/saves'
@@ -75,6 +75,7 @@ function getPageTitleHtml(): string {
   if (state.tab !== 'Play') return esc(t(state.tab))
   if (state.process?.active && state.process.kind === 'play') return tx('Playing')
   if (state.process?.active && state.process.kind === 'shaders') return esc(t('Prepare Shaders'))
+  if (state.process?.crash) return tx('The game closed unexpectedly')
   if (!state.ready) return tx('Set up VODKA')
   return esc(t('Ready to play'))
 }
@@ -82,6 +83,7 @@ function getPageTitleHtml(): string {
 function getTopbarSubtitle(): string {
   switch (state.tab) {
     case 'Play':
+      if (state.process?.crash) return ''
       return state.ready
         ? t('Changes save automatically')
         : t('Select the game folder and vodka.exe.')
@@ -94,7 +96,7 @@ function getTopbarSubtitle(): string {
     case 'Saves':
       return t('LarpCity saves')
     case 'Logs':
-      return logSubtitle()
+      return ''
   }
 }
 
@@ -545,7 +547,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await stopProcess()
       break
     case 'rail-status':
-      if (state.process?.active || state.process?.failed) selectTab('Console')
+      if (state.process?.active || state.process?.failed) selectTab('Logs')
       else selectTab('Play')
       break
     case 'open-palette':
@@ -622,6 +624,8 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       setNotice(t('Copied runtime directory path.'))
       break
     }
+    case 'copy-diagnostics':
+    case 'report-issue':
     case 'jump-latest':
     case 'copy-logs':
     case 'clear-logs':
@@ -972,6 +976,7 @@ function mountShell(): void {
               <header class="page-head">
                 <h1 class="page-title" id="topbar-title">${tx('Play')}</h1>
                 <p class="page-meta" id="topbar-meta"></p>
+                ${renderLogActions()}
               </header>
               <div class="update-banner" id="update-banner" role="region" aria-label="${tx('VODKA update')}" hidden></div>
               <div class="notice" id="notice" role="status" hidden></div>

@@ -20,7 +20,7 @@ export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'adva
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
-export type LogFilter = 'all' | 'game' | 'shaders'
+export type LogFilter = 'all' | 'game' | 'shaders' | 'launcher' | 'problems'
 export type PresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk' | 'ink'
 export type BackendPresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk'
 
@@ -146,11 +146,6 @@ export interface ProcessStatus {
 export interface LogLine {
   source: string
   text: string
-}
-
-export interface StoredLogLine extends LogLine {
-  category: 'game' | 'shaders'
-  timestamp: string
 }
 
 export interface Package {
