@@ -732,15 +732,16 @@ fn depth_now() -> (usize, usize) {
 }
 
 // Overflow workers have already passed burst_needed(). Let them compete
-// at normal priority. Limit matching the frame threads to two primaries,
-// even with a large pool or an explicit worker count. An explicit priority
-// keeps the existing fixed policy, including translator matching.
-fn active_priority(base: i32, burst: bool, adaptive: bool, boost: bool) -> i32 {
+// at normal priority. Limit matching frame-thread priority to two primaries
+// on >16T hosts so <=8C/16T CPUs do not let I/O decompression preempt
+// Host::submit, thin translators, or audio. An explicit priority keeps the
+// existing fixed policy, including translator matching.
+fn active_priority(base: i32, burst: bool, adaptive: bool, boost: bool, allow_above_normal: bool) -> i32 {
     if adaptive && boost {
-        base.max(if burst {
-            THREAD_PRIORITY_NORMAL
-        } else {
+        base.max(if !burst && allow_above_normal {
             THREAD_PRIORITY_ABOVE_NORMAL
+        } else {
+            THREAD_PRIORITY_NORMAL
         })
     } else {
         base
@@ -776,6 +777,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, leading: bool) {
         primary
     };
     let adaptive = auto && (burst || leading);
+    let allow_above_normal = crate::modules::placement::effective_frame_threads() > 16;
     let mut current = base;
     let _ = set_worker_priority(base, burst);
     let mut lanes = scheduler.lock();
@@ -808,7 +810,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, leading: bool) {
             }
         };
         drop(lanes);
-        let priority = active_priority(base, burst, adaptive, job.boost);
+        let priority = active_priority(base, burst, adaptive, job.boost, allow_above_normal);
         if priority != current && set_worker_priority(priority, burst) {
             current = priority;
         }
@@ -2221,19 +2223,21 @@ mod queue_tests {
         }
         let first = lanes.start().unwrap();
         assert!(first.boost);
-        assert_eq!(active_priority(0, false, true, first.boost), 1);
-        assert_eq!(active_priority(0, false, false, first.boost), 0);
-        assert_eq!(active_priority(2, false, false, first.boost), 2);
+        assert_eq!(active_priority(0, false, true, first.boost, true), 1);
+        assert_eq!(active_priority(0, false, true, first.boost, false), 0);
+        assert_eq!(active_priority(0, false, false, first.boost, true), 0);
+        assert_eq!(active_priority(2, false, false, first.boost, true), 2);
         let helper = lanes.start_for(true, &Condvar::new()).unwrap();
-        assert_eq!(active_priority(-1, true, true, helper.boost), 0);
-        assert_eq!(active_priority(-1, true, false, helper.boost), -1);
+        assert_eq!(active_priority(-1, true, true, helper.boost, true), 0);
+        assert_eq!(active_priority(-1, true, true, helper.boost, false), 0);
+        assert_eq!(active_priority(-1, true, false, helper.boost, true), -1);
         lanes.finish(&helper, Ok(()));
         lanes.finish(&first, Ok(()));
         let front = lanes.lanes.get_mut(&1).unwrap().reads.front_mut().unwrap();
         front.2.at -= Duration::from_millis(5);
         assert!(lanes.start().unwrap().boost);
-        assert_eq!(active_priority(-1, true, true, false), -1);
-        assert_eq!(active_priority(0, false, true, false), 0);
+        assert_eq!(active_priority(-1, true, true, false, true), -1);
+        assert_eq!(active_priority(0, false, true, false, true), 0);
     }
 
     #[test]

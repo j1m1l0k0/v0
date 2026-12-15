@@ -763,18 +763,24 @@ mod tests {
     }
 
     #[test]
-    fn critical_path_boost_defaults_to_highest_and_never_lowers_or_restores_unknown() {
-        assert_eq!(parse_boost_priority(None), THREAD_PRIORITY_HIGHEST);
-        assert_eq!(parse_boost_priority(Some("garbage")), THREAD_PRIORITY_HIGHEST);
-        assert_eq!(parse_boost_priority(Some(" Above ")), THREAD_PRIORITY_ABOVE_NORMAL);
-        assert_eq!(parse_boost_priority(Some("critical")), THREAD_PRIORITY_TIME_CRITICAL);
+    fn critical_path_boost_defaults_to_above_normal_and_never_lowers_or_restores_unknown() {
+        assert_eq!(parse_boost_priority(None), Some(THREAD_PRIORITY_ABOVE_NORMAL));
+        assert_eq!(parse_boost_priority(Some("garbage")), Some(THREAD_PRIORITY_ABOVE_NORMAL));
+        assert_eq!(parse_boost_priority(Some("0")), None);
+        assert_eq!(parse_boost_priority(Some(" off ")), None);
+        assert_eq!(parse_boost_priority(Some(" Above ")), Some(THREAD_PRIORITY_ABOVE_NORMAL));
+        assert_eq!(parse_boost_priority(Some("highest")), Some(THREAD_PRIORITY_HIGHEST));
+        assert_eq!(parse_boost_priority(Some("2")), Some(THREAD_PRIORITY_HIGHEST));
+        assert_eq!(parse_boost_priority(Some("critical")), Some(THREAD_PRIORITY_TIME_CRITICAL));
+        assert!(THREAD_PRIORITY_ABOVE_NORMAL < THREAD_PRIORITY_HIGHEST);
         assert!(THREAD_PRIORITY_HIGHEST < THREAD_PRIORITY_TIME_CRITICAL);
 
-        assert_eq!(boost_from(0, THREAD_PRIORITY_HIGHEST), Some(0));
-        assert_eq!(boost_from(-2, THREAD_PRIORITY_HIGHEST), Some(-2));
-        assert_eq!(boost_from(THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_HIGHEST), None);
+        assert_eq!(boost_from(0, THREAD_PRIORITY_ABOVE_NORMAL), Some(0));
+        assert_eq!(boost_from(-2, THREAD_PRIORITY_ABOVE_NORMAL), Some(-2));
+        assert_eq!(boost_from(THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_ABOVE_NORMAL), None);
+        assert_eq!(boost_from(THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_ABOVE_NORMAL), None);
         assert_eq!(boost_from(THREAD_PRIORITY_TIME_CRITICAL, THREAD_PRIORITY_HIGHEST), None);
-        assert_eq!(boost_from(THREAD_PRIORITY_ERROR_RETURN, THREAD_PRIORITY_HIGHEST), None);
+        assert_eq!(boost_from(THREAD_PRIORITY_ERROR_RETURN, THREAD_PRIORITY_ABOVE_NORMAL), None);
 
         // A real boost on this thread restores exactly the old priority.
         #[cfg(windows)]
@@ -3564,22 +3570,26 @@ larp_p11_at_6d:
 );
 
 /// Parses `LARP_SUBRENDER_BOOST_PRIORITY`, the priority critical-path phases
-/// (lighting parts, RT `phase=78`) run at. Default `highest` (+2): below
-/// `TIME_CRITICAL` (+15), which the XMA audio threads use and must keep a
-/// margin over on 6C/12T CPUs. `above` (+1) or `critical` (+15) on request.
-fn parse_boost_priority(val: Option<&str>) -> i32 {
+/// (lighting parts, RT `phase=78`) run at. Defaults to `above` (+1) so
+/// critical recording stays ahead of background work while staying strictly
+/// below Opus/DSP audio workers (`HIGHEST`, +2) and XMA/mixer (`TIME_CRITICAL`,
+/// +15), and without preempting `Host::submit` / `thin` on <=16T CPUs.
+/// Set `0`/`off` to disable, or `highest` (+2) / `critical` (+15) on request.
+fn parse_boost_priority(val: Option<&str>) -> Option<i32> {
     match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("above" | "above_normal" | "1") => THREAD_PRIORITY_ABOVE_NORMAL,
-        Some("critical" | "time_critical" | "15") => THREAD_PRIORITY_TIME_CRITICAL,
-        _ => THREAD_PRIORITY_HIGHEST,
+        Some("0" | "off" | "false" | "none" | "normal") => None,
+        Some("above" | "above_normal" | "1") => Some(THREAD_PRIORITY_ABOVE_NORMAL),
+        Some("highest" | "2") => Some(THREAD_PRIORITY_HIGHEST),
+        Some("critical" | "time_critical" | "15") => Some(THREAD_PRIORITY_TIME_CRITICAL),
+        _ => Some(THREAD_PRIORITY_ABOVE_NORMAL),
     }
 }
 
-fn boost_priority() -> i32 {
-    static PRIORITY: OnceLock<i32> = OnceLock::new();
+fn boost_priority() -> Option<i32> {
+    static PRIORITY: OnceLock<Option<i32>> = OnceLock::new();
     *PRIORITY.get_or_init(|| {
         let priority = parse_boost_priority(std::env::var("LARP_SUBRENDER_BOOST_PRIORITY").ok().as_deref());
-        tracing::info!("perf: critical-path subrender priority boost level={priority} (LARP_SUBRENDER_BOOST_PRIORITY)");
+        tracing::info!(?priority, "perf: critical-path subrender priority boost (LARP_SUBRENDER_BOOST_PRIORITY)");
         priority
     })
 }
@@ -3599,8 +3609,8 @@ fn boost_current_thread_priority() -> Option<i32> {
     #[cfg(windows)]
     // SAFETY: Win32 pseudo-handle for the calling thread.
     unsafe {
+        let target = boost_priority()?;
         let h = GetCurrentThread();
-        let target = boost_priority();
         let old = boost_from(GetThreadPriority(h), target)?;
         if SetThreadPriority(h, target) != 0 {
             Some(old)

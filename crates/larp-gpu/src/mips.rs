@@ -1550,9 +1550,10 @@ enum Given {
     Stopped,
 }
 
-/// Keep the three streaming stages to two workers each on a 6C/12T host.
+/// Keep the three streaming stages to two workers each on <=8C/16T hosts so
+/// texture/detile/event pools do not oversubscribe 8 physical cores.
 pub(crate) fn pool_workers(logical: usize) -> usize {
-    if logical <= 12 { 2 } else { (logical / 4).clamp(2, 4) }
+    if logical <= 16 { 2 } else { (logical / 6).clamp(3, 4) }
 }
 
 struct WorkQueue<T> {
@@ -1651,11 +1652,11 @@ mod work_queue_tests {
 
     #[test]
     fn pool_sizing_caps_small_and_large_hosts() {
-        for n in [1, 4, 8, 10, 12] {
+        for n in [1, 4, 8, 10, 12, 14, 16] {
             assert_eq!(pool_workers(n), 2);
         }
-        assert_eq!(pool_workers(14), 3);
-        assert_eq!(pool_workers(16), 4);
+        assert_eq!(pool_workers(18), 3);
+        assert_eq!(pool_workers(24), 4);
         assert_eq!(pool_workers(64), 4);
     }
 
