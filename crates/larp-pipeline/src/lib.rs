@@ -10,8 +10,17 @@
 //! a game update or a converter fix only redoes what changed.
 
 mod cache;
+mod shader_features;
+pub mod pak_format;
+pub mod vfs_writer;
 
-pub use cache::{Cache, CacheKey};
+pub use cache::{
+    Cache, CacheKey, VfsCacheStats, VfsShaderCache, VfsStore, cache_key, entry_is_valid,
+    entry_is_valid_with_override,
+};
+pub use shader_features::{
+    ShaderFeatures, compute_compiler_stamp, compute_compiler_stamp_with_override,
+};
 
 /// A deterministic transformation of one input into one output.
 pub trait Converter: Send + Sync {

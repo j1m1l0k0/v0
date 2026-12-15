@@ -46,9 +46,20 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# AmericasM's multiplayer wire protocol and reliable UDP transport
+# (AGPL-3.0-or-later), for the native client in `larp-hle`'s `americasm`
+# module. Pinned to the commit read.
+americasm-proto = { git = "https://github.com/Vonsek/AmericasM.git", rev = "9f4930c264dfd0c9e0ca9ae4ee6bf905a7b75f00" }
 # The `larp` binary's global allocator (MIT; Microsoft's mimalloc, built
 # from C++ source with the host compiler, no malloc override).
 mimalloc = { version = "0.1.52", default-features = false }
+memmap2 = "0.9"
+lz4_flex = "0.11"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+bitflags = "2"
+crossbeam-channel = "0.5"
+bytemuck = { version = "1", features = ["derive"] }
+dashmap = "6"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
