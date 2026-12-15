@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, modules, statements } from './launcher-source.mjs'
 import {
+  upscalingTabFields, titleSwitchOff,
   launchFields, dualsenseFields, advancedEngineFields, graphicsTabFields, friendlyDescriptions, allowsNative, renderDimensions, segmentedTitleControls,
   advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, autoPadLayoutControl, pathsReady,
 } from '../src/controls.ts'
@@ -178,6 +179,50 @@ test('Graphics groups the F9 size with its switch and translates both the label 
     const catalog = (await import('../src/locales/' + code + '.ts')).default
     assert.ok(catalog['Performance overlay size'], code)
     assert.ok(catalog[friendlyDescriptions.panel_scale]?.includes('F9'), code)
+  }
+})
+
+test('Frame Warp and reach show localized requirements and preserve degree choices', async () => {
+  const warp = { key: 'frame_warp', label: 'Reflex 2 Frame Warp' }
+  const reach = { key: 'frame_warp_reach', label: 'Frame Warp reach', defaultDetail: '1.9', choices: ['1.0', '1.5', '1.9', '2.5', '3.0', '4.0'] }
+  assert.equal(upscalingTabFields[upscalingTabFields.indexOf(warp.key) + 1], reach.key)
+  const names = ['renderTitleSettingRow', 'getFieldDimState', 'formatChoiceLabel']
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const values = { upscaler: 'fsr', frame_generation: '2x' }
+  const value = key => values[key] ?? 'default'
+  const state = {
+    config: { launch: {} }, isNvidiaGpu: () => true, settingValue: value, displayChoice: value,
+    isTitleModified: () => false, isBinarySwitchDef: () => false, percentageKeys: new Set(),
+    titleSwitchOff, segmentedTitleControls, friendlyDescriptions, TITLE_CASE: {}, icons: {},
+    t, esc, tx: (...args) => esc(t(...args)), renderSwitch,
+  }
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  const hint = 'Frame Warp with Frame Generation requires DLSS Frame Generation.'
+  for (const code of languages) {
+    await setLanguage(code, null)
+    values.frame_generator = 'xess'
+    const blocked = state.renderTitleSettingRow(warp)
+    assert.match(blocked, /data-title-switch="frame_warp"[^>]* disabled>/, code)
+    assert.notEqual(t(hint), hint, code)
+    assert.ok(blocked.includes(esc(t(hint))) && t(hint).includes('DLSS'), code)
+
+    values.frame_generator = 'dlss'
+    const enabled = state.renderTitleSettingRow(warp)
+    assert.doesNotMatch(enabled, /data-title-switch="frame_warp"[^>]* disabled>/, code)
+    const description = t(friendlyDescriptions.frame_warp)
+    assert.notEqual(description, friendlyDescriptions.frame_warp, code)
+    assert.ok(enabled.includes(esc(description)), code)
+    for (const term of ['RTX', 'nvngx_latewarp.dll', 'DLSS', 'FSR', 'XeSS']) assert.ok(description.includes(term), code)
+
+    values.frame_warp = 'on'
+    const row = state.renderTitleSettingRow(reach)
+    assert.ok(row.includes(esc(t(reach.label))), code)
+    const help = t(friendlyDescriptions.frame_warp_reach)
+    assert.notEqual(help, friendlyDescriptions.frame_warp_reach, code)
+    assert.ok(row.includes(esc(help)) && help.includes('NGX') && /1[.,]9°/.test(help), code)
+    assert.ok(row.includes(esc(t('Auto ({0})', '1.9'))), code)
+    for (const choice of reach.choices) assert.ok(row.includes('<option value="' + choice + '">'), code)
+    delete values.frame_warp
   }
 })
 

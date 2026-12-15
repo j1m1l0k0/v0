@@ -282,26 +282,54 @@ test('Neural Rendering is opt-in on eligible native RTX GPUs with an upscaler an
   assert.equal(app.settingValue('neural_rendering'), 'on')
 })
 
-test('Frame Warp requires Frame Generation off but a saved conflict can be cleared', () => {
-  for (const frame_generator of ['dlss', 'fsr', 'xess', 'default']) {
-    const settings = { upscaler: 'dlss', frame_generator, frame_generation: '2x' }
-    const app = launcher(nvidia, { ...settings, frame_warp: 'off' })
-    app.config = { launch: {} }
-    const blocked = app.getFieldDimState('frame_warp')
-    assert.equal(blocked.disabled, true, frame_generator)
-    assert.match(blocked.offHint, /turn off Frame Generation/i)
+test('Frame Warp works with DLSS or Auto Frame Generation on NVIDIA regardless of upscaler brand', () => {
+  for (const upscaler of ['default', 'dlss', 'fsr', 'xess']) {
+    for (const frame_generator of ['dlss', 'default']) {
+      for (const frame_generation of ['2x', '3x', '4x']) {
+        const app = launcher(nvidia, { upscaler, frame_generator, frame_generation, frame_warp: 'off' })
+        app.config = { launch: {} }
+        const dim = app.getFieldDimState('frame_warp')
+        assert.equal(dim.disabled, false, [upscaler, frame_generator, frame_generation].join(' '))
+        assert.equal(dim.offHint, undefined)
+        assert.equal(app.getFieldDimState('frame_warp_reach').disabled, true)
+        app.saveTitleSetting('frame_warp', 'on')
+        assert.deepEqual(app.batch, { frame_warp: 'on' })
+        assert.equal(app.getFieldDimState('frame_warp_reach').disabled, false)
+      }
+    }
+  }
+})
 
-    const saved = launcher(nvidia, { ...settings, frame_warp: 'on' })
+test('FSR and XeSS block Frame Warp only while generating frames and allow clearing a saved conflict', () => {
+  for (const frame_generator of ['fsr', 'xess']) {
+    const saved = launcher(nvidia, { upscaler: 'dlss', frame_generator, frame_generation: '2x', frame_warp: 'on' })
     saved.config = { launch: {} }
     assert.equal(saved.getFieldDimState('frame_warp').disabled, false, frame_generator)
+    assert.equal(saved.getFieldDimState('frame_warp_reach').disabled, true, frame_generator)
     saved.saveTitleSetting('frame_warp', titleSwitchOff.frame_warp)
     assert.deepEqual(saved.batch, { frame_warp: 'off' })
-    assert.equal(saved.getFieldDimState('frame_warp').disabled, true, frame_generator)
+    const blocked = saved.getFieldDimState('frame_warp')
+    assert.equal(blocked.disabled, true, frame_generator)
+    assert.equal(blocked.offHint, 'Frame Warp with Frame Generation requires DLSS Frame Generation.')
 
     for (const off of ['off', 'default']) {
-      app.saveTitleSetting('frame_generation', off)
-      assert.equal(app.getFieldDimState('frame_warp').disabled, false, frame_generator)
+      saved.saveTitleSetting('frame_generation', off)
+      assert.equal(saved.getFieldDimState('frame_warp').disabled, false, frame_generator)
     }
+  }
+})
+
+test('Frame Warp reports GPU and upscaler requirements before generator conflicts', () => {
+  for (const [gpu, upscaler, hint] of [
+    [amd, 'fsr', friendlyDescriptions.frame_warp],
+    [intel, 'off', friendlyDescriptions.frame_warp],
+    [nvidia, 'off', 'Choose DLSS, FSR or XeSS to adjust this.'],
+  ]) {
+    const app = launcher(gpu, { upscaler, frame_generator: 'fsr', frame_generation: '2x' })
+    app.config = { launch: {} }
+    const dim = app.getFieldDimState('frame_warp')
+    assert.equal(dim.disabled, true)
+    assert.equal(dim.offHint, hint)
   }
 })
 
@@ -311,12 +339,16 @@ test('Frame Warp is an NVIDIA switch that can always be turned off', () => {
     for (const upscaler of ['default', 'dlss', 'fsr', 'xess', 'off']) {
       const app = launcher(gpu, { upscaler })
       app.config = { launch: {} }
-      assert.equal(app.getFieldDimState('frame_warp').disabled, gpu !== nvidia || upscaler === 'off')
+      const unavailable = gpu !== nvidia || upscaler === 'off'
+      assert.equal(app.getFieldDimState('frame_warp').disabled, unavailable)
+      assert.equal(app.getFieldDimState('frame_warp_reach').disabled, true)
       app.saveTitleSetting('frame_warp', 'on')
       assert.deepEqual(app.batch, { frame_warp: 'on' })
       assert.equal(app.getFieldDimState('frame_warp').disabled, false)
+      assert.equal(app.getFieldDimState('frame_warp_reach').disabled, unavailable)
       app.saveTitleSetting('frame_warp', titleSwitchOff.frame_warp)
       assert.deepEqual(app.batch, { frame_warp: 'off' })
+      assert.equal(app.getFieldDimState('frame_warp_reach').disabled, true)
     }
   }
 })

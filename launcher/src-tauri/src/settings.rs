@@ -27,9 +27,8 @@ pub struct Definition {
     launch_only: bool,
 }
 
-// Frame Warp is hidden in F10 but editable in the launcher.
 fn launcher_settings() -> impl Iterator<Item = &'static title::Setting> {
-    SETTINGS.iter().filter(|def| !def.ini_only() || def.target == title::Target::FrameWarp)
+    SETTINGS.iter().filter(|def| !def.ini_only())
 }
 
 pub fn definitions() -> Vec<Definition> {
