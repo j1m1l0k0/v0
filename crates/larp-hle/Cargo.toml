@@ -16,6 +16,9 @@ larp-formats.workspace = true
 larp-game.workspace = true
 larp-deflate.workspace = true
 larp-opus.workspace = true
+# AmericasM's multiplayer wire protocol and reliable UDP transport
+# (`americasm.rs`): the native client, no .asi or injected DLL.
+americasm-proto.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
 blake3.workspace = true
@@ -37,6 +40,7 @@ windows-sys = { workspace = true, features = [
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_Media",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_Debug",

@@ -29,6 +29,11 @@ pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
 /// F7 switches the `first_person` option even when the menu is closed.
 pub const FIRST_PERSON: u32 = 0x200;
+/// The AmericasM data screen (F11). Above the back sources, which take
+/// `PAD_BACK` through `SCRIPT_BACK`.
+pub const MULTIPLAYER: u32 = 0x1_0000;
+/// The AmericasM session: connect or disconnect (F12).
+pub const MP_TOGGLE: u32 = 0x2_0000;
 /// Keep each host slot and the selected HID input distinct from Escape
 /// until we compute navigation edges. Only the closing sources get a hold.
 pub(crate) const PAD_BACK: u32 = 0x400;
@@ -160,6 +165,12 @@ pub(super) struct Menu {
     swallow: Option<CloseHold>,
     /// A line for the next panel (status / feedback note).
     note: Option<String>,
+    /// The F11 AmericasM screen is open.
+    multiplayer: bool,
+    /// Polls since it was last redrawn (the session changes underneath).
+    multiplayer_refresh: u32,
+    /// The server the F11 list's cursor is on.
+    multiplayer_cursor: usize,
 }
 
 /// The options of settings page `page`, by index into the state's: not one given
@@ -249,6 +260,8 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     // F10 is reserved even while waiting for Enter/A to go up or capturing
     // a new binding. Neither a stuck key nor a simultaneous click can trap it.
     if pressed & TOGGLE != 0 {
+        // One screen at a time: the F11 data screen makes way for the menu.
+        s.menu.multiplayer = false;
         if s.menu.open {
             close_with(s, TOGGLE);
         } else {
@@ -319,6 +332,61 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             show(s);
         }
+    }
+    // The AmericasM screen and session keys: F12 connects or disconnects,
+    // F11 shows the screen, which then owns the input until it closes.
+    if pressed & MP_TOGGLE != 0 {
+        crate::americasm::toggle();
+        if s.menu.multiplayer {
+            show_multiplayer(s.menu.multiplayer_cursor);
+        }
+        return true;
+    }
+    if pressed & MULTIPLAYER != 0 {
+        if s.menu.open {
+            close(s);
+        }
+        s.menu.multiplayer = !s.menu.multiplayer;
+        if s.menu.multiplayer {
+            if crate::americasm::snapshot().servers.is_empty() {
+                crate::americasm::refresh_servers();
+            }
+            show_multiplayer(s.menu.multiplayer_cursor);
+        } else {
+            overlay::hide();
+        }
+        return true;
+    }
+    if s.menu.multiplayer {
+        if pressed & BACK != 0 {
+            s.menu.multiplayer = false;
+            overlay::hide();
+        } else {
+            let servers = crate::americasm::snapshot().servers;
+            if !servers.is_empty() {
+                if pressed & UP != 0 {
+                    s.menu.multiplayer_cursor =
+                        (s.menu.multiplayer_cursor + servers.len() - 1) % servers.len();
+                }
+                if pressed & DOWN != 0 {
+                    s.menu.multiplayer_cursor = (s.menu.multiplayer_cursor + 1) % servers.len();
+                }
+                if pressed & CONFIRM != 0
+                    && let Some(entry) = servers.get(s.menu.multiplayer_cursor)
+                {
+                    crate::americasm::connect_to(&entry.endpoint);
+                }
+            }
+            if pressed & NEXT_PAGE != 0 {
+                crate::americasm::refresh_servers();
+            }
+            // Redrawn a few times a second while the session's numbers change.
+            s.menu.multiplayer_refresh = (s.menu.multiplayer_refresh + 1) % 15;
+            if s.menu.multiplayer_refresh == 0 {
+                show_multiplayer(s.menu.multiplayer_cursor);
+            }
+        }
+        return true;
     }
     if !s.menu.open {
         if let Some(hold) = &mut s.menu.swallow {
@@ -947,6 +1015,117 @@ fn show_controls(s: &State) {
 }
 
 /// The panel for the menu as it stands, shown from the next present.
+/// Servers the F11 screen lists at once; the list scrolls past them.
+const MP_SERVERS: usize = 8;
+
+/// The F11 AmericasM screen: the session's state and numbers, the
+/// masterlist's servers with the cursor, the last chat lines, and the keys
+/// it answers.
+fn show_multiplayer(cursor: usize) {
+    let snap = crate::americasm::snapshot();
+    let cursor = cursor.min(snap.servers.len().saturating_sub(1));
+    let line = |text: String, tone| Row {
+        band: Band::Plain,
+        spans: vec![span(LABEL_AT, text, tone)],
+    };
+    let or_dash = |text: &str| {
+        if text.is_empty() {
+            "-".to_owned()
+        } else {
+            text.to_owned()
+        }
+    };
+    let mut rows = vec![
+        row(Band::Title, vec![span(1, "AmericasM", Tone::Heading)]),
+        line(format!("Server: {}", or_dash(&snap.server)), Tone::Text),
+        line(format!("Nickname: {}", or_dash(&snap.nick)), Tone::Text),
+        line(format!("Identity: {}", or_dash(&snap.identity)), Tone::Text),
+        line(format!("Status: {}", or_dash(&snap.line)), Tone::Value),
+        line(
+            format!(
+                "Latency: {} ms   Players: {}/{}   World events: {}",
+                snap.rtt_ms, snap.players, snap.max_players, snap.world
+            ),
+            Tone::Text,
+        ),
+        row(Band::Rule, Vec::new()),
+        row(
+            Band::Plain,
+            vec![span(
+                LABEL_AT,
+                format!(
+                    "Servers (americasm.tech){}",
+                    if snap.fetching { "  fetching..." } else { "" }
+                ),
+                Tone::Heading,
+            )],
+        ),
+    ];
+    if snap.servers.is_empty() {
+        rows.push(line("Tab fetches the list.".to_owned(), Tone::Dim));
+    } else {
+        let top = if cursor >= MP_SERVERS { cursor + 1 - MP_SERVERS } else { 0 };
+        for (i, entry) in snap.servers.iter().enumerate().skip(top).take(MP_SERVERS) {
+            let chosen = i == cursor;
+            let name: String = entry.name.chars().take(30).collect();
+            rows.push(Row {
+                band: if chosen { Band::Selected } else { Band::Plain },
+                spans: vec![
+                    span(
+                        LABEL_AT,
+                        format!("{} {name:<30}", if chosen { ">" } else { " " }),
+                        if chosen { Tone::Heading } else { Tone::Text },
+                    ),
+                    span(
+                        VALUE_AT,
+                        format!("{:<21} {:>3}/{:<3}", entry.endpoint, entry.players, entry.max_players),
+                        Tone::Dim,
+                    ),
+                ],
+            });
+        }
+    }
+    rows.push(row(Band::Rule, Vec::new()));
+    rows.push(row(
+        Band::Plain,
+        vec![span(LABEL_AT, "Players online", Tone::Heading)],
+    ));
+    if snap.online.is_empty() {
+        rows.push(line("Waiting for the others' positions.".to_owned(), Tone::Dim));
+    } else {
+        for (i, mark) in snap.online.iter().take(4).enumerate() {
+            let dot = if i < 9 {
+                char::from(b'1' + i as u8)
+            } else {
+                'o'
+            };
+            rows.push(line(
+                format!("{dot} {}  ({:.0}, {:.0})", mark.name, mark.x, mark.z),
+                Tone::Text,
+            ));
+        }
+        for text in crate::americasm::radar_lines(&snap.online, 56, 6) {
+            rows.push(line(text, Tone::Value));
+        }
+        rows.push(line("Map: X right, Z up".to_owned(), Tone::Dim));
+    }
+    rows.push(row(Band::Rule, Vec::new()));
+    rows.push(row(Band::Plain, vec![span(LABEL_AT, "Chat", Tone::Heading)]));
+    if snap.chat.is_empty() {
+        rows.push(line("Nothing yet.".to_owned(), Tone::Dim));
+    } else {
+        for text in snap.chat {
+            rows.push(line(text, Tone::Text));
+        }
+    }
+    rows.push(row(Band::Rule, Vec::new()));
+    rows.push(line(
+        "F11 close   Enter connect   Tab refresh   F12 connect/disconnect".to_owned(),
+        Tone::Dim,
+    ));
+    overlay::show(Panel { columns: COLUMNS, rows });
+}
+
 fn show(s: &mut State) {
     let page = s.menu.page;
     let mut previous = s.menu.slider.take();

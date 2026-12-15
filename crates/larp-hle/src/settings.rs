@@ -34,8 +34,8 @@ use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Tar
 
 pub(crate) use menu::{BACK_PADS, BackPads, PAD_BACK, SCRIPT_BACK, input_with_pad_ids};
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
-    input_with_keys,
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, MP_TOGGLE, MULTIPLAYER, NEXT_PAGE, PREV_PAGE, RIGHT,
+    TOGGLE, UP, input, input_with_keys,
 };
 
 /// An option's value: one of its choices, or `None`, the title's own (the
@@ -452,6 +452,15 @@ pub fn prepare_screen_effects(path: &Path) {
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
 pub fn load(path: PathBuf) {
+    // The native AmericasM multiplayer client (its own thread, no .asi or
+    // injected DLL), when its variables ask for it: the app crate is not
+    // ours here, so this startup point starts it from the data directory.
+    // Not in unit tests, which load settings files of their own.
+    if !cfg!(test)
+        && let Ok(config) = larp_core::Config::load()
+    {
+        crate::americasm::start(&config.data_dir);
+    }
     let text = match read_settings(&path) {
         Ok(Some(text)) => text,
         Ok(None) => {
