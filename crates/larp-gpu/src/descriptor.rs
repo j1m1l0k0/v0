@@ -1342,10 +1342,11 @@ fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, observed: u64) {
     }
 }
 
-/// Spin iterations before parking in `WaitOnAddress` under burst descriptor
-/// write contention (`larpcity/larp#1419`): avoids 1 ms Windows thread parks
-/// when a writer holds a stripe for a few cache misses.
-const READ_RECORD_SPINS: u32 = 2048;
+/// Spin iterations before yielding or parking in `WaitOnAddress` under burst
+/// descriptor write contention: keeps fast cache-miss retries without burning
+/// SMT sibling cores on <=16T CPUs when a writer is preempted.
+const READ_RECORD_YIELD: u32 = 64;
+const READ_RECORD_SPINS: u32 = 128;
 
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
@@ -1387,7 +1388,11 @@ fn read_striped<const N: usize>(handle: u64, mut read: impl FnMut() -> [u32; N])
         {
             again = true;
         }
-        std::hint::spin_loop();
+        if spins == READ_RECORD_YIELD {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
     }
 }
 
@@ -2212,11 +2217,12 @@ mod placed_view_tests {
     }
 
     #[test]
-    fn read_record_spin_budget_is_2048_and_concurrent_reads_never_tear() {
+    fn read_record_spin_budget_yields_and_concurrent_reads_never_tear() {
         use std::sync::Barrier;
         use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-        assert_eq!(READ_RECORD_SPINS, 2048);
+        assert_eq!(READ_RECORD_SPINS, 128);
+        assert_eq!(READ_RECORD_YIELD, 64);
         let slot = [VIEW_TAG, 1, 1, 1, 1, 1, 1, 1].map(AtomicU32::new);
         let handle = slot.as_ptr() as u64;
         let overlap = Barrier::new(2);

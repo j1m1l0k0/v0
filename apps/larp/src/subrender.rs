@@ -3709,7 +3709,7 @@ fn split_part_bits(kind: ExecKind) -> (u32, u32) {
 
 /// Replaces `0x43c430f: call 0x43c4370` in the subrender worker loop so the
 /// critical-path lighting phase (`Part A1/A2/B`) and RT BVH phase (`phase=78`)
-/// run at the boost priority (`THREAD_PRIORITY_HIGHEST` by default), track
+/// run at the boost priority (`THREAD_PRIORITY_ABOVE_NORMAL` by default), track
 /// split roles / profiling cleanly, release each split part's in-flight bit
 /// after its last signal, and feed the live dynamic EMA LPT table.
 extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> u64 {
