@@ -70,9 +70,100 @@ fn blend_rain(prev: f32, next_idx: i32, next: f32, interp: f32) -> f32 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MappedRegion {
+    base: usize,
+    end: usize,
+    writable: bool,
+}
+
+impl MappedRegion {
+    const EMPTY: Self = Self {
+        base: 0,
+        end: 0,
+        writable: false,
+    };
+}
+
+/// Small cache of committed Win32 virtual-memory regions verified via
+/// `VirtualQuery`. Avoids calling `VirtualQuery` on every weather tick (which
+/// contends on the process-wide Windows VAD lock with GPU page-watch/pager
+/// `VirtualProtect`/`VirtualAlloc` calls and stalls the update thread).
+/// Invalidated whenever the title's weather table or atmosphere manager root
+/// pointer changes or becomes null.
+struct MappedCache {
+    entries: [MappedRegion; 16],
+    len: usize,
+    next: usize,
+    #[cfg(test)]
+    probes: usize,
+}
+
+impl MappedCache {
+    const fn new() -> Self {
+        Self {
+            entries: [MappedRegion::EMPTY; 16],
+            len: 0,
+            next: 0,
+            #[cfg(test)]
+            probes: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.next = 0;
+    }
+
+    fn record(&mut self, region: MappedRegion) {
+        for slot in &mut self.entries[..self.len] {
+            if slot.base == region.base && slot.end == region.end {
+                slot.writable |= region.writable;
+                return;
+            }
+        }
+        if self.len < self.entries.len() {
+            self.entries[self.len] = region;
+            self.len += 1;
+        } else {
+            self.entries[self.next] = region;
+            self.next = (self.next + 1) % self.entries.len();
+        }
+    }
+
+    fn check(&mut self, addr: usize, len: usize, write: bool) -> bool {
+        let Some(end) = addr.checked_add(len) else {
+            return false;
+        };
+        if addr < 0x10000 || len == 0 {
+            return false;
+        }
+        for entry in &self.entries[..self.len] {
+            if entry.base <= addr && end <= entry.end && (!write || entry.writable) {
+                return true;
+            }
+        }
+        #[cfg(test)]
+        {
+            self.probes += 1;
+        }
+        let Some(region) = query_mapped_region(addr, len, write) else {
+            return false;
+        };
+        self.record(region);
+        true
+    }
+}
+
+impl Default for MappedCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // Check dynamic title pointers before forming references. The weather thread
 // owns the lifetime of the active table and its records throughout this hook.
-fn mapped(addr: usize, len: usize, write: bool) -> bool {
+fn query_mapped_region(addr: usize, len: usize, write: bool) -> Option<MappedRegion> {
     #[repr(C)]
     struct MemoryBasicInformation {
         base_address: usize,
@@ -97,28 +188,35 @@ fn mapped(addr: usize, len: usize, write: bool) -> bool {
     const PAGE_GUARD: u32 = 0x100;
     const READ: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
     const WRITE: u32 = 0x04 | 0x08 | 0x40 | 0x80;
-    let Some(end) = addr.checked_add(len) else {
-        return false;
-    };
+    let end = addr.checked_add(len)?;
     if addr < 0x10000 || len == 0 {
-        return false;
+        return None;
     }
     let mut info = std::mem::MaybeUninit::<MemoryBasicInformation>::uninit();
     let size = size_of::<MemoryBasicInformation>();
     // SAFETY: VirtualQuery only probes the address. The output has the Win64 layout.
     if unsafe { VirtualQuery(addr as *const _, info.as_mut_ptr(), size) } != size {
-        return false;
+        return None;
     }
     // SAFETY: the complete structure was returned.
     let info = unsafe { info.assume_init() };
-    info.state == MEM_COMMIT
+    let limit = info.base_address.checked_add(info.region_size)?;
+    let writable = info.protect & WRITE != 0;
+    let readable = info.protect & READ != 0;
+    (info.state == MEM_COMMIT
         && info.protect & PAGE_GUARD == 0
-        && info.protect & (if write { WRITE } else { READ }) != 0
+        && if write { writable } else { readable }
         && info.base_address <= addr
-        && info
-            .base_address
-            .checked_add(info.region_size)
-            .is_some_and(|limit| end <= limit)
+        && end <= limit)
+        .then_some(MappedRegion {
+            base: info.base_address,
+            end: limit,
+            writable,
+        })
+}
+
+fn mapped(addr: usize, len: usize, write: bool) -> bool {
+    query_mapped_region(addr, len, write).is_some()
 }
 
 /// Read an aligned word from a live, checked title range.
@@ -141,16 +239,22 @@ unsafe fn byte(addr: usize) -> u8 {
     unsafe { (addr as *const u8).read_volatile() }
 }
 
-fn preset_rain(preset: usize) -> Option<f32> {
+fn preset_rain_with(preset: usize, cache: &mut MappedCache) -> Option<f32> {
     if preset == 0 {
         return Some(0.0);
     }
-    if !preset.is_multiple_of(4) || !mapped(preset, PRESET_RAIN + 4, false) {
+    if !preset.is_multiple_of(4) || !cache.check(preset, PRESET_RAIN + 4, false) {
         return None;
     }
     // SAFETY: the weather update holds this preset live, checked through the rain field.
     let value = f32::from_bits(unsafe { word(preset + PRESET_RAIN) });
     value.is_finite().then(|| value.max(0.0))
+}
+
+#[cfg(test)]
+fn preset_rain(preset: usize) -> Option<f32> {
+    let mut cache = MappedCache::new();
+    preset_rain_with(preset, &mut cache)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,21 +272,27 @@ struct Patch {
 }
 
 impl Types {
-    fn checked(table: usize, count: u32) -> Option<Self> {
+    fn checked_with(table: usize, count: u32, cache: &mut MappedCache) -> Option<Self> {
         let count = count as usize;
         if count <= FIRST_CYCLE_TYPE || count > MAX_TYPES as usize {
             return None;
         }
         (table.is_multiple_of(align_of::<AtomicUsize>())
-            && mapped(table, count * TYPE_STRIDE, true))
+            && cache.check(table, count * TYPE_STRIDE, true))
         .then_some(Self { table, count })
+    }
+
+    #[cfg(test)]
+    fn checked(table: usize, count: u32) -> Option<Self> {
+        let mut cache = MappedCache::new();
+        Self::checked_with(table, count, &mut cache)
     }
 
     fn record(&self, index: usize) -> Option<usize> {
         (index < self.count).then(|| self.table + index * TYPE_STRIDE)
     }
 
-    fn kind(&self, index: usize) -> Option<u32> {
+    fn kind(&self, index: usize, cache: &mut MappedCache) -> Option<u32> {
         let record = self.record(index)?;
         // SAFETY: checked, aligned record within the current table.
         let named = unsafe { pointer(record + TYPE_KIND) };
@@ -193,7 +303,7 @@ impl Types {
                 0
             });
         }
-        if !named.is_multiple_of(4) || !mapped(named, 4, false) {
+        if !named.is_multiple_of(4) || !cache.check(named, 4, false) {
             return None;
         }
         // SAFETY: the kind's name hash is live and readable.
@@ -212,10 +322,15 @@ impl Types {
 
     // Compute both changes before writing either. If the weather table is
     // partially constructed, retry on the next tick without a partial patch.
-    fn sample(&self, index: usize, old: &[Option<Patch>; 2]) -> Option<(f32, Option<Patch>)> {
+    fn sample(
+        &self,
+        index: usize,
+        old: &[Option<Patch>; 2],
+        cache: &mut MappedCache,
+    ) -> Option<(f32, Option<Patch>)> {
         let current = self.preset(index)?;
-        let kind = self.kind(index)?;
-        let rain = preset_rain(current)?;
+        let kind = self.kind(index, cache)?;
+        let rain = preset_rain_with(current, cache)?;
         let Some(base) = rainy_base(kind) else {
             return Some((rain, None));
         };
@@ -231,9 +346,9 @@ impl Types {
         let amount = if replacement == current {
             rain
         } else {
-            preset_rain(replacement)?
+            preset_rain_with(replacement, cache)?
         };
-        if amount <= 0.0 || (ours.is_some() && preset_rain(original)? > 0.0) {
+        if amount <= 0.0 || (ours.is_some() && preset_rain_with(original, cache)? > 0.0) {
             return None;
         }
         Some((
@@ -247,12 +362,17 @@ impl Types {
         ))
     }
 
-    fn plan(&self, blend: Blend, old: &[Option<Patch>; 2]) -> Option<Plan> {
-        let (prev, a) = self.sample(usize::try_from(blend.prev).ok()?, old)?;
+    fn plan(
+        &self,
+        blend: Blend,
+        old: &[Option<Patch>; 2],
+        cache: &mut MappedCache,
+    ) -> Option<Plan> {
+        let (prev, a) = self.sample(usize::try_from(blend.prev).ok()?, old, cache)?;
         let (next, b) = if blend.next == -1 || blend.next == blend.prev {
             (prev, None)
         } else {
-            self.sample(usize::try_from(blend.next).ok()?, old)?
+            self.sample(usize::try_from(blend.next).ok()?, old, cache)?
         };
         let amount = blend_rain(prev, blend.next, next, sanitize_interp(blend.interp));
         if amount <= 0.0 {
@@ -261,7 +381,7 @@ impl Types {
         let patches = [a, b];
         if patches != *old && patches.iter().any(Option::is_some) {
             for base in RAINY_BASE_TYPES {
-                if preset_rain(self.preset(base)?)? <= 0.0 {
+                if preset_rain_with(self.preset(base)?, cache)? <= 0.0 {
                     return None;
                 }
             }
@@ -272,13 +392,13 @@ impl Types {
         })
     }
 
-    fn restore(&self, patch: Patch) {
+    fn restore(&self, patch: Patch, cache: &mut MappedCache) {
         // A load can rebuild a table in place. Never replace a different kind,
         // a new game-owned preset or a pointer whose old allocation is gone.
-        if self.kind(patch.index) == Some(patch.kind)
+        if self.kind(patch.index, cache) == Some(patch.kind)
             && let Some(slot) = self.slot(patch.index)
             && slot.load(Ordering::Relaxed) == patch.replacement
-            && preset_rain(patch.original).is_some()
+            && preset_rain_with(patch.original, cache).is_some()
         {
             let _ = slot.compare_exchange(
                 patch.replacement,
@@ -310,6 +430,9 @@ struct State {
     fx: Option<(u32, u32)>,
     // Last logged engagement state: Some((prev, next, patched_count)) when active, None when idle.
     logged_active: Option<(i32, i32, u8)>,
+    // Root pointers (`WEATHER_TYPES_PTR`, `atmos_preset_mgr_ptr`) for `mapped_cache` invalidation.
+    last_roots: (usize, usize),
+    mapped_cache: MappedCache,
 }
 
 impl State {
@@ -332,14 +455,14 @@ impl State {
             self.patches = [None; 2];
         }
         self.table = Some(types);
-        let plan = blend.and_then(|b| types.plan(b, &self.patches));
+        let plan = blend.and_then(|b| types.plan(b, &self.patches, &mut self.mapped_cache));
         let wanted = plan.as_ref().map_or([None; 2], |p| p.patches);
         let mut kept_unresolved = [None; 2];
         let mut unresolved_n = 0usize;
         for &patch in self.patches.iter().flatten() {
             if !wanted.contains(&Some(patch)) {
                 if patch.index < types.count {
-                    types.restore(patch);
+                    types.restore(patch, &mut self.mapped_cache);
                 } else if unresolved_n < kept_unresolved.len() {
                     kept_unresolved[unresolved_n] = Some(patch);
                     unresolved_n += 1;
@@ -354,7 +477,7 @@ impl State {
             // every slot we touched.
             for &patch in self.patches.iter().flatten() {
                 if wanted.contains(&Some(patch)) && patch.index < types.count {
-                    types.restore(patch);
+                    types.restore(patch, &mut self.mapped_cache);
                 }
             }
             self.patches = kept_unresolved;
@@ -383,7 +506,7 @@ impl State {
                 // Roll back only slots we acquired or already owned. A game
                 // write that won this comparison must be left alone.
                 for &p in wanted[..i].iter().chain(&self.patches).flatten() {
-                    types.restore(p);
+                    types.restore(p, &mut self.mapped_cache);
                 }
                 self.patches = [None; 2];
                 self.release_fx(fx);
@@ -431,6 +554,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     patches: [None; 2],
     fx: None,
     logged_active: None,
+    last_roots: (0, 0),
+    mapped_cache: MappedCache::new(),
 });
 static ORIG_UPDATE_DYNAMIC: AtomicUsize = AtomicUsize::new(0);
 
@@ -474,7 +599,7 @@ impl Site {
     /// Free-roam weather locks (`force_type_idx`, `override_type_idx`, `over_type_idx`,
     /// `freeze_weather`) are intentionally allowed so player/trainer weather selection
     /// still receives working rain presets and falling drops.
-    fn mission_or_cutscene(&self) -> bool {
+    fn mission_or_cutscene_with(&self, cache: &mut MappedCache) -> bool {
         let g = &self.globals;
         // SAFETY: valid_image checked each fixed global before installation.
         unsafe {
@@ -482,8 +607,15 @@ impl Site {
                 return true;
             }
             let mgr = pointer(self.base + g.atmos_preset_mgr_ptr);
-            mgr != 0 && (!mgr.is_multiple_of(4) || !mapped(mgr, 8, false) || word(mgr + 4) != 0)
+            mgr != 0
+                && (!mgr.is_multiple_of(4) || !cache.check(mgr, 8, false) || word(mgr + 4) != 0)
         }
+    }
+
+    #[cfg(test)]
+    fn mission_or_cutscene(&self) -> bool {
+        let mut cache = MappedCache::new();
+        self.mission_or_cutscene_with(&mut cache)
     }
 
     /// Resolve the active weather blend, honoring forced/overridden weather indices
@@ -532,11 +664,18 @@ pub(crate) unsafe fn tick() {
     // at install. Only this tick holds references into the live weather table.
     unsafe {
         let base = site.base;
-        let types = Types::checked(
-            pointer(base + WEATHER_TYPES_PTR),
+        let raw_table = pointer(base + WEATHER_TYPES_PTR);
+        let raw_mgr = pointer(base + site.globals.atmos_preset_mgr_ptr);
+        if raw_table == 0 || (raw_table, raw_mgr) != state.last_roots {
+            state.mapped_cache.clear();
+            state.last_roots = (raw_table, raw_mgr);
+        }
+        let types = Types::checked_with(
+            raw_table,
             word(base + WEATHER_TYPE_COUNT),
+            &mut state.mapped_cache,
         );
-        let mission = site.mission_or_cutscene();
+        let mission = site.mission_or_cutscene_with(&mut state.mapped_cache);
         let blend = (enabled && !mission).then(|| site.active_blend());
         let fx = AtomicU32::from_ptr((base + RAIN_FX_OVERRIDE) as *mut u32);
         state.update(types, blend, fx);
@@ -1001,5 +1140,46 @@ mod tests {
         );
         assert_eq!(types.preset(17), orig_17);
         assert_eq!(types.preset(18), orig_18);
+    }
+
+    #[test]
+    fn mapped_cache_reuses_verified_regions_without_repeat_probes() {
+        let world = World::new();
+        let types = world.init();
+        let mut state = State::default();
+
+        // First wet tick probes the regions once.
+        state.update(Some(types), Some(WET), &world.fx);
+        let probes_after_first = state.mapped_cache.probes;
+        assert!(probes_after_first >= 1);
+
+        // Repeated steady-state ticks (wet and dry) incur zero additional VirtualQuery probes.
+        for _ in 0..10 {
+            state.update(Some(types), Some(WET), &world.fx);
+            state.update(Some(types), Some(DRY), &world.fx);
+        }
+        assert_eq!(state.mapped_cache.probes, probes_after_first);
+
+        // Read-only cached region must not satisfy a write=true request without probing.
+        let mut cache = MappedCache::new();
+        cache.record(MappedRegion {
+            base: types.table,
+            end: types.table + 0x1000,
+            writable: false,
+        });
+        assert!(cache.check(types.table, 8, false));
+        assert_eq!(cache.probes, 0);
+        assert!(cache.check(types.table, 8, true));
+        assert_eq!(cache.probes, 1);
+
+        // Invalid/unmapped addresses are never cached.
+        assert!(!cache.check(0, 4, false));
+        assert!(!cache.check(usize::MAX - 3, 4, false));
+
+        // Clearing forces a fresh probe.
+        let before_clear = cache.probes;
+        cache.clear();
+        assert!(cache.check(types.table, 8, true));
+        assert_eq!(cache.probes, before_clear + 1);
     }
 }
