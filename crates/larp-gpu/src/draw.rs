@@ -8528,7 +8528,9 @@ impl State {
                 inc_promoted_table_srv(if is_raw_srv { 2 } else { 4 });
                 return Some((q.index, bias));
             }
-            if !adapt(actual) && !(is_raw_uav && actual == (crate::descriptor::host::UAV_SHAPE | 10)) {
+            let raw_reinterpreted = (is_raw_uav && actual == (crate::descriptor::host::UAV_SHAPE | 10))
+                || (is_raw_srv && actual == 10);
+            if !adapt(actual) && !raw_reinterpreted {
                 inc_promoted_table_srv(8);
                 note_shape_mismatch(uav, base_shape, actual);
                 let slot = self.null_view_of_shape(heap_key, host, encoded_shape, kind)?;
@@ -8538,6 +8540,7 @@ impl State {
 
         // Fast path 3: `stage::take` + `readable` (first use of this view on this list).
         let mut already_readable = false;
+        let mut raw_reinterpreted_srv = false;
         let fallback_view = if staged_here {
             match stage::take(&r, &self.live) {
                 stage::Got::Staged(taken) => {
@@ -8569,13 +8572,25 @@ impl State {
                         inc_promoted_table_srv(if is_raw_srv { 2 } else { 5 });
                         return Some((index, bias));
                     }
-                    // Xbox raw buffer stores/atomics execute natively on typed buffer UAVs
-                    // (e.g. `R32_UINT`, shape `UAV_SHAPE | 10`). Re-create a cached raw UAV
-                    // (`R32_TYPELESS | FLAG_RAW`, `UAV_SHAPE | 11`) over the same shadow copy.
+                    // Xbox raw buffer loads, stores and atomics execute natively on typed
+                    // buffers (e.g. `R32_UINT`, shape `10` / `UAV_SHAPE | 10`). Re-create
+                    // a cached raw view (`R32_TYPELESS | FLAG_RAW`, shape `11` /
+                    // `UAV_SHAPE | 11`) over the same shadow copy.
                     if is_raw_uav && actual == (crate::descriptor::host::UAV_SHAPE | 10) {
+                        *steady_out = false;
                         already_readable = true;
                         Some(taken.view().clone())
+                    } else if is_raw_srv && actual == 10 {
+                        if !view_steady {
+                            *steady_out = false;
+                        }
+                        already_readable = true;
+                        raw_reinterpreted_srv = true;
+                        Some(taken.view().clone())
                     } else if adapt(actual) {
+                        if !view_steady {
+                            *steady_out = false;
+                        }
                         already_readable = true;
                         array_view(taken.view(), base_shape)
                     } else {
@@ -8624,14 +8639,14 @@ impl State {
         if is_raw_srv {
             if !self.upload_blocks.is_empty()
                 && let Some((address, len)) = crate::descriptor::host::buffer_range(&view)
-                && len > 0
+                && len >= 4
                 && address.is_multiple_of(4)
                 && self.in_upload_block(address)
                 && let Some((buf, offset, block_left)) = self.upload_view_resource(list, address)
             {
                 let bias = (offset & 15) as u32;
                 let avail = u64::from(len).min(block_left);
-                if offset >= u64::from(bias) && avail > 0 {
+                if offset >= u64::from(bias) && avail >= 4 {
                     let slot = self.single(heap_key, host)?;
                     host.raw_at(slot, &buf, offset - u64::from(bias), avail + u64::from(bias));
                     self.table_srv_slot_cache.insert(slot_key, PromotedTableSlot::buffer(slot, bias));
@@ -8640,12 +8655,14 @@ impl State {
                 }
             }
             if let Some((shadow, address, len)) = crate::descriptor::host::try_buffer_copy(&view).ok()?
-                && len > 0
+                && len >= 4
                 && address.is_multiple_of(4)
                 && !crate::shadow::in_null_page(address)
             {
                 let refresh_len = len.min(shadow.left(address));
-                if refresh_len > 0 {
+                if refresh_len >= 4 {
+                    // Always hold/refresh the shadow resolved here (even when `already_readable`
+                    // was set for a staged view) in case a concurrent remap switched copies.
                     if shadow.only_held() {
                         shadow.owned_use(list, address, refresh_len, Ask::sized(Who::TableSrv, refresh_len));
                     } else {
@@ -8666,6 +8683,12 @@ impl State {
                         return Some((slot, bias));
                     }
                 }
+            }
+            if raw_reinterpreted_srv {
+                inc_promoted_table_srv(8);
+                note_shape_mismatch(uav, base_shape, 10);
+                let slot = self.null_view_of_shape(heap_key, host, encoded_shape, kind)?;
+                return Some((slot, 0));
             }
         }
         let slot = self.single(heap_key, host)?;

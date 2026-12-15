@@ -334,10 +334,32 @@ impl State {
         self.table = Some(types);
         let plan = blend.and_then(|b| types.plan(b, &self.patches));
         let wanted = plan.as_ref().map_or([None; 2], |p| p.patches);
+        let mut kept_unresolved = [None; 2];
+        let mut unresolved_n = 0usize;
         for &patch in self.patches.iter().flatten() {
             if !wanted.contains(&Some(patch)) {
-                types.restore(patch);
+                if patch.index < types.count {
+                    types.restore(patch);
+                } else if unresolved_n < kept_unresolved.len() {
+                    kept_unresolved[unresolved_n] = Some(patch);
+                    unresolved_n += 1;
+                }
             }
+        }
+        if unresolved_n != 0 {
+            // A transiently shrunk count hid an owned patch at the same table
+            // address. Restore any remaining owned patches that are still in
+            // bounds, release FX, and keep only the unresolved patches until
+            // the table count recovers so disabling/missions can still restore
+            // every slot we touched.
+            for &patch in self.patches.iter().flatten() {
+                if wanted.contains(&Some(patch)) && patch.index < types.count {
+                    types.restore(patch);
+                }
+            }
+            self.patches = kept_unresolved;
+            self.release_fx(fx);
+            return;
         }
         for (i, change) in wanted.iter().enumerate() {
             let Some(patch) = *change else { continue };
@@ -760,6 +782,25 @@ mod tests {
     }
 
     #[test]
+    fn shrunk_count_at_same_table_preserves_patch_until_recovery() {
+        let world = World::new();
+        let full = world.init();
+        let mut state = State::default();
+        // Patch index 18 at count = 19.
+        state.update(Some(full), Some(Blend { prev: 18, next: -1, interp: 0.0 }), &world.fx);
+        assert_eq!(full.preset(18), full.preset(8));
+        assert_eq!(world.intensity(), 0.75);
+        // Transiently shrunk count = 18 at the same table address hides index 18.
+        let shrunk = Types::checked(full.table, 18).unwrap();
+        state.update(Some(shrunk), None, &world.fx);
+        assert_eq!(world.intensity(), -1.0);
+        // Count recovers to 19 while disabled/in-mission: index 18 restores cleanly.
+        state.update(Some(full), None, &world.fx);
+        assert_eq!(full.preset(18), Some(world.dry.as_ptr() as usize));
+        assert_eq!(world.intensity(), -1.0);
+    }
+
+    #[test]
     fn transient_unavailable_table_preserves_patches_until_restore() {
         let world = World::new();
         let types = world.init();
@@ -918,5 +959,47 @@ mod tests {
 
         mgr.store(usize::MAX - 3, Ordering::Relaxed);
         assert!(site.mission_or_cutscene());
+    }
+
+    #[test]
+    fn shrink_and_blend_change_with_two_owned_patches_restores_in_bounds_slot() {
+        let world = World::new();
+        let types = world.init();
+        let mut state = State::default();
+        let orig_17 = types.preset(17);
+        let orig_18 = types.preset(18);
+        assert_ne!(orig_17, types.preset(8));
+        assert_ne!(orig_18, types.preset(8));
+
+        // Acquire two owned patches simultaneously: index 17 and index 18.
+        state.update(
+            Some(types),
+            Some(Blend { prev: 17, next: 18, interp: 0.5 }),
+            &world.fx,
+        );
+        assert_eq!(types.preset(17), types.preset(8));
+        assert_eq!(types.preset(18), types.preset(8));
+
+        // Same tick: table shrinks to hide index 18 while blend changes to keep
+        // only index 17 wanted. Index 17 must be restored before bailing out,
+        // and index 18 must remain tracked until the count recovers.
+        let shrunk = Types { count: 18, ..types };
+        state.update(
+            Some(shrunk),
+            Some(Blend { prev: 17, next: -1, interp: 0.0 }),
+            &world.fx,
+        );
+        assert_eq!(types.preset(17), orig_17);
+        assert_eq!(types.preset(18), types.preset(8));
+        assert_eq!(world.intensity(), -1.0);
+
+        // Once count recovers and weather clears, index 18 is restored too.
+        state.update(
+            Some(types),
+            Some(Blend { prev: 0, next: -1, interp: 0.0 }),
+            &world.fx,
+        );
+        assert_eq!(types.preset(17), orig_17);
+        assert_eq!(types.preset(18), orig_18);
     }
 }
