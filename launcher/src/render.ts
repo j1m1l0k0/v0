@@ -566,6 +566,12 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       </div>`
   } else if (field.control === 'toggle') {
     controlHtml = renderSwitch('option', field.key, field.label, Boolean(val), dim.disabled)
+  } else if (field.control === 'text') {
+    cellClass += ' wide'
+    controlHtml = `
+      <input id="${id}" class="input" type="text" data-option="${esc(field.key)}"
+        value="${esc(String(val ?? ''))}" placeholder="${esc(t(field.placeholder ?? ''))}"
+        autocomplete="off" spellcheck="false"${dim.disabled ? ' disabled' : ''}>`
   } else {
     cellClass += ' num-cell'
     controlHtml = `

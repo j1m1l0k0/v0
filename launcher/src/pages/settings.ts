@@ -73,7 +73,9 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   const choice = field?.choices?.find(([id]) => id === String(value))
   const valStr = choice ? launchChoiceLabel(choice[1])
     : typeof value === 'boolean' ? (value ? t('On') : t('Off'))
-    : value == null ? t('Default') : formatChoiceLabel(String(value))
+    : value == null ? t('Default')
+    : field?.control === 'text' ? String(value)
+    : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
 }

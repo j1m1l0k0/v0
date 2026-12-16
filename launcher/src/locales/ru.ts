@@ -1610,5 +1610,8 @@ export default {
   "You're up to date": "У вас последняя версия",
   "Your settings, saves and shader cache are kept.": "Настройки, сохранения и кэш шейдеров останутся на месте.",
   "{0} {1} + {0} FG 2×": "{0} «{1}» + генерация кадров {0} 2×",
-  "{0} · {1} video memory": "{0} · видеопамять: {1}"
+  "{0} · {1} video memory": "{0} · видеопамять: {1}",
+  "Multiplayer": "Сетевая игра",
+  "Nickname": "Псевдоним",
+  "Your name in AmericasM multiplayer. Leave empty to start without connecting.": "Ваше имя в сетевой игре AmericasM. Оставьте пустым, чтобы запускать без подключения.",
 } satisfies Record<string, string>

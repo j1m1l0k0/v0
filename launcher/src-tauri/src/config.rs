@@ -98,6 +98,9 @@ pub struct LaunchOptions {
     pub hide_pipeline_banner: bool,
     pub auto_minimize: bool,
     pub game_language: String,
+    /// AmericasM nickname, passed to the game as `AMERICASM_NICK`.
+    /// Empty leaves the variable unset.
+    pub americasm_nick: String,
     pub ultrawide: bool,
     pub disable_native_mods: bool,
     pub allow_tearing: bool,
@@ -143,6 +146,7 @@ impl Default for LaunchOptions {
             hide_pipeline_banner: false,
             auto_minimize: true,
             game_language: "auto".into(),
+            americasm_nick: String::new(),
             ultrawide: false,
             disable_native_mods: false,
             allow_tearing: true,

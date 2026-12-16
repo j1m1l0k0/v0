@@ -474,6 +474,11 @@ pub(super) fn build(
     if kind == Kind::Shaders {
         return Ok(child);
     }
+    // The AmericasM nickname box: an empty one leaves the variable unset.
+    let americasm_nick = launch.americasm_nick.trim();
+    if !americasm_nick.is_empty() {
+        child.env("AMERICASM_NICK", americasm_nick);
+    }
     ctx.play(&mut child, config);
     child.args(["--console", &launch.console]);
     for (flag, value) in [

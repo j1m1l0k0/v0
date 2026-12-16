@@ -1597,5 +1597,8 @@ export default {
   "You're up to date": "Vous avez la dernière version",
   "Your settings, saves and shader cache are kept.": "Vos paramètres, vos sauvegardes et le cache de shaders seront conservés.",
   "{0} {1} + {0} FG 2×": "{0} {1} + génération d’images {0} 2×",
-  "{0} · {1} video memory": "{0} · {1} de mémoire vidéo"
+  "{0} · {1} video memory": "{0} · {1} de mémoire vidéo",
+  "Multiplayer": "Multijoueur",
+  "Nickname": "Pseudonyme",
+  "Your name in AmericasM multiplayer. Leave empty to start without connecting.": "Votre nom dans le multijoueur AmericasM. Laissez vide pour démarrer sans vous connecter.",
 } satisfies Record<string, string>

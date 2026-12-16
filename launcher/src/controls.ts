@@ -64,7 +64,7 @@ export const pathFields: PathFieldMeta[] = [
   },
 ]
 
-export type LaunchControlType = 'segmented' | 'select' | 'toggle' | 'integer' | 'decimal' | 'dll'
+export type LaunchControlType = 'segmented' | 'select' | 'toggle' | 'integer' | 'decimal' | 'text' | 'dll'
 
 export interface LaunchFieldMeta {
   key: keyof LaunchOptions
@@ -204,6 +204,12 @@ export const launchFields: LaunchFieldMeta[] = [
     label: 'Minimize Launcher While Playing',
     description: 'Restores the launcher when you quit the game.',
     control: 'toggle',
+  },
+  {
+    key: 'americasmNick',
+    label: 'Nickname',
+    description: 'Your name in AmericasM multiplayer. Leave empty to start without connecting.',
+    control: 'text',
   },
   {
     key: 'skipIntro',
@@ -353,6 +359,7 @@ export const settingsTabs: { id: SettingsTab; label: string }[] = [
   { id: 'effects', label: 'Effects & Camera' },
   { id: 'keybinds', label: 'Mouse & Keyboard' },
   { id: 'controller', label: 'Controller' },
+  { id: 'multiplayer', label: 'Multiplayer' },
   { id: 'game', label: 'Game & Launcher' },
   { id: 'folders', label: 'Folders' },
   { id: 'advanced', label: 'Advanced' },
@@ -490,6 +497,9 @@ export const graphicsTabFields: string[] = [
 
 /** Controller settings. */
 export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
+
+/** AmericasM multiplayer settings. */
+export const multiplayerTabFields: string[] = ['americasmNick']
 
 /** Screen effects and camera settings. */
 export const postfxFields: string[] = [

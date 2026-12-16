@@ -336,7 +336,10 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     // The AmericasM screen and session keys: F12 connects or disconnects,
     // F11 shows the screen, which then owns the input until it closes.
     if pressed & MP_TOGGLE != 0 {
-        crate::americasm::toggle();
+        // While the F11 screen waits for the world, its session keys wait too.
+        if !s.menu.multiplayer || multiplayer_loaded() {
+            crate::americasm::toggle();
+        }
         if s.menu.multiplayer {
             show_multiplayer(s.menu.multiplayer_cursor);
         }
@@ -348,7 +351,7 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         }
         s.menu.multiplayer = !s.menu.multiplayer;
         if s.menu.multiplayer {
-            if crate::americasm::snapshot().servers.is_empty() {
+            if multiplayer_loaded() && crate::americasm::snapshot().servers.is_empty() {
                 crate::americasm::refresh_servers();
             }
             show_multiplayer(s.menu.multiplayer_cursor);
@@ -361,6 +364,8 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         if pressed & BACK != 0 {
             s.menu.multiplayer = false;
             overlay::hide();
+        } else if !multiplayer_loaded() {
+            // The screen waits for the world: no list, no connection.
         } else {
             let servers = crate::americasm::snapshot().servers;
             if !servers.is_empty() {
@@ -1018,10 +1023,40 @@ fn show_controls(s: &State) {
 /// Servers the F11 screen lists at once; the list scrolls past them.
 const MP_SERVERS: usize = 8;
 
+/// The F11 screen's only line until the game's world has loaded.
+const MP_WAITING: &str = "Aguardando jogo carregar...";
+
+/// Whether the game has loaded enough for the F11 screen to connect.
+/// `vehicle::in_world` is the existing "the title has a local player and
+/// gameplay input is active" signal (menus, pauses and the frontend are
+/// excluded); it goes back to false on those screens, so the first true
+/// answer is kept for the rest of the run.
+fn multiplayer_loaded() -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static LOADED: AtomicBool = AtomicBool::new(false);
+    if LOADED.load(Ordering::Relaxed) {
+        return true;
+    }
+    let loaded = crate::vehicle::in_world();
+    LOADED.store(loaded, Ordering::Relaxed);
+    loaded
+}
+
 /// The F11 AmericasM screen: the session's state and numbers, the
 /// masterlist's servers with the cursor, the last chat lines, and the keys
 /// it answers.
 fn show_multiplayer(cursor: usize) {
+    if !multiplayer_loaded() {
+        let rows = vec![
+            row(Band::Title, vec![span(1, "AmericasM", Tone::Heading)]),
+            rule(),
+            row(Band::Plain, vec![span(LABEL_AT, MP_WAITING, Tone::Later)]),
+            rule(),
+            row(Band::Plain, vec![span(LABEL_AT, "F11 close", Tone::Dim)]),
+        ];
+        overlay::show(Panel { columns: COLUMNS, rows });
+        return;
+    }
     let snap = crate::americasm::snapshot();
     let cursor = cursor.min(snap.servers.len().saturating_sub(1));
     let line = |text: String, tone| Row {
