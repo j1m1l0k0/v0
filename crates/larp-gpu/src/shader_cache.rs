@@ -63,11 +63,17 @@ impl ShaderCache {
     }
 
     fn open(&self, dir: PathBuf) {
-        // The pack is asked for (`LARP_VFS=1`) or the entry files are used
-        // as they always were. A pack that cannot be opened falls back to
+        self.open_with(dir, vfs_asked());
+    }
+
+    /// [`Self::open`] for a chosen disk: the tests build both from one
+    /// process (`LARP_VFS` is read once).
+    fn open_with(&self, dir: PathBuf, vfs: bool) {
+        // The pack is the default; `LARP_VFS=0` keeps the entry files the
+        // project always had. A pack that cannot be opened falls back to
         // the files: the cache may be unavailable (read-only disk, another
         // writer), and the run must go on exactly as before.
-        let opened = if vfs_asked() {
+        let opened = if vfs {
             let path = dir.join("shaders.pak");
             match VfsShaderCache::open(path.clone()) {
                 Ok(cache) => {
@@ -113,18 +119,19 @@ impl ShaderCache {
     }
 }
 
-/// Whether the shader cache is the VFS pack (`LARP_VFS`, any value but
-/// `0`/`off`/`false`) instead of the entry files: one append-only `.pak`
-/// with a writer thread, vacuum and a mapped reader. The files stay
-/// readable either way - the pack imports them on first use - so the
-/// choice only changes where new entries go.
+/// Whether the shader cache is the VFS pack instead of the entry files:
+/// the default. `LARP_VFS=0` (`off`, `false`) keeps the entry files. One
+/// append-only `.pak` with a writer thread, vacuum and a mapped reader;
+/// the files stay readable either way - the pack imports them on first
+/// use - so the choice only changes where new entries go.
 fn vfs_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("LARP_VFS").is_some_and(|v| {
+    *ON.get_or_init(|| match std::env::var_os("LARP_VFS") {
+        None => true,
+        Some(v) => {
             let v = v.to_string_lossy();
             !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
-        })
+        }
     })
 }
 
@@ -1170,7 +1177,8 @@ mod tests {
                 .join(format!("larp-shader-cache-{name}-{}", std::process::id()));
             std::fs::create_dir(&root).unwrap();
             let cache = ShaderCache::new();
-            cache.open(root.clone());
+            // The file disk, whatever the process-wide default is.
+            cache.open_with(root.clone(), false);
             // Compute the original converter's key independently of cache_key().
             let mut input = vec![3; 32];
             input.extend([1, 0]);
