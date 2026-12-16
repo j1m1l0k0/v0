@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use americasm_proto::browser::parse_server_listings_json;
 use americasm_proto::client::{ClientEvent, ClientTransport, PollOutput};
-use americasm_proto::{PlayerId, RemotePlayer};
+use americasm_proto::{PlayerId, RemotePlayer, WorldSyncEvent};
 use windows_sys::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WinHttpCloseHandle, WinHttpConnect,
     WinHttpOpen, WinHttpOpenRequest, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
@@ -109,6 +109,8 @@ pub struct Snapshot {
     pub max_players: u32,
     /// World-sync events received so far (not applied yet).
     pub world: u64,
+    /// The world events' counts by kind, most frequent first.
+    pub world_kinds: Vec<(String, u64)>,
     /// The remote players as last polled: name, and position once one arrived.
     pub online: Vec<PlayerMark>,
     /// The newest chat lines, oldest first.
@@ -129,6 +131,7 @@ static SNAPSHOT: Mutex<Snapshot> = Mutex::new(Snapshot {
     players: 0,
     max_players: 0,
     world: 0,
+    world_kinds: Vec::new(),
     online: Vec::new(),
     chat: Vec::new(),
     servers: Vec::new(),
@@ -402,6 +405,7 @@ fn run(mut server: String, nick: String, dir: PathBuf, commands: Receiver<Comman
         .then(|| connect(&server, &nick, &dir))
         .flatten();
     let mut world = 0u64;
+    let mut world_kinds: BTreeMap<&'static str, u64> = BTreeMap::new();
     let mut reported = Instant::now();
     loop {
         // Every queued command, in order; a closed queue ends the thread
@@ -483,10 +487,21 @@ fn run(mut server: String, nick: String, dir: PathBuf, commands: Receiver<Comman
                 client = None;
                 update(|s| s.online.clear());
             } else {
-                let drained = c.drain_world_events().len() as u64;
-                if drained > 0 {
-                    world += drained;
-                    update(|s| s.world = world);
+                let drained = c.drain_world_events();
+                if !drained.is_empty() {
+                    world += drained.len() as u64;
+                    for event in &drained {
+                        *world_kinds.entry(world_kind(event)).or_default() += 1;
+                    }
+                    let mut kinds: Vec<(String, u64)> = world_kinds
+                        .iter()
+                        .map(|(&kind, &n)| (kind.to_owned(), n))
+                        .collect();
+                    kinds.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+                    update(|s| {
+                        s.world = world;
+                        s.world_kinds = kinds;
+                    });
                 }
             }
         }
@@ -502,6 +517,21 @@ fn run(mut server: String, nick: String, dir: PathBuf, commands: Receiver<Comman
             }
         }
         std::thread::sleep(POLL);
+    }
+}
+
+/// A world event's name, for the session's per-kind counts.
+fn world_kind(event: &WorldSyncEvent) -> &'static str {
+    match event {
+        WorldSyncEvent::OwnershipTransfer(_) => "ownership",
+        WorldSyncEvent::DamageAck(_) => "damage",
+        WorldSyncEvent::PlayerDied(_) => "died",
+        WorldSyncEvent::ServerRespawn(_) => "respawn",
+        WorldSyncEvent::AnimSync(_) => "anim",
+        WorldSyncEvent::DoorState(_) => "door",
+        WorldSyncEvent::WorldEnvState(_) => "env",
+        WorldSyncEvent::CharacterResult(_) => "character",
+        WorldSyncEvent::VehicleSnapshot { .. } => "vehicle",
     }
 }
 

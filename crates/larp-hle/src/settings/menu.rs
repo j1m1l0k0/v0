@@ -1206,7 +1206,18 @@ fn multiplayer_panel(snap: &crate::americasm::Snapshot, cursor: usize, page: usi
                 format!("{}/{}", snap.players, snap.max_players),
                 Tone::Text,
             ));
-            rows.push(field("World events", snap.world.to_string(), Tone::Text));
+            let world = if snap.world_kinds.is_empty() {
+                snap.world.to_string()
+            } else {
+                let kinds: Vec<String> = snap
+                    .world_kinds
+                    .iter()
+                    .take(3)
+                    .map(|(kind, n)| format!("{kind} {n}"))
+                    .collect();
+                format!("{}  ({})", snap.world, kinds.join(", "))
+            };
+            rows.push(field("World events", world, Tone::Text));
         }
     }
     rows.push(rule());
@@ -1940,6 +1951,7 @@ mod tests {
         snap.players = 128;
         snap.max_players = 128;
         snap.world = u64::MAX;
+        snap.world_kinds = vec![("vehicle".to_owned(), 120), ("anim".to_owned(), 9)];
         snap.servers = (0..12)
             .map(|i| ServerEntry {
                 name: format!(
