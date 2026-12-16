@@ -1521,7 +1521,5 @@ export default {
   "{0}. VODKA is tuned and tested on NVIDIA only; AMD cards often crash in the shader compiler. LarpCity has a separate AMD build.": "{0}。VODKA は NVIDIA でのみ調整とテストを行っています。AMD のカードはシェーダーコンパイラーでクラッシュすることがよくあります。LarpCity には AMD 向けの別ビルドがあります。",
   "{0}/{1} runtimes verified": "{0}/{1} ランタイム検証済み",
   "Press F9 in game for the performance overlay.": "ゲーム中に F9 を押すとパフォーマンスオーバーレイを表示します。",
-  "Multiplayer": "マルチプレイヤー",
   "Nickname": "ニックネーム",
-  "Your name in AmericasM multiplayer. Leave empty to start without connecting.": "AmericasM マルチプレイヤーでの名前です。空欄のままにすると、接続せずに起動します。",
 } satisfies Record<string, string>

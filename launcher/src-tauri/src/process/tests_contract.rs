@@ -149,7 +149,6 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         perf_overlay: true,
         hide_pipeline_banner: true,
         game_language: "pt-BR".into(),
-        americasm_nick: "VodkaPlayer".into(),
         ultrawide: true,
         disable_native_mods: true,
         allow_tearing: false,
@@ -219,7 +218,6 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
     assert!(!root.join(MFG_UI_INI).exists());
 
     expected.extend([
-        ("AMERICASM_NICK", "VodkaPlayer"),
         ("LARP_ASYNC_COMPUTE", "0"),
         ("LARP_VFS", "0"),
         ("LARP_DLSS_PRESET", "K"),

@@ -1572,7 +1572,5 @@ export default {
   "Your settings, saves and shader cache are kept.": "설정, 저장 데이터, 셰이더 캐시는 유지됩니다.",
   "{0} {1} + {0} FG 2×": "{0} {1} + {0} 2× 프레임 생성",
   "{0} · {1} video memory": "{0} · 비디오 메모리 {1}",
-  "Multiplayer": "멀티플레이어",
   "Nickname": "닉네임",
-  "Your name in AmericasM multiplayer. Leave empty to start without connecting.": "AmericasM 멀티플레이어에서 표시될 이름입니다. 비워 두면 연결하지 않고 시작합니다.",
 } satisfies Record<string, string>

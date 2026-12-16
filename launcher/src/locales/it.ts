@@ -1359,7 +1359,5 @@ export default {
   "Your settings, saves and shader cache are kept.": "Le impostazioni, i salvataggi e la cache degli shader verranno mantenuti.",
   "{0} {1} + {0} FG 2×": "{0} {1} + {0} FG (2×)",
   "{0} · {1} video memory": "{0} · {1} di memoria video",
-  "Multiplayer": "Multigiocatore",
   "Nickname": "Soprannome",
-  "Your name in AmericasM multiplayer. Leave empty to start without connecting.": "Il tuo nome nel multigiocatore di AmericasM. Lascia vuoto per avviare senza connetterti.",
 } satisfies Record<string, string>

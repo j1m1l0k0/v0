@@ -1596,7 +1596,5 @@ export default {
   "Your settings, saves and shader cache are kept.": "設定、存檔和著色器快取都會保留。",
   "{0} {1} + {0} FG 2×": "{0} {1}模式 + {0} 2× 影格生成",
   "{0} · {1} video memory": "{0} · {1} 顯示記憶體",
-  "Multiplayer": "多人遊戲",
   "Nickname": "暱稱",
-  "Your name in AmericasM multiplayer. Leave empty to start without connecting.": "你在 AmericasM 多人遊戲中的名稱。留空則啟動時不連線。",
 } satisfies Record<string, string>
