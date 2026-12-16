@@ -1,13 +1,13 @@
 name: Build
 
-# Builds the runtime and the launcher on every push to main (and on demand).
-# A push to main publishes the stable release. Uploads the portable folder as
-# a workflow artifact.
+# Builds the runtime and the launcher on every push (and on demand).
+# Only a push to main publishes the stable release; every other branch is
+# built with a "-develop" version and only the portable folder artifact.
 
 on:
   push:
-    # main publishes the release.
-    branches: [main]
+    # Every branch builds; only main publishes the release.
+    branches: ['**']
     paths-ignore:
       - '**/*.md'
       - '.github/ISSUE_TEMPLATE/**'
@@ -68,14 +68,16 @@ jobs:
         run: |
           $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
           Add-Content -Path $env:GITHUB_ENV -Value "VODKA_BUILD_ID=$($env:GITHUB_SHA.Substring(0, 12))-$stamp" -Encoding ascii
-      - name: Release version
+      - name: Build version
         run: |
           $manifest = Get-Content -Raw 'launcher\src-tauri\Cargo.toml'
           $m = [regex]::Match($manifest, '(?m)^version\s*=\s*"(\d+)\.(\d+)')
           if (-not $m.Success) { throw 'Could not read the launcher version from launcher/src-tauri/Cargo.toml.' }
           $version = "$($m.Groups[1].Value).$($m.Groups[2].Value).$env:GITHUB_RUN_NUMBER"
+          # A branch other than main is a develop build: same scheme, marked.
+          if ($env:GITHUB_REF -ne 'refs/heads/main') { $version = "$version-develop" }
           Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_VERSION=$version" -Encoding ascii
-          Write-Host "Release version: $version"
+          Write-Host "Build version: $version"
       - name: Build runtime
         env:
           RUSTFLAGS: -C target-cpu=x86-64-v3
