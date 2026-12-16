@@ -157,7 +157,24 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             }
             return check;
         }
-        Ok(_) => "One or more files differ from the bundled shader pack.".to_owned(),
+        Ok(_) => {
+            let mut names = RELEASE_SHADERS.to_vec();
+            names.push(SHADOW_OD);
+            let missing: Vec<&str> = names
+                .iter()
+                .copied()
+                .filter(|name| !dir.join(name).is_file())
+                .collect();
+            if missing.is_empty() {
+                "Every shader file is there, but their content differs from the bundled shader pack."
+                    .to_owned()
+            } else {
+                format!(
+                    "One or more files differ from the bundled shader pack (missing: {}).",
+                    missing.join(", ")
+                )
+            }
+        }
         Err(error) => format!("Cannot verify the bundled shader pack ({error})."),
     };
     check.status = Status::Bad;
