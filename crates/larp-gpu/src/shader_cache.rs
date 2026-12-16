@@ -20,15 +20,29 @@ use std::path::{Path, PathBuf};
 use std::sync::{Once, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use larp_pipeline::{Cache, CacheKey};
+use larp_pipeline::{Cache, CacheKey, ShaderFeatures, VfsShaderCache};
 use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
 static CACHE: ShaderCache = ShaderCache::new();
 
+/// The cache on disk: the VFS pack (`LARP_VFS=1`) or the entry files it
+/// has always used (the default). Both hold the same encoded entries, so
+/// the rest of the module does not know which one answered.
+enum Disk {
+    Files(Cache),
+    Pack {
+        cache: VfsShaderCache,
+        /// The entry files the pack imports from, as the old method wrote
+        /// them. `None` when they cannot be opened: the pack still works,
+        /// it just has nothing to import.
+        legacy: Option<Cache>,
+    },
+}
+
 struct ShaderCache {
-    disk: OnceLock<Cache>,
+    disk: OnceLock<Disk>,
     hits: AtomicU64,
     misses: AtomicU64,
     store_failures: AtomicU64,
@@ -49,9 +63,44 @@ impl ShaderCache {
     }
 
     fn open(&self, dir: PathBuf) {
-        match Cache::open(dir) {
-            Ok(cache) => {
-                let _ = self.disk.set(cache);
+        // The pack is asked for (`LARP_VFS=1`) or the entry files are used
+        // as they always were. A pack that cannot be opened falls back to
+        // the files: the cache may be unavailable (read-only disk, another
+        // writer), and the run must go on exactly as before.
+        let opened = if vfs_asked() {
+            let path = dir.join("shaders.pak");
+            match VfsShaderCache::open(path.clone()) {
+                Ok(cache) => {
+                    tracing::info!(path = %path.display(), "shader cache: the VFS pack is in use (LARP_VFS)");
+                    // The entry files stay where the old method put them:
+                    // read-only, to import what the pack misses.
+                    let legacy = match Cache::open(dir) {
+                        Ok(legacy) => Some(legacy),
+                        Err(e) => {
+                            tracing::debug!(
+                                error = %e,
+                                "shader cache: the entry files cannot be opened, nothing is imported into the pack"
+                            );
+                            None
+                        }
+                    };
+                    Ok(Disk::Pack { cache, legacy })
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        path = %path.display(),
+                        "shader cache: the VFS pack cannot be opened, the entry files are used"
+                    );
+                    Cache::open(dir).map(Disk::Files)
+                }
+            }
+        } else {
+            Cache::open(dir).map(Disk::Files)
+        };
+        match opened {
+            Ok(disk) => {
+                let _ = self.disk.set(disk);
             }
             Err(e) => self.warn_open.call_once(|| {
                 self.store_failures.fetch_add(1, Ordering::Relaxed);
@@ -62,6 +111,21 @@ impl ShaderCache {
             }),
         }
     }
+}
+
+/// Whether the shader cache is the VFS pack (`LARP_VFS`, any value but
+/// `0`/`off`/`false`) instead of the entry files: one append-only `.pak`
+/// with a writer thread, vacuum and a mapped reader. The files stay
+/// readable either way - the pack imports them on first use - so the
+/// choice only changes where new entries go.
+fn vfs_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_VFS").is_some_and(|v| {
+            let v = v.to_string_lossy();
+            !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+        })
+    })
 }
 
 /// Keeps translated shaders in `dir` from now on.
@@ -605,7 +669,8 @@ fn cache_key(
     CacheKey::for_version(id, 2, &input)
 }
 
-fn read_shader(path: &Path, key: &CacheKey) -> Option<HostShader> {
+/// One entry file: the shader it decodes to and the bytes it was read from.
+fn read_entry(path: &Path, key: &CacheKey) -> Option<(HostShader, Vec<u8>)> {
     let _zone = larp_tracy::zone!("shader cache: read");
     let bytes = std::fs::read(path).ok()?;
     let shader = decode(key, &bytes);
@@ -614,14 +679,96 @@ fn read_shader(path: &Path, key: &CacheKey) -> Option<HostShader> {
         // replaced the corrupt entry with a complete one.
         tracing::debug!(path = %path.display(), "shader cache: invalid entry");
     }
-    shader
+    Some((shader?, bytes))
+}
+
+fn read_shader(path: &Path, key: &CacheKey) -> Option<HostShader> {
+    read_entry(path, key).map(|(shader, _)| shader)
+}
+
+/// One shader cache entry, in whichever cache holds it.
+impl Disk {
+    /// The pack's key of a translation: the entry-file key's 32 bytes
+    /// folded into the three words the pack hashes, the fourth word
+    /// exclusive-or'd into the first so no byte of it is dropped.
+    fn pack_key(key: &CacheKey) -> u64 {
+        let b = key.as_bytes();
+        let word = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+        VfsShaderCache::cache_key(word(0) ^ word(3), word(1), word(2))
+    }
+
+    /// Where an entry lives, for the log lines.
+    fn place(&self, key: &CacheKey) -> String {
+        match self {
+            Disk::Files(cache) => cache.path_for(key).display().to_string(),
+            Disk::Pack { cache, .. } => {
+                format!("{}#{:016x}", cache.path().display(), Self::pack_key(key))
+            }
+        }
+    }
+
+    /// The file an entry lives in: its entry file, or the pack's `.pak`.
+    #[cfg(test)]
+    fn path_for(&self, key: &CacheKey) -> PathBuf {
+        match self {
+            Disk::Files(cache) => cache.path_for(key),
+            Disk::Pack { cache, .. } => cache.path().to_path_buf(),
+        }
+    }
+
+    /// An entry from the pack, or - when the pack misses it, cannot read it
+    /// or holds a damaged copy - from the entry files, which `import` then
+    /// queues in the pack for the next run. Importing never writes the entry
+    /// files themselves.
+    fn read(&self, key: &CacheKey, import: bool) -> Option<HostShader> {
+        match self {
+            Disk::Files(cache) => read_shader(&cache.path_for(key), key),
+            Disk::Pack { cache, legacy } => {
+                let at = Self::pack_key(key);
+                let stored = match cache.get(at, ShaderFeatures::all()) {
+                    Ok(stored) => stored,
+                    Err(e) => {
+                        tracing::debug!(error = %e, "shader cache: the pack could not be read");
+                        None
+                    }
+                };
+                if let Some(shader) = stored.as_deref().and_then(|bytes| decode(key, bytes)) {
+                    return Some(shader);
+                }
+                let (shader, bytes) = read_entry(&legacy.as_ref()?.path_for(key), key)?;
+                if import
+                    && let Err(e) = cache.try_insert(at, ShaderFeatures::all(), bytes)
+                {
+                    tracing::debug!(
+                        error = %e,
+                        "shader cache: the entry file could not be imported into the pack"
+                    );
+                }
+                Some(shader)
+            }
+        }
+    }
+
+    fn store(&self, key: &CacheKey, bytes: &[u8]) -> Result<(), String> {
+        match self {
+            Disk::Files(cache) => cache.store(key, bytes).map_err(|e| e.to_string()),
+            Disk::Pack { cache, .. } => {
+                let features = ShaderFeatures::all();
+                cache
+                    .insert(Self::pack_key(key), features, bytes.to_vec())
+                    .map_err(|e| e.to_string())
+            }
+        }
+    }
 }
 
 impl ShaderCache {
     fn cached_dxil(&self, key: impl FnOnce() -> CacheKey) -> Option<Vec<u8>> {
         let cache = self.disk.get()?;
         let key = key();
-        read_shader(&cache.path_for(&key), &key).map(|shader| shader.dxil)
+        // The probe only reports what is there: it never repairs an entry
+        // nor imports one from the legacy files (import: false).
+        cache.read(&key, false).map(|shader| shader.dxil)
     }
 
     fn cached(
@@ -634,10 +781,9 @@ impl ShaderCache {
             return translate(container);
         };
         let key = key();
-        let path = cache.path_for(&key);
-        if let Some(shader) = read_shader(&path, &key) {
+        if let Some(shader) = cache.read(&key, true) {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: from the cache");
+            tracing::trace!(at = %cache.place(&key), "shader cache: from the cache");
             return Ok(shader);
         }
         // Adapted from Whiskey v0.1.1 by @frizzynero (nerofrizzy), GPL-3.0-or-later.
@@ -653,13 +799,13 @@ impl ShaderCache {
             self.store_failures.fetch_add(1, Ordering::Relaxed);
             self.warn_write.call_once(|| {
                 tracing::warn!(
-                    path = %path.display(),
+                    at = %cache.place(&key),
                     %error,
                     "shader cache: write failed, using the translation in memory"
                 );
             });
         } else {
-            tracing::trace!(path = %path.display(), "shader cache: translated and cached");
+            tracing::trace!(at = %cache.place(&key), "shader cache: translated and cached");
         }
         Ok(shader)
     }
@@ -1035,6 +1181,41 @@ mod tests {
             Self { root, cache, path }
         }
 
+        /// A fixture whose disk is the VFS pack over the legacy entry files,
+        /// built directly because `LARP_VFS` is process-wide.
+        fn packed(name: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("larp-shader-cache-pack-{name}-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            let cache = ShaderCache::new();
+            let vfs = VfsShaderCache::open(root.join("shaders.pak")).unwrap();
+            let legacy = Cache::open(root.clone()).unwrap();
+            cache
+                .disk
+                .set(Disk::Pack {
+                    cache: vfs,
+                    legacy: Some(legacy),
+                })
+                .ok()
+                .unwrap();
+            let path = cache.disk.get().unwrap().path_for(&Self::key());
+            Self { root, cache, path }
+        }
+
+        fn pack(&self) -> &VfsShaderCache {
+            match self.cache.disk.get().unwrap() {
+                Disk::Pack { cache, .. } => cache,
+                Disk::Files(_) => panic!("expected the VFS pack"),
+            }
+        }
+
+        fn legacy(&self) -> &Cache {
+            match self.cache.disk.get().unwrap() {
+                Disk::Pack { legacy, .. } => legacy.as_ref().expect("the legacy cache is open"),
+                Disk::Files(cache) => cache,
+            }
+        }
+
         fn key() -> CacheKey {
             cache_key(variant_id(Variant::Base), &[3; 32], true, false, &[7; 32], b"container")
         }
@@ -1056,6 +1237,9 @@ mod tests {
 
     impl Drop for Fixture {
         fn drop(&mut self) {
+            // Release the pack's writer thread and mapping before deleting
+            // the directory they live in (Windows refuses otherwise).
+            self.cache = ShaderCache::new();
             let _ = std::fs::remove_dir_all(&self.root);
         }
     }
@@ -1386,5 +1570,85 @@ mod tests {
         };
         assert_eq!(decode(&key, &encode(&key, &plain)).as_ref(), Some(&plain));
         assert!(!plain.has_promotions());
+    }
+
+    #[test]
+    fn the_pack_key_keeps_every_byte_of_the_entry_key() {
+        let one = CacheKey::for_version("shader.dxil", 2, b"one");
+        let same = CacheKey::for_version("shader.dxil", 2, b"one");
+        let other = CacheKey::for_version("shader.dxil", 2, b"two");
+        assert_eq!(Disk::pack_key(&one), Disk::pack_key(&same));
+        assert_ne!(Disk::pack_key(&one), Disk::pack_key(&other));
+    }
+
+    #[test]
+    fn a_pack_entry_round_trips_through_the_writer() {
+        let dir = std::env::temp_dir().join(format!("vodka-shader-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = VfsShaderCache::open(dir.join("shaders.pak")).unwrap();
+        let key = CacheKey::for_version("shader.dxil", 2, b"packed");
+        let at = Disk::pack_key(&key);
+        let features = ShaderFeatures::all();
+        cache.insert(at, features, b"payload".to_vec()).unwrap();
+        cache.flush().unwrap();
+        assert_eq!(cache.get(at, features).unwrap().as_deref(), Some(&b"payload"[..]));
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_legacy_entry_is_served_through_the_pack_and_imported() {
+        let fixture = Fixture::packed("import");
+        let key = Fixture::key();
+        let bytes = encode(&key, &shader());
+        fixture.legacy().store(&key, &bytes).unwrap();
+        let legacy = fixture.legacy().path_for(&key);
+        assert!(legacy.is_file());
+        assert_eq!(
+            fixture
+                .pack()
+                .get(Disk::pack_key(&key), ShaderFeatures::all())
+                .unwrap(),
+            None,
+            "the pack starts empty"
+        );
+        // The pack misses: the entry file answers and queues its bytes.
+        assert_eq!(
+            fixture.load(|| panic!("expected the legacy entry")).unwrap(),
+            shader()
+        );
+        fixture.pack().flush().unwrap();
+        assert_eq!(
+            fixture
+                .pack()
+                .get(Disk::pack_key(&key), ShaderFeatures::all())
+                .unwrap(),
+            Some(bytes),
+            "the flushed pack holds the imported entry"
+        );
+        // Importing only ever wrote the pack, never the entry file.
+        assert_eq!(std::fs::read(&legacy).unwrap(), encode(&key, &shader()));
+    }
+
+    #[test]
+    fn the_probe_serves_a_legacy_entry_without_importing_it() {
+        let fixture = Fixture::packed("probe-import");
+        let key = Fixture::key();
+        fixture.legacy().store(&key, &encode(&key, &shader())).unwrap();
+        let legacy = fixture.legacy().path_for(&key);
+        assert_eq!(fixture.cache.cached_dxil(Fixture::key), Some(shader().dxil));
+        // Even a flush publishes nothing: the probe never wrote.
+        fixture.pack().flush().unwrap();
+        assert_eq!(
+            fixture
+                .pack()
+                .get(Disk::pack_key(&key), ShaderFeatures::all())
+                .unwrap(),
+            None
+        );
+        assert_eq!(fixture.cache.hits.load(Ordering::Relaxed), 0);
+        assert_eq!(fixture.cache.misses.load(Ordering::Relaxed), 0);
+        assert!(legacy.is_file());
     }
 }
