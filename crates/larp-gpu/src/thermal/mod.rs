@@ -66,14 +66,23 @@ pub fn cpu_name() -> Option<&'static str> {
     .as_deref()
 }
 
-/// The card's dedicated memory in whole GiB, from its adapter, read once:
-/// the figure a card is named by (16 GB for an A770, 8 GB for an RTX 4060).
-pub fn gpu_memory_gib() -> Option<u64> {
-    static GIB: OnceLock<Option<u64>> = OnceLock::new();
-    *GIB.get_or_init(|| {
+/// The card's dedicated memory in bytes, from its adapter, read once: the
+/// capacity the driver reports (7956 MiB on an 8 GB RTX 4060 Laptop, which
+/// reserves part of the nominal 8 GiB). Not the WDDM budget, which moves
+/// with what else runs.
+pub fn gpu_memory_bytes() -> Option<u64> {
+    static BYTES: OnceLock<Option<u64>> = OnceLock::new();
+    *BYTES.get_or_init(|| {
         let bytes = u64::try_from(crate::host::host()?.nr_adapter()?.DedicatedVideoMemory).ok()?;
-        (bytes > 0).then(|| (bytes + (1 << 29)) / (1 << 30))
+        (bytes > 0).then_some(bytes)
     })
+}
+
+/// The card's dedicated memory in whole GiB, rounded to nearest, from its
+/// adapter, read once: the figure a card is named by (16 GB for an A770,
+/// 8 GB for an RTX 4060).
+pub fn gpu_memory_gib() -> Option<u64> {
+    gpu_memory_bytes().map(|bytes| (bytes + (1 << 29)) / (1 << 30))
 }
 
 /// How often the sensors are read.

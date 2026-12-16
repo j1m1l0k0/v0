@@ -6,10 +6,10 @@
 //! for the slowest hundredth and thousandth of the last minute's frames and
 //! for its longest frame, how busy the card is and what a frame copies, how
 //! busy the processors are (this process and the whole PC), the
-//! process's and the card's memory (VRAM use, streaming target and DXGI
-//! budget), what of the card's memory each of the layer's
-//! pools holds (`crate::hostmem`), and the host pipelines made and being
-//! made. Toggled with F9 (`larp_hle`'s
+//! process's and the card's memory (VRAM use, streaming target, DXGI
+//! budget and the card's dedicated memory), what of the card's memory
+//! each of the layer's pools holds (`crate::hostmem`), and the host
+//! pipelines made and being made. Toggled with F9 (`larp_hle`'s
 //! gameinput), shown from the start with `LARP_PERF_OVERLAY=1`. The
 //! settings menu, in the middle, shows beside it.
 //!
@@ -701,7 +701,7 @@ mod sampler {
         bytes as f64 / f64::from(1u32 << 30)
     }
 
-    fn vram_rows(used: u64, target: Option<u64>, budget: u64) -> [Row; 2] {
+    fn vram_rows(used: u64, target: Option<u64>, budget: u64, capacity: Option<u64>) -> [Row; 2] {
         let tone = if used > budget { Tone::Fixed } else { Tone::Value };
         let used = gb(used);
         let usage = match target.map(gb) {
@@ -712,7 +712,14 @@ mod sampler {
             }
             None => format!("used {used:.1} GB"),
         };
-        [line("VRAM", usage, tone), line("DXGI budget", format!("{:.1} GB", gb(budget)), Tone::Value)]
+        // The budget is the system's WDDM limit on this process, not the
+        // card's size: the adapter's dedicated memory stands beside it, in
+        // GiB rounded to nearest (7956 MiB is 7.8 GiB), never truncated.
+        let budget = match capacity {
+            Some(capacity) => format!("{:.1}/{:.1} GB", gb(budget), gb(capacity)),
+            None => format!("{:.1} GB", gb(budget)),
+        };
+        [line("VRAM", usage, tone), line("DXGI budget", budget, Tone::Value)]
     }
 
     /// A size as the pools' rows give it: GB with a decimal from 1 GB on,
@@ -929,7 +936,8 @@ mod sampler {
             rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let target = crate::cardmem::figures().map(|f| f.target());
-                rows.extend(vram_rows(g[0][1], target, g[0][0]));
+                let capacity = crate::thermal::gpu_memory_bytes();
+                rows.extend(vram_rows(g[0][1], target, g[0][0], capacity));
                 memory(&mut rows, g[0][0], g[0][1]);
                 if g[1][1] >= 1 << 29 {
                     let tone = if g[1][1] > g[1][0] { Tone::Fixed } else { Tone::Value };
@@ -1054,22 +1062,40 @@ mod sampler {
 
         #[test]
         fn vram_rows_distinguish_target_from_dxgi_budget() {
-            let rows = vram_rows(10 << 30, Some(8 << 30), 9 << 30);
+            let rows = vram_rows(10 << 30, Some(8 << 30), 9 << 30, Some(10 << 30));
             assert_eq!(rows[0], line("VRAM", "used 10.0  target 8.0 GB", Tone::Fixed));
-            assert_eq!(rows[1], line("DXGI budget", "9.0 GB", Tone::Value));
-            let rows = vram_rows(9 << 30, Some(8 << 30), 9 << 30);
+            assert_eq!(rows[1], line("DXGI budget", "9.0/10.0 GB", Tone::Value));
+            let rows = vram_rows(9 << 30, Some(8 << 30), 9 << 30, None);
             assert_eq!(rows[0].spans[1].tone, Tone::Value);
-            let rows = vram_rows(8 << 30, None, 9 << 30);
+            assert_eq!(rows[1], line("DXGI budget", "9.0 GB", Tone::Value));
+            let rows = vram_rows(8 << 30, None, 9 << 30, Some(10 << 30));
             assert_eq!(rows[0], line("VRAM", "used 8.0 GB", Tone::Value));
         }
 
         #[test]
+        fn vram_figures_round_to_nearest_gib_and_never_truncate() {
+            // An RTX 4060 Laptop reports 7956 MiB dedicated: 7.77 GiB, shown 7.8.
+            let rows = vram_rows(0, None, 0, Some(7956 << 20));
+            assert_eq!(rows[1].spans[1].text, "0.0/7.8 GB");
+            // The nominal 8 GB (8585740288 bytes) is under 8 GiB: 8.0, not 7.9.
+            let rows = vram_rows(0, None, 0, Some(8_585_740_288));
+            assert_eq!(rows[1].spans[1].text, "0.0/8.0 GB");
+            // The budget rounds the same way.
+            let rows = vram_rows(0, None, 7956 << 20, None);
+            assert_eq!(rows[1].spans[1].text, "7.8 GB");
+        }
+
+        #[test]
         fn vram_rows_fit_columns() {
-            for capacity in [96u64, 128, 192] {
-                for row in vram_rows(capacity << 30, Some((capacity - 6) << 30), (capacity - 1) << 30) {
-                    let value = &row.spans[1];
-                    assert!(row.spans[0].text.len() < value.column as usize);
-                    assert_eq!(value.column as usize + value.text.len(), COLUMNS as usize);
+            for card in [1u64, 8, 96, 128, 192] {
+                for capacity in [None, Some(card << 30)] {
+                    for target in [None, Some((card - 1) << 30)] {
+                        for row in vram_rows(card << 30, target, (card - 1) << 30, capacity) {
+                            let value = &row.spans[1];
+                            assert!(row.spans[0].text.len() < value.column as usize);
+                            assert_eq!(value.column as usize + value.text.len(), COLUMNS as usize);
+                        }
+                    }
                 }
             }
         }
