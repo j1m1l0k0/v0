@@ -616,6 +616,18 @@ mod sampler {
         }
     }
 
+    /// `text` cut to at most `columns` characters, "..." marking the cut.
+    fn shortened(text: &str, columns: u16) -> String {
+        let columns = usize::from(columns);
+        if text.chars().count() <= columns {
+            return text.to_owned();
+        }
+        let keep = columns.saturating_sub(3);
+        let mut out: String = text.chars().take(keep).collect();
+        out.push_str("...");
+        out
+    }
+
     /// A frame time as the rate it makes and itself, in the columns every
     /// such row shares: "<rate> fps  <time> ms", the time with a decimal
     /// under 100 ms.
@@ -834,6 +846,13 @@ mod sampler {
                     let (text, hot) = cpu_temperature(cpu);
                     let tone = if hot { Tone::Fixed } else { Tone::Value };
                     rows.push(line("CPU temp", text, tone));
+                }
+            }
+            // What the machine is: the card and the processor by name.
+            for (label, name) in [("GPU model", crate::thermal::gpu_name()), ("CPU model", crate::thermal::cpu_name())] {
+                if let Some(name) = name {
+                    let room = COLUMNS.saturating_sub(label.chars().count() as u16 + 1);
+                    rows.push(line(label, shortened(name, room), Tone::Dim));
                 }
             }
             // Memory: the process's private memory in the PC's physical

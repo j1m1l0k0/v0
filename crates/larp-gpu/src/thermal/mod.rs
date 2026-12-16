@@ -40,6 +40,32 @@ pub fn fresh() -> Option<ThermalSnapshot> {
     publish::snapshot().filter(|s| s.at.elapsed() < Duration::from_secs(10))
 }
 
+/// The card's name, as its adapter gives it, read once.
+pub fn gpu_name() -> Option<&'static str> {
+    static NAME: OnceLock<Option<String>> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let desc = crate::host::host()?.nr_adapter()?;
+        let text = String::from_utf16_lossy(&desc.Description);
+        let text = text.trim_end_matches('\0').trim().to_owned();
+        Some(text).filter(|text| !text.is_empty())
+    })
+    .as_deref()
+}
+
+/// The processor's name from the registry, read once.
+pub fn cpu_name() -> Option<&'static str> {
+    static NAME: OnceLock<Option<String>> = OnceLock::new();
+    NAME.get_or_init(|| {
+        crate::dlss::registry_text(
+            "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+            "ProcessorNameString",
+        )
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+    })
+    .as_deref()
+}
+
 /// How often the sensors are read.
 fn interval() -> Duration {
     static INTERVAL: OnceLock<Duration> = OnceLock::new();
