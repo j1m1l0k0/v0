@@ -628,6 +628,40 @@ mod sampler {
         out
     }
 
+    /// The model part of a device name, for a narrow row: the vendor and
+    /// marketing words go ("NVIDIA GeForce RTX 4060 Laptop GPU" is "RTX
+    /// 4060", "13th Gen Intel(R) Core(TM) i7-13650HX" is "i7-13650HX"), and
+    /// a family name is glued to its number ("RTX4060"). The whole name
+    /// when nothing would be left.
+    fn short_name(text: &str) -> String {
+        const NOISE: &[&str] = &[
+            "NVIDIA", "AMD", "Intel", "GeForce", "Radeon", "Core", "Gen", "Processor",
+            "CPU", "Graphics", "GPU", "Laptop", "Max-Q", "with",
+        ];
+        let ordinal = |token: &str| {
+            let digits = token.chars().take_while(char::is_ascii_digit).count();
+            digits > 0 && matches!(&token[digits..], "th" | "st" | "nd" | "rd")
+        };
+        let mut kept: Vec<String> = Vec::new();
+        for raw in text.split_whitespace() {
+            let token = raw.trim_end_matches("(TM)").trim_end_matches("(R)");
+            if token.is_empty() || NOISE.contains(&token) || ordinal(token) || token.ends_with("-Core") {
+                continue;
+            }
+            match kept.last_mut() {
+                // "RTX 4060" is written "RTX4060", as cards are named.
+                Some(last)
+                    if matches!(last.as_str(), "RTX" | "GTX" | "RX")
+                        && token.chars().all(|c| c.is_ascii_digit()) =>
+                {
+                    last.push_str(token);
+                }
+                _ => kept.push(token.to_owned()),
+            }
+        }
+        if kept.is_empty() { text.trim().to_owned() } else { kept.join(" ") }
+    }
+
     /// A frame time as the rate it makes and itself, in the columns every
     /// such row shares: "<rate> fps  <time> ms", the time with a decimal
     /// under 100 ms.
@@ -848,11 +882,20 @@ mod sampler {
                     rows.push(line("CPU temp", text, tone));
                 }
             }
-            // What the machine is: the card and the processor by name.
-            for (label, name) in [("GPU model", crate::thermal::gpu_name()), ("CPU model", crate::thermal::cpu_name())] {
+            // What the machine is: the card (its model and memory) and the
+            // processor, short enough for the row.
+            let gpu = crate::thermal::gpu_name().map(|name| {
+                let name = short_name(name);
+                match crate::thermal::gpu_memory_gib() {
+                    Some(gib) => format!("{name} {gib}GB"),
+                    None => name,
+                }
+            });
+            let cpu = crate::thermal::cpu_name().map(short_name);
+            for (label, name) in [("GPU model", gpu), ("CPU model", cpu)] {
                 if let Some(name) = name {
                     let room = COLUMNS.saturating_sub(label.chars().count() as u16 + 1);
-                    rows.push(line(label, shortened(name, room), Tone::Dim));
+                    rows.push(line(label, shortened(&name, room), Tone::Dim));
                 }
             }
             // Memory: the process's private memory in the PC's physical
@@ -923,6 +966,14 @@ mod sampler {
     mod tests {
         use super::*;
         use crate::framewarp::{OverlayStats, WarpState};
+
+        #[test]
+        fn device_names_keep_their_model() {
+            assert_eq!(short_name("NVIDIA GeForce RTX 4060 Laptop GPU"), "RTX4060");
+            assert_eq!(short_name("13th Gen Intel(R) Core(TM) i7-13650HX"), "i7-13650HX");
+            assert_eq!(short_name("Intel(R) Arc(TM) A770 Graphics"), "Arc A770");
+            assert_eq!(short_name("AMD Ryzen 7 7800X3D 8-Core Processor"), "Ryzen 7 7800X3D");
+        }
 
         #[test]
         fn vram_rows_distinguish_target_from_dxgi_budget() {
