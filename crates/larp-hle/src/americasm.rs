@@ -355,16 +355,14 @@ fn connect(server: &str, nick: &str, dir: &Path) -> Option<ClientTransport> {
     }
 }
 
-/// Thanks the AmericasM team (the repository's contributors on GitHub).
-/// The fork shows this in the overlay's corner panel; here, where that panel
-/// is not part of the public overlay, it is said in the log and the status.
-fn thanks() {
-    say(
-        "AmericasM multiplayer: thanks to the team behind AmericasM (Vonsek, Dom-in, \
-         LeonardoFangueiro, claude, alecspw, TeamViceM - github.com/Vonsek/AmericasM)"
-            .to_owned(),
-    );
-}
+/// The AmericasM team (the repository's contributors on GitHub), thanked
+/// where the F11 screen's credits show them - not in the status line, which
+/// reports the session.
+pub const CREDITS: [&str; 3] = [
+    "AmericasM multiplayer",
+    "Vonsek, Dom-in, LeonardoFangueiro, claude, alecspw, TeamViceM",
+    "github.com/Vonsek/AmericasM",
+];
 
 fn run(mut server: String, nick: String, dir: PathBuf, commands: Receiver<Command>) {
     update(|s| {
@@ -379,9 +377,11 @@ fn run(mut server: String, nick: String, dir: PathBuf, commands: Receiver<Comman
     let mut world = 0u64;
     let mut reported = Instant::now();
     loop {
-        while let Ok(command) = commands.try_recv() {
-            match command {
-                Command::Toggle => match client.as_mut() {
+        // Every queued command, in order; a closed queue ends the thread
+        // without dropping the command that came with it.
+        loop {
+            match commands.try_recv() {
+                Ok(Command::Toggle) => match client.as_mut() {
                     Some(c) => {
                         c.disconnect("left from the menu");
                         client = None;
@@ -393,7 +393,7 @@ fn run(mut server: String, nick: String, dir: PathBuf, commands: Receiver<Comman
                     }
                     None => client = connect(&server, &nick, &dir),
                 },
-                Command::Connect(endpoint) => {
+                Ok(Command::Connect(endpoint)) => {
                     if let Some(c) = client.as_mut() {
                         c.disconnect("another server was chosen");
                     }
@@ -406,10 +406,9 @@ fn run(mut server: String, nick: String, dir: PathBuf, commands: Receiver<Comman
                     });
                     client = connect(&server, &nick, &dir);
                 }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
             }
-        }
-        if let Err(TryRecvError::Disconnected) = commands.try_recv() {
-            break;
         }
         if let Some(c) = client.as_mut() {
             let PollOutput { events, summary } = c.poll();
@@ -442,7 +441,6 @@ fn run(mut server: String, nick: String, dir: PathBuf, commands: Receiver<Comman
                         say(format!(
                             "AmericasM: connected to {server} as player {local_player_id}"
                         ));
-                        thanks();
                     }
                     ClientEvent::Disconnected { reason } => left = Some(reason),
                     ClientEvent::Chat { sender_name, message, .. } => {
@@ -458,7 +456,14 @@ fn run(mut server: String, nick: String, dir: PathBuf, commands: Receiver<Comman
                 }
             }
             if let Some(reason) = left {
-                say(format!("AmericasM: disconnected: {reason}"));
+                // A server key that changed under the pinned one never
+                // connects until the old pin is forgotten: say how.
+                let hint = if c.last_disconnect_is_tofu_mismatch() {
+                    " (delete known_servers.json in the AmericasM data folder to trust the server's new key)"
+                } else {
+                    ""
+                };
+                say(format!("AmericasM: disconnected: {reason}{hint}"));
                 client = None;
                 update(|s| s.online.clear());
             } else {

@@ -34,6 +34,8 @@ pub const FIRST_PERSON: u32 = 0x200;
 pub const MULTIPLAYER: u32 = 0x1_0000;
 /// The AmericasM session: connect or disconnect (F12).
 pub const MP_TOGGLE: u32 = 0x2_0000;
+/// The AmericasM credits, shown or hidden on the F11 screen (C).
+pub const CREDITS: u32 = 0x4_0000;
 /// Keep each host slot and the selected HID input distinct from Escape
 /// until we compute navigation edges. Only the closing sources get a hold.
 pub(crate) const PAD_BACK: u32 = 0x400;
@@ -171,6 +173,8 @@ pub(super) struct Menu {
     multiplayer_refresh: u32,
     /// The server the F11 list's cursor is on.
     multiplayer_cursor: usize,
+    /// The F11 screen shows the AmericasM credits.
+    multiplayer_credits: bool,
 }
 
 /// The options of settings page `page`, by index into the state's: not one given
@@ -341,7 +345,7 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             crate::americasm::toggle();
         }
         if s.menu.multiplayer {
-            show_multiplayer(s.menu.multiplayer_cursor);
+            show_multiplayer(s.menu.multiplayer_cursor, s.menu.multiplayer_credits);
         }
         return true;
     }
@@ -354,7 +358,7 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             if multiplayer_loaded() && crate::americasm::snapshot().servers.is_empty() {
                 crate::americasm::refresh_servers();
             }
-            show_multiplayer(s.menu.multiplayer_cursor);
+            show_multiplayer(s.menu.multiplayer_cursor, s.menu.multiplayer_credits);
         } else {
             overlay::hide();
         }
@@ -385,10 +389,14 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             if pressed & NEXT_PAGE != 0 {
                 crate::americasm::refresh_servers();
             }
+            if pressed & CREDITS != 0 {
+                s.menu.multiplayer_credits = !s.menu.multiplayer_credits;
+                show_multiplayer(s.menu.multiplayer_cursor, s.menu.multiplayer_credits);
+            }
             // Redrawn a few times a second while the session's numbers change.
             s.menu.multiplayer_refresh = (s.menu.multiplayer_refresh + 1) % 15;
             if s.menu.multiplayer_refresh == 0 {
-                show_multiplayer(s.menu.multiplayer_cursor);
+                show_multiplayer(s.menu.multiplayer_cursor, s.menu.multiplayer_credits);
             }
         }
         return true;
@@ -1022,6 +1030,8 @@ fn show_controls(s: &State) {
 /// The panel for the menu as it stands, shown from the next present.
 /// Servers the F11 screen lists at once; the list scrolls past them.
 const MP_SERVERS: usize = 8;
+/// The F11 panel's widest: room for a long server entry, still one screen.
+const MP_COLUMNS_MAX: u16 = 120;
 
 /// The F11 screen's only line until the game's world has loaded.
 const MP_WAITING: &str = "Aguardando jogo carregar...";
@@ -1043,9 +1053,10 @@ fn multiplayer_loaded() -> bool {
 }
 
 /// The F11 AmericasM screen: the session's state and numbers, the
-/// masterlist's servers with the cursor, the last chat lines, and the keys
-/// it answers.
-fn show_multiplayer(cursor: usize) {
+/// masterlist's servers with the cursor, the last chat lines, the credits
+/// when asked for, and the keys it answers. The panel is as wide as its
+/// widest row needs, so a server entry shows whole.
+fn show_multiplayer(cursor: usize, credits: bool) {
     if !multiplayer_loaded() {
         let rows = vec![
             row(Band::Title, vec![span(1, "AmericasM", Tone::Heading)]),
@@ -1096,28 +1107,27 @@ fn show_multiplayer(cursor: usize) {
             )],
         ),
     ];
+    // The server rows' right-hand text waits for the panel's width: it is
+    // right-aligned once every row is in (below).
+    let mut right: Vec<(usize, String)> = Vec::new();
     if snap.servers.is_empty() {
         rows.push(line("Tab fetches the list.".to_owned(), Tone::Dim));
     } else {
         let top = if cursor >= MP_SERVERS { cursor + 1 - MP_SERVERS } else { 0 };
         for (i, entry) in snap.servers.iter().enumerate().skip(top).take(MP_SERVERS) {
             let chosen = i == cursor;
-            let name: String = entry.name.chars().take(30).collect();
             rows.push(Row {
                 band: if chosen { Band::Selected } else { Band::Plain },
-                spans: vec![
-                    span(
-                        LABEL_AT,
-                        format!("{} {name:<30}", if chosen { ">" } else { " " }),
-                        if chosen { Tone::Heading } else { Tone::Text },
-                    ),
-                    span(
-                        VALUE_AT,
-                        format!("{:<21} {:>3}/{:<3}", entry.endpoint, entry.players, entry.max_players),
-                        Tone::Dim,
-                    ),
-                ],
+                spans: vec![span(
+                    LABEL_AT,
+                    format!("{} {}", if chosen { ">" } else { " " }, entry.name),
+                    if chosen { Tone::Heading } else { Tone::Text },
+                )],
             });
+            right.push((
+                rows.len() - 1,
+                format!("{} {:>3}/{:<3}", entry.endpoint, entry.players, entry.max_players),
+            ));
         }
     }
     rows.push(row(Band::Rule, Vec::new()));
@@ -1153,12 +1163,52 @@ fn show_multiplayer(cursor: usize) {
             rows.push(line(text, Tone::Text));
         }
     }
-    rows.push(row(Band::Rule, Vec::new()));
+    if credits {
+        rows.push(rule());
+        rows.push(row(Band::Plain, vec![span(LABEL_AT, "Credits", Tone::Heading)]));
+        for text in crate::americasm::CREDITS {
+            rows.push(line(text.to_owned(), Tone::Text));
+        }
+    }
+    rows.push(rule());
     rows.push(line(
-        "F11 close   Enter connect   Tab refresh   F12 connect/disconnect".to_owned(),
+        "F11 close  Enter connect  Tab refresh  F12 on/off  C credits".to_owned(),
         Tone::Dim,
     ));
-    overlay::show(Panel { columns: COLUMNS, rows });
+    // Wide enough for the left and right halves of every server row with a
+    // gap between them, and for the longest plain row.
+    let mut columns = rows_columns(&rows);
+    for (at, text) in &right {
+        let left_end = rows[*at]
+            .spans
+            .first()
+            .map_or(0, |s| usize::from(s.column) + s.text.chars().count());
+        let needed = left_end + 2 + text.chars().count() + 1;
+        columns = columns.max(narrow(needed));
+    }
+    for (at, text) in right {
+        let column = columns.saturating_sub(narrow(text.chars().count()) + 1);
+        rows[at].spans.push(span(column, text, Tone::Dim));
+    }
+    overlay::show(Panel { columns, rows });
+}
+
+/// `columns` as the panel width: never under the menu's own width, never
+/// past what one screen shows.
+fn narrow(columns: usize) -> u16 {
+    u16::try_from(columns).unwrap_or(u16::MAX).clamp(COLUMNS, MP_COLUMNS_MAX)
+}
+
+/// The F11 panel's width for `rows` as they are: past the widest span's
+/// end, with a margin.
+fn rows_columns(rows: &[Row]) -> u16 {
+    let widest = rows
+        .iter()
+        .flat_map(|row| &row.spans)
+        .map(|span| usize::from(span.column) + span.text.chars().count())
+        .max()
+        .unwrap_or(0);
+    narrow(widest + 2)
 }
 
 fn show(s: &mut State) {

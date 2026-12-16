@@ -428,8 +428,9 @@ fn menu_chord(pads: &[Option<PadState>; PADS], hid: Option<PadState>) -> bool {
 /// Menu inputs held on the host's pads (joined) and keyboard.
 fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
     use crate::settings as menu;
-    // Virtual keys: F10, F11, F12, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 13] = [
+    // Virtual keys: F10, F11, F12, F7, the arrows, Enter, Escape, Tab, Page Up,
+    // Page Down, and C (the F11 screen's credits).
+    const KEYS: [(u8, u32); 14] = [
         (0x79, menu::TOGGLE),
         (0x7A, menu::MULTIPLAYER),
         (0x7B, menu::MP_TOGGLE),
@@ -443,6 +444,7 @@ fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
         (0x09, menu::NEXT_PAGE),
         (0x21, menu::PREV_PAGE),
         (0x22, menu::NEXT_PAGE),
+        (0x43, menu::CREDITS),
     ];
     const BUTTONS: [(u32, u32); 7] = [
         (UP, menu::UP),
