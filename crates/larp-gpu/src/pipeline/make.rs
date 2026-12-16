@@ -362,6 +362,9 @@ pub(crate) struct Pending {
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_PREDICTED`]).
     preload_tier: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
+    /// The host compiled it, rather than loading its blob: counted in the
+    /// batch's average make time ([`COMPILE_NS`]).
+    compiled: AtomicBool,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -417,6 +420,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             preload_tier: AtomicU8::new(tier),
             made: OnceLock::new(),
+            compiled: AtomicBool::new(false),
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -438,6 +442,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             preload_tier: AtomicU8::new(TIER_NONE),
             made: OnceLock::new(),
+            compiled: AtomicBool::new(false),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -501,20 +506,25 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
-        let host = || match &self.base {
-            _ if self.shaders.iter().any(|shader| left_out_on_amd(&shader.hash)) => {
-                tracing::info!(pipeline = %self.key, "skipping AMD glass prepass (LARP_AMD_GLASS_PREPASS=1 forces compilation)");
-                None
-            }
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
-            Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
-                if let Some(p) = &made {
-                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
-                    #[cfg(feature = "diagnostics")]
-                    crate::draw::quad_variant_made(p.quad_stage);
+        let host = || {
+            // The host compiles it here (a blob loaded from disk does not
+            // reach this): the batch's average counts this, not a load.
+            self.compiled.store(true, Ordering::Relaxed);
+            match &self.base {
+                _ if self.shaders.iter().any(|shader| left_out_on_amd(&shader.hash)) => {
+                    tracing::info!(pipeline = %self.key, "skipping AMD glass prepass (LARP_AMD_GLASS_PREPASS=1 forces compilation)");
+                    None
                 }
-                made
+                None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+                Some(base) => {
+                    let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                    if let Some(p) = &made {
+                        tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
+                        #[cfg(feature = "diagnostics")]
+                        crate::draw::quad_variant_made(p.quad_stage);
+                    }
+                    made
+                }
             }
         };
         // A graphics pipeline nothing has asked for is made only for its
@@ -2069,6 +2079,13 @@ fn capture_ready_graphics(dir: &std::path::Path) {
 /// Pipelines made of those ever queued (by workers and by title threads).
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
+/// The host's time making the batch's pipelines (ns), and how many it made:
+/// the panel's average ([`average_text`]). Only pipelines the host compiled
+/// are in them, not blobs loaded from disk, and they start again with the
+/// batch ([`progress`]).
+static COMPILE_NS: AtomicU64 = AtomicU64::new(0);
+static COMPILES: AtomicU64 = AtomicU64::new(0);
+
 /// One left the queue made.
 fn finished() {
     FINISHED.fetch_add(1, Ordering::Relaxed);
@@ -2218,7 +2235,10 @@ fn progress() {
                     super::shed_dxil();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
+                    // The next batch's count and average start here.
                     batch_from = FINISHED.load(Ordering::Relaxed);
+                    COMPILE_NS.store(0, Ordering::Relaxed);
+                    COMPILES.store(0, Ordering::Relaxed);
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }
@@ -2230,16 +2250,31 @@ fn progress() {
             let at_phases = AT_PHASES.load(Ordering::Relaxed);
             let visible = pipeline_banner_visible(&banner, hide_banner, hold, at_phases, waiting, of);
             // Read the actual admission decision, including its recovery
-            // thresholds. Never poll Windows or hold QUEUE during rendering.
-            let pressure = if visible && waiting != 0 && bulk_building() {
-                QUEUE.lock().unwrap_or_else(|e| e.into_inner())
-                    .pressure(WORKERS.load(Ordering::Relaxed) as usize)
+            // thresholds, and the pipeline being made now in the same lock
+            // section. Never poll Windows or hold QUEUE during rendering.
+            let (pressure, next) = if visible && waiting != 0 {
+                let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                let pressure = if bulk_building() {
+                    queue.pressure(WORKERS.load(Ordering::Relaxed) as usize)
+                } else {
+                    None
+                };
+                (pressure, queue.front())
             } else {
-                None
+                (None, None)
             };
-            if visible && shown != Some((made, of, pressure)) {
-                shown = Some((made, of, pressure));
-                crate::overlay::show_at_top(progress_panel(made, of, pressure));
+            // The containers the host compiles it from, summed outside the
+            // queue's lock.
+            let compiling = next.map(|p| Compiling {
+                key: p.key().to_owned(),
+                bytes: p.shaders.iter().map(|s| s.container.len() as u64).sum(),
+            });
+            let count = COMPILES.load(Ordering::Relaxed);
+            let average = (count > 0).then(|| (COMPILE_NS.load(Ordering::Relaxed), count));
+            let panel = (made, of, pressure, average, compiling.as_ref().map(|c| (c.key.clone(), c.bytes)));
+            if visible && shown.as_ref() != Some(&panel) {
+                crate::overlay::show_at_top(progress_panel(made, of, pressure, compiling.as_ref(), average));
+                shown = Some(panel);
             } else if !visible && shown.take().is_some() {
                 crate::overlay::hide_top();
             }
@@ -2251,12 +2286,29 @@ fn progress() {
     }
 }
 
-/// The progress panel: the count, and a bar under it.
-fn progress_panel(made: u64, of: u64, pressure: Option<Pressure>) -> crate::overlay::Panel {
+/// The pipeline a worker is making now, for the progress panel: what
+/// identifies it, and the bytes of the shader containers the host compiles
+/// from.
+#[derive(Clone, PartialEq, Eq)]
+struct Compiling {
+    key: String,
+    bytes: u64,
+}
+
+/// The progress panel: the count, a bar with its percentage in it, what is
+/// being made now, the batch's average make time, and memory pressure.
+fn progress_panel(
+    made: u64,
+    of: u64,
+    pressure: Option<Pressure>,
+    compiling: Option<&Compiling>,
+    average: Option<(u64, u64)>,
+) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 40;
     let count = format!("{made} / {of}");
     let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
+    let percent = (of != 0).then(|| format!("{}%", (made * 100 / of).min(100)));
     let mut panel = Panel {
         columns: COLUMNS,
         rows: vec![
@@ -2269,10 +2321,35 @@ fn progress_panel(made: u64, of: u64, pressure: Option<Pressure>) -> crate::over
             },
             Row {
                 band: Band::Meter { parts: vec![(filled, crate::overlay::accent_rgb())], mark: None, thick: 4 },
-                spans: Vec::new(),
+                // Over the bar: the share made so far, centred.
+                spans: percent
+                    .map(|text| Span {
+                        column: (COLUMNS - text.len() as u16) / 2,
+                        text,
+                        tone: Tone::Text,
+                    })
+                    .into_iter()
+                    .collect(),
             },
         ],
     };
+    if let Some(Compiling { key, bytes }) = compiling {
+        let size = size_text(*bytes);
+        let key_room = usize::from(COLUMNS).saturating_sub(size.len() + 1);
+        panel.rows.push(Row {
+            band: Band::Plain,
+            spans: vec![
+                Span { column: 0, text: shortened(key, key_room), tone: Tone::Text },
+                Span { column: COLUMNS - size.len() as u16, text: size, tone: Tone::Value },
+            ],
+        });
+    }
+    if let Some((ns, count)) = average.filter(|&(_, count)| count != 0) {
+        panel.rows.push(Row {
+            band: Band::Plain,
+            spans: vec![Span { column: 0, text: average_text(ns, count), tone: Tone::Text }],
+        });
+    }
     if let Some(Pressure { resource, slots }) = pressure {
         let resource = match resource {
             super::MemoryLimit::Commit => "Windows commit",
@@ -2289,6 +2366,35 @@ fn progress_panel(made: u64, of: u64, pressure: Option<Pressure>) -> crate::over
         });
     }
     panel
+}
+
+/// `text` cut to `width` columns, its end marked with "..." when it is.
+fn shortened(text: &str, width: usize) -> String {
+    if text.len() <= width {
+        return text.to_owned();
+    }
+    if width <= 3 {
+        return text[..width].to_owned();
+    }
+    format!("{}...", &text[..width - 3])
+}
+
+/// Bytes as the panel says them.
+fn size_text(bytes: u64) -> String {
+    if bytes >= 1 << 20 {
+        format!("{:.1} MiB", bytes as f64 / (1 << 20) as f64)
+    } else if bytes >= 1 << 10 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// "avg 123 ms (7)": the mean host make time of the batch's real compiles
+/// ([`COMPILE_NS`], [`COMPILES`]), rounded to the millisecond, and their count.
+fn average_text(ns: u64, count: u64) -> String {
+    let mean_ms = (u128::from(ns) + u128::from(count) * 500_000) / (u128::from(count) * 1_000_000);
+    format!("avg {mean_ms} ms ({count})")
 }
 
 /// Title pipelines created (with shaders): graphics and mesh, compute.
@@ -2448,6 +2554,25 @@ impl Queue {
             resource: self.tighter,
             slots,
         })
+    }
+
+    /// The pipeline a worker would take next, for the progress panel: the
+    /// first still pending entry of each lane, in [`Queue::pop`]'s order.
+    /// Cloned so the panel reads it outside the lock; the scan is bounded
+    /// like [`Queue::pop`]'s.
+    fn front(&self) -> Option<Arc<Pending>> {
+        let front = |lane: &VecDeque<Arc<Pending>>| {
+            lane.iter()
+                .take(GRAPHICS_SCAN)
+                .find(|p| p.pending_state().is_some())
+                .cloned()
+        };
+        front(&self.requested)
+            .or_else(|| front(&self.compute_queued))
+            .or_else(|| front(&self.preload_drawn))
+            .or_else(|| front(&self.preload_shadows))
+            .or_else(|| front(&self.preload_other))
+            .or_else(|| front(&self.queued))
     }
 
     // Called under QUEUE immediately before claiming work, including
@@ -3428,7 +3553,14 @@ fn worker_makes(p: &Pending, asked: Instant, make: impl FnOnce(&Pending)) {
     BUSY.fetch_sub(1, Ordering::Relaxed);
     let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
     WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
-    WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+    let elapsed = began.elapsed();
+    WORKER_NS[1].fetch_add(ns(elapsed), Ordering::Relaxed);
+    // A blob loaded from disk is not a compile: only the pipelines the host
+    // made count toward the average.
+    if p.compiled.load(Ordering::Relaxed) {
+        COMPILE_NS.fetch_add(ns(elapsed), Ordering::Relaxed);
+        COMPILES.fetch_add(1, Ordering::Relaxed);
+    }
     finished();
 }
 
@@ -4298,17 +4430,32 @@ mod tests {
             (6527, 2500, "Low available RAM - up to 2 workers"),
         ] {
             assert!(queue.pause_for_memory(2, || Some((commit << 20, phys << 20))));
-            let panel = progress_panel(17, 42, queue.pressure(8));
+            let panel = progress_panel(17, 42, queue.pressure(8), None, None);
             assert_eq!(panel.rows[2].spans[0].text, message);
             assert!(message.len() <= usize::from(panel.columns));
             assert_eq!(queue.pressure(1), None);
         }
         assert_eq!(queue.pressure(2), None);
         assert!(!queue.pause_for_memory(2, || Some((3 * GIB, 3 * GIB))));
-        assert_eq!(progress_panel(17, 42, queue.pressure(8)).rows.len(), 2);
+        assert_eq!(progress_panel(17, 42, queue.pressure(8), None, None).rows.len(), 2);
         assert!(queue.pause_for_memory(2, || Some((GIB, GIB))));
         assert!(queue.pop(0).is_some());
         assert_eq!(queue.pressure(8), None);
+    }
+
+    #[test]
+    fn progress_panel_puts_the_share_in_the_bar_and_names_what_is_compiling() {
+        let compiling = Compiling { key: "0123456789abcdef0123456789abcdef".into(), bytes: 128 * 1024 };
+        let panel = progress_panel(17, 42, None, Some(&compiling), Some((250_000_000, 2)));
+        // 17 of 42, centred over the meter (40% is 3 columns).
+        assert_eq!(panel.rows[1].spans[0].text, "40%");
+        assert_eq!(panel.rows[1].spans[0].column, (panel.columns - 3) / 2);
+        // The key is shortened to leave a column before the right-aligned size.
+        assert_eq!(panel.rows[2].spans[0].text, "0123456789abcdef0123456789a...");
+        assert_eq!(panel.rows[2].spans[1].text, "128.0 KiB");
+        assert_eq!(panel.rows[2].spans[1].column, panel.columns - 9);
+        assert_eq!(panel.rows[3].spans[0].text, "avg 125 ms (2)");
+        assert_eq!(average_text(123_400_000, 1), "avg 123 ms (1)");
     }
 
     #[test]

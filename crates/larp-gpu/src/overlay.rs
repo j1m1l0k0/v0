@@ -65,7 +65,7 @@ pub enum Band {
     /// the left (each's length in 65,535ths of the track, and its colour),
     /// and a light mark across the row's height at `mark` (the same
     /// scale). The row is three pixels higher than the bar. Its spans are
-    /// not drawn.
+    /// drawn over the bar.
     Meter { parts: Vec<(u16, [u8; 3])>, mark: Option<u16>, thick: u8 },
 }
 
@@ -618,8 +618,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                     let x = along(u64::from(*mark)).min(right - one);
                     fill(x, y0, x + one, y1, p.fg);
                 }
-                y += rh;
-                continue;
+                // Its spans are drawn over the bar, below.
             }
             Band::Plain | Band::Head | Band::Slider { selected: false, .. } => {}
         }
@@ -1114,6 +1113,36 @@ mod theme_tests {
             let i = (y * image.width + x) as usize;
             image.pixels[i] != blank.pixels[i]
         }));
+    }
+
+    #[test]
+    fn meter_row_spans_draw_over_the_bar_and_advance_the_row_once() {
+        let look = Look::corner(1.0);
+        let meter = || Band::Meter { parts: vec![(u16::MAX, [1, 2, 3])], mark: None, thick: 8 };
+        let row = |band, spans| Row { band, spans };
+
+        // A span on a meter row is drawn, over the bar's part.
+        let mark = Span { column: 2, text: "H".into(), tone: Tone::Rgb([255, 0, 255]) };
+        let bare = raster(&Panel { columns: 10, rows: vec![row(meter(), vec![])] }, look);
+        let drawn = raster(&Panel { columns: 10, rows: vec![row(meter(), vec![mark])] }, look);
+        assert!(
+            (0..bare.pixels.len()).any(|i| drawn.pixels[i] == [255, 0, 255] && bare.pixels[i] == [1, 2, 3]),
+            "the span is drawn over the bar"
+        );
+
+        // The meter's height is advanced once: the row after it is drawn where
+        // the meter's row ends, as it is on its own one row lower.
+        let text = || vec![Span { column: 0, text: "H".into(), tone: Tone::Text }];
+        let below = |rows| raster(&Panel { columns: 10, rows }, look);
+        let after = below(vec![row(meter(), vec![]), row(Band::Plain, text())]);
+        let alone = below(vec![row(Band::Plain, text())]);
+        let start = top(&Panel { columns: 10, rows: vec![] }, &look) + row_height(&meter(), &look);
+        for y in 0..row_height(&Band::Plain, &look) {
+            let at = |image: &Picture, y: u32| {
+                image.pixels[(y * image.width) as usize..((y + 1) * image.width) as usize].to_vec()
+            };
+            assert_eq!(at(&after, start + y), at(&alone, look.margin + y), "row {y} after the meter");
+        }
     }
 
     #[test]

@@ -72,6 +72,7 @@ pub fn toggle() {
             super::hide_corner();
         }
         Size::Simple | Size::Full => {
+            crate::thermal::start();
             // Preserve collected frame history when switching Simple -> Full
             // and force an immediate redraw on the next frame.
             if let Some(s) = held.as_mut() {
@@ -334,6 +335,21 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
     }
 }
 
+/// The card's temperature as the panel writes it ("62 C  1200 RPM"), and
+/// whether it is at the card's warning temperature. Shared with the
+/// pipelines' progress panel (`crate::pipeline`).
+pub(crate) fn gpu_temperature(gpu: crate::thermal::Reading) -> (String, bool) {
+    let hot = gpu.warning_celsius.is_some_and(|w| gpu.celsius >= w);
+    let fan = gpu.fan_rpm.map(|rpm| format!("  {rpm} RPM")).unwrap_or_default();
+    (format!("{:.0} C{fan}", gpu.celsius), hot)
+}
+
+/// The processors' temperature as the panel writes it, and whether it is hot
+/// (90 C). Shared with the pipelines' progress panel.
+pub(crate) fn cpu_temperature(cpu: crate::thermal::Reading) -> (String, bool) {
+    (format!("{:.0} C", cpu.celsius), cpu.celsius >= 90.0)
+}
+
 mod sampler {
     use std::collections::VecDeque;
     use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
@@ -341,7 +357,7 @@ mod sampler {
 
     use super::super::{Band, CornerOutput, Panel, Place as OverlayPlace, Prepared, Row, Span, Tone, mark_shown, prepare_corner};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, toggles};
+    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, cpu_temperature, gpu_temperature, toggles};
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
@@ -539,6 +555,7 @@ mod sampler {
         if Size::of(toggles()) == Size::Off {
             return;
         }
+        crate::thermal::start();
         let mut held = lock();
         let t = TOGGLES.load(Ordering::Acquire);
         if Size::of(t) == Size::Off {
@@ -803,6 +820,20 @@ mod sampler {
                     rows.push(line("busiest thread", format!("{busiest:.0}%"), tone));
                 } else {
                     rows.push(line("busiest thread", "-", Tone::Dim));
+                }
+            }
+            // The card's and the processors' temperatures (`crate::thermal`):
+            // Windows' adapter data and the ACPI thermal zones.
+            if let Some(t) = crate::thermal::fresh() {
+                if let Some(gpu) = t.gpu {
+                    let (text, hot) = gpu_temperature(gpu);
+                    let tone = if hot { Tone::Fixed } else { Tone::Value };
+                    rows.push(line("GPU temp", text, tone));
+                }
+                if let Some(cpu) = t.cpu {
+                    let (text, hot) = cpu_temperature(cpu);
+                    let tone = if hot { Tone::Fixed } else { Tone::Value };
+                    rows.push(line("CPU temp", text, tone));
                 }
             }
             // Memory: the process's private memory in the PC's physical
