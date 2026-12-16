@@ -1150,26 +1150,33 @@ fn multiplayer_panel(snap: &crate::americasm::Snapshot, cursor: usize, page: usi
         }
         MP_PAGE_PLAYERS => {
             rows.push(mp_section("Players online"));
+            rows.push(field("You", or_dash(&snap.nick), Tone::Value));
             if snap.online.is_empty() {
-                rows.push(line("Waiting for the others' positions.".to_owned(), Tone::Dim));
+                rows.push(line("Nobody else online yet.".to_owned(), Tone::Dim));
             } else {
                 for (i, mark) in snap.online.iter().take(MP_ONLINE).enumerate() {
                     let dot = if i < 9 { char::from(b'1' + i as u8) } else { 'o' };
+                    let place = if mark.has_position() {
+                        format!("{:>7.0}, {:>7.0}", mark.x, mark.z)
+                    } else {
+                        "no position yet".to_owned()
+                    };
                     rows.push(line(
-                        format!(
-                            "{dot} {:<24} {:>7.0}, {:>7.0}",
-                            shortened(&mark.name, 24),
-                            mark.x,
-                            mark.z
-                        ),
+                        format!("{dot} {:<24} {place}", shortened(&mark.name, 24)),
                         Tone::Text,
                     ));
                 }
-                for text in crate::americasm::radar_lines(&snap.online, 56, MP_RADAR) {
-                    rows.push(line(text, Tone::Value));
+                if snap.online.iter().any(crate::americasm::PlayerMark::has_position) {
+                    for text in crate::americasm::radar_lines(&snap.online, 56, MP_RADAR) {
+                        rows.push(line(text, Tone::Value));
+                    }
+                    rows.push(line("Map: X right, Z up".to_owned(), Tone::Dim));
                 }
-                rows.push(line("Map: X right, Z up".to_owned(), Tone::Dim));
             }
+            rows.push(line(
+                "World sync is not applied yet: peers are listed, not spawned.".to_owned(),
+                Tone::Dim,
+            ));
         }
         MP_PAGE_CHAT => {
             rows.push(mp_section("Chat"));
@@ -2027,5 +2034,41 @@ mod tests {
         assert_eq!(row.spans[1].text, "136.148.214.244:30120   1/128");
         let end = usize::from(row.spans[1].column) + row.spans[1].text.chars().count();
         assert_eq!(end, usize::from(panel.columns) - 1);
+    }
+
+    /// The players page lists every tracked peer by name - with its
+    /// position once one arrived - and the local player first.
+    #[test]
+    fn multiplayer_players_page_lists_names_before_positions() {
+        use crate::americasm::{PlayerMark, Snapshot};
+        let mut snap = Snapshot::default();
+        snap.nick = "me".to_owned();
+        snap.online = vec![
+            PlayerMark {
+                name: "amy".to_owned(),
+                x: f32::NAN,
+                z: f32::NAN,
+            },
+            PlayerMark {
+                name: "zed".to_owned(),
+                x: 12.0,
+                z: -7.0,
+            },
+        ];
+        let panel = multiplayer_panel(&snap, 0, MP_PAGE_PLAYERS);
+        let rows: Vec<String> = panel
+            .rows
+            .iter()
+            .map(|r| r.spans.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" "))
+            .collect();
+        assert!(rows.iter().any(|r| r.contains("You") && r.contains("me")), "{rows:?}");
+        assert!(
+            rows.iter().any(|r| r.contains("amy") && r.contains("no position yet")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|r| r.contains("zed") && r.contains("12") && r.contains("-7")),
+            "{rows:?}"
+        );
     }
 }

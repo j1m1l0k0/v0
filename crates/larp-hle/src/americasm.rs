@@ -15,6 +15,7 @@
 //! runs on the host side of the process, so the title's sockets do not
 //! affect it.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -23,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use americasm_proto::browser::parse_server_listings_json;
 use americasm_proto::client::{ClientEvent, ClientTransport, PollOutput};
+use americasm_proto::{PlayerId, RemotePlayer};
 use windows_sys::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WinHttpCloseHandle, WinHttpConnect,
     WinHttpOpen, WinHttpOpenRequest, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
@@ -65,6 +67,31 @@ pub struct PlayerMark {
     pub z: f32,
 }
 
+impl PlayerMark {
+    /// Whether a pose arrived for them (the first snapshot has not, yet).
+    pub fn has_position(&self) -> bool {
+        self.x.is_finite() && self.z.is_finite()
+    }
+}
+
+/// The tracked remote players as marks, by name: every peer the session
+/// knows, with a position once a snapshot arrived (not a number before).
+fn player_marks(players: &BTreeMap<PlayerId, RemotePlayer>) -> Vec<PlayerMark> {
+    let mut marks: Vec<PlayerMark> = players
+        .values()
+        .map(|player| {
+            let state = player.latest_state();
+            PlayerMark {
+                name: player.nickname.clone(),
+                x: state.map_or(f32::NAN, |s| s.pos[0]),
+                z: state.map_or(f32::NAN, |s| s.pos[2]),
+            }
+        })
+        .collect();
+    marks.sort_by(|a, b| a.name.cmp(&b.name));
+    marks
+}
+
 /// The session's command queue; `None` until [`start`] ran.
 static COMMANDS: OnceLock<Sender<Command>> = OnceLock::new();
 
@@ -82,7 +109,7 @@ pub struct Snapshot {
     pub max_players: u32,
     /// World-sync events received so far (not applied yet).
     pub world: u64,
-    /// The remote players as last polled, with their positions.
+    /// The remote players as last polled: name, and position once one arrived.
     pub online: Vec<PlayerMark>,
     /// The newest chat lines, oldest first.
     pub chat: Vec<String>,
@@ -412,27 +439,16 @@ fn run(mut server: String, nick: String, dir: PathBuf, commands: Receiver<Comman
         }
         if let Some(c) = client.as_mut() {
             let PollOutput { events, summary } = c.poll();
-            // The others' newest poses, for the HUD's list and mini-map:
-            // the ped's ground position (X, Z), which the protocol keeps
-            // for every remote player whether or not the world sync is
-            // applied.
-            let marks: Vec<PlayerMark> = c
-                .remote_players()
-                .values()
-                .filter_map(|player| {
-                    let state = player.latest_state()?;
-                    Some(PlayerMark {
-                        name: player.nickname.clone(),
-                        x: state.pos[0],
-                        z: state.pos[2],
-                    })
-                })
-                .collect();
+            // Every peer the session tracks, for the HUD's list and
+            // mini-map: the ped's ground position (X, Z) once a snapshot
+            // arrived - the protocol keeps it whether or not the world
+            // sync is applied.
+            let online = player_marks(c.remote_players());
             update(|s| {
                 s.rtt_ms = summary.rtt_ms;
                 s.players = summary.player_count as u32;
                 s.max_players = summary.max_players.into();
-                s.online = marks;
+                s.online = online;
             });
             let mut left = None;
             for event in events {
@@ -584,5 +600,31 @@ mod tests {
             (0..10).map(|i| mark(&format!("p{i}"), i as f32 * 10.0, 0.0)).collect();
         let grid = radar_lines(&marks, 10, 3);
         assert_eq!(grid[1].chars().last(), Some('o'));
+    }
+
+    /// Every tracked peer is listed by name, a position once one arrives;
+    /// the list is by name, not by the server's ids.
+    #[test]
+    fn player_marks_list_every_peer_by_name_with_a_position_once_one_arrives() {
+        use americasm_proto::{PlayerState, RemotePlayer};
+        let mut players = BTreeMap::new();
+        players.insert(PlayerId(2), RemotePlayer::new(PlayerId(2), "zed", 0));
+        players.insert(PlayerId(1), RemotePlayer::new(PlayerId(1), "amy", 0));
+        players.get_mut(&PlayerId(2)).unwrap().push_snapshot(
+            PlayerState {
+                pos: [1.0, 2.0, 3.0],
+                ..PlayerState::default()
+            },
+            0,
+        );
+        let marks = player_marks(&players);
+        assert_eq!(
+            marks.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["amy", "zed"]
+        );
+        assert!(!marks[0].has_position());
+        assert!(marks[1].has_position());
+        // The ground plane: X and Z, Y (up) left out.
+        assert_eq!((marks[1].x, marks[1].z), (1.0, 3.0));
     }
 }
