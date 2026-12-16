@@ -66,7 +66,14 @@ impl Source {
 }
 pub const ASSET_NAME: &str = "vodka-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The version this launcher is: the release it was built for
+/// (`VODKA_LAUNCHER_VERSION`, which the build workflow sets to the release
+/// version) or the crate's own version for a local build. Without this the
+/// launcher would always say 0.7.5 and offer an update right after taking one.
+pub const CURRENT_VERSION: &str = match option_env!("VODKA_LAUNCHER_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 const MAX_RELEASE_ZIP: u64 = 256 * 1024 * 1024;
 const MAX_RELEASE_MEMBER: u64 = 128 * 1024 * 1024;
