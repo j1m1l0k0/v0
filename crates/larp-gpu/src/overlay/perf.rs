@@ -628,6 +628,33 @@ mod sampler {
         out
     }
 
+    /// The hardware block at the top of the full panel: the card's model
+    /// (with its memory) and the processor's, short enough for their rows.
+    fn hardware_rows(gpu: Option<String>, cpu: Option<String>) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for (label, name) in [("GPU model", gpu), ("CPU model", cpu)] {
+            if let Some(name) = name {
+                let room = COLUMNS.saturating_sub(label.chars().count() as u16 + 1);
+                rows.push(line(label, shortened(&name, room), Tone::Dim));
+            }
+        }
+        rows
+    }
+
+    /// The compilation block at the bottom of the full panel: the host
+    /// pipelines finished so far, and while any is queued, those being made
+    /// now and those queued behind them (the queue's count holds both).
+    fn compilation_rows(finished: u64, making: u64, waiting: u64) -> Vec<Row> {
+        // Both labels take nine columns and the space before their value.
+        let room = COLUMNS.saturating_sub(10);
+        let mut rows = vec![line("pipelines", shortened(&finished.to_string(), room), Tone::Value)];
+        if waiting > 0 {
+            let text = format!("{making} now, {} queued", waiting.saturating_sub(making));
+            rows.push(line("compiling", shortened(&text, room), Tone::Fixed));
+        }
+        rows
+    }
+
     /// The model part of a device name, for a narrow row: the vendor and
     /// marketing words go ("NVIDIA GeForce RTX 4060 Laptop GPU" is "RTX
     /// 4060", "13th Gen Intel(R) Core(TM) i7-13650HX" is "i7-13650HX"), and
@@ -820,6 +847,17 @@ mod sampler {
                 }
                 return Panel { columns: COLUMNS, rows };
             }
+            // What the machine is, leading the full panel: the card (its
+            // model and memory) and the processor, short enough for the row.
+            let gpu = crate::thermal::gpu_name().map(|name| {
+                let name = short_name(name);
+                match crate::thermal::gpu_memory_gib() {
+                    Some(gib) => format!("{name} {gib}GB"),
+                    None => name,
+                }
+            });
+            let cpu = crate::thermal::cpu_name().map(short_name);
+            rows.splice(0..0, hardware_rows(gpu, cpu));
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
@@ -882,22 +920,6 @@ mod sampler {
                     rows.push(line("CPU temp", text, tone));
                 }
             }
-            // What the machine is: the card (its model and memory) and the
-            // processor, short enough for the row.
-            let gpu = crate::thermal::gpu_name().map(|name| {
-                let name = short_name(name);
-                match crate::thermal::gpu_memory_gib() {
-                    Some(gib) => format!("{name} {gib}GB"),
-                    None => name,
-                }
-            });
-            let cpu = crate::thermal::cpu_name().map(short_name);
-            for (label, name) in [("GPU model", gpu), ("CPU model", cpu)] {
-                if let Some(name) = name {
-                    let room = COLUMNS.saturating_sub(label.chars().count() as u16 + 1);
-                    rows.push(line(label, shortened(&name, room), Tone::Dim));
-                }
-            }
             // Memory: the process's private memory in the PC's physical
             // memory (`crate::host::private_resident`); the card's own memory in
             // use, the target the layer aims to stay under
@@ -924,10 +946,7 @@ mod sampler {
             // made, those being made now and those queued behind them (the
             // queue's count holds both).
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
-            rows.push(line("pipelines", format!("{}", made + loaded), Tone::Value));
-            if waiting > 0 {
-                rows.push(line("compiling", format!("{making} now, {} queued", waiting.saturating_sub(making)), Tone::Fixed));
-            }
+            rows.extend(compilation_rows(made + loaded, making, waiting));
             Panel { columns: COLUMNS, rows }
         }
     }
@@ -973,6 +992,64 @@ mod sampler {
             assert_eq!(short_name("13th Gen Intel(R) Core(TM) i7-13650HX"), "i7-13650HX");
             assert_eq!(short_name("Intel(R) Arc(TM) A770 Graphics"), "Arc A770");
             assert_eq!(short_name("AMD Ryzen 7 7800X3D 8-Core Processor"), "Ryzen 7 7800X3D");
+        }
+
+        #[test]
+        fn hardware_rows_fit_and_are_cut_to_the_columns() {
+            let rows = hardware_rows(Some("RTX4060 8GB".into()), Some("i7-13650HX".into()));
+            assert_eq!(
+                rows,
+                [line("GPU model", "RTX4060 8GB", Tone::Dim), line("CPU model", "i7-13650HX", Tone::Dim)]
+            );
+            assert!(hardware_rows(None, None).is_empty());
+            let long = hardware_rows(Some("RTX 4090 ".repeat(8)), Some("a long processor name ".repeat(4)));
+            assert_eq!(long.len(), 2);
+            for row in long {
+                let value = &row.spans[1];
+                assert!(row.spans[0].text.len() < value.column as usize);
+                assert_eq!(value.column as usize + value.text.chars().count(), COLUMNS as usize);
+                assert!(value.text.ends_with("..."));
+            }
+        }
+
+        #[test]
+        fn hardware_leads_the_full_panel_and_compilation_closes_it() {
+            let mut s = Sampler::new(Size::Full as u32, Instant::now());
+            s.times.extend([5.0; GRAPH]);
+            let panel = s.panel();
+            let head = panel.rows.iter().position(|row| row.band == Band::Head).expect("a head row");
+            // Nothing but the machine's model rows stands above the rate.
+            assert!(panel.rows[..head].iter().all(|row| {
+                matches!(row.spans.first().map(|span| span.text.as_str()), Some("GPU model" | "CPU model"))
+            }));
+            let pipelines = panel.rows.iter().position(|row| {
+                row.spans.first().is_some_and(|span| span.text == "pipelines")
+            });
+            assert!(pipelines.is_some_and(|at| at > head), "the compilation block closes the panel");
+            // The simple panel has neither block.
+            let simple = Sampler::new(Size::Simple as u32, Instant::now()).panel();
+            assert!(simple.rows.iter().all(|row| {
+                !matches!(
+                    row.spans.first().map(|span| span.text.as_str()),
+                    Some("GPU model" | "CPU model" | "pipelines" | "compiling")
+                )
+            }));
+        }
+
+        #[test]
+        fn compilation_rows_report_finished_and_the_queue_depth() {
+            assert_eq!(
+                compilation_rows(12_345, 3, 17),
+                [line("pipelines", "12345", Tone::Value), line("compiling", "3 now, 14 queued", Tone::Fixed)]
+            );
+            // An idle queue has only the finished count.
+            assert_eq!(compilation_rows(7, 0, 0), [line("pipelines", "7", Tone::Value)]);
+            // The longest counts stay within the columns.
+            for row in compilation_rows(u64::MAX, u64::MAX, u64::MAX) {
+                let value = &row.spans[1];
+                assert!(row.spans[0].text.len() < value.column as usize);
+                assert_eq!(value.column as usize + value.text.chars().count(), COLUMNS as usize);
+            }
         }
 
         #[test]
