@@ -154,6 +154,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         allow_tearing: false,
         vsync: true,
         async_compute: false,
+        vfs_cache: false,
         weather_fix: true,
         rain_fix: true,
         gpu_crash_diagnostics: true,
@@ -218,6 +219,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
 
     expected.extend([
         ("LARP_ASYNC_COMPUTE", "0"),
+        ("LARP_VFS", "0"),
         ("LARP_DLSS_PRESET", "K"),
         ("LARP_DSTORAGE_CACHE_GB", "0"),
         ("LARP_DS_HAPTICS", "0"),
@@ -461,7 +463,7 @@ const MANAGED: &str = "
     STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
     DLSS_INT8 DLSS_INT8_DIR OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE
-    WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
+    VFS WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
     KEPT_MIPS_MB DSTORAGE_CACHE_GB RESOLUTION DISPLAY_MODE HDR FRAME_RATE UPSCALER
     UPSCALER_SCALE SHARPENING SHARPENER RR FRAME_GENERATION FRAME_GENERATOR REFLEX
     FRAME_WARP_MAX_DEG TEXTURE_DETAIL DEPTH_OF_FIELD FIRST_PERSON VIGNETTE AIM_VIGNETTE DARK_EDGES

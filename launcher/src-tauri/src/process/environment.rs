@@ -90,6 +90,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_NO_TEARING",
     "LARP_VSYNC",
     "LARP_ASYNC_COMPUTE",
+    "LARP_VFS",
     "LARP_WEATHER_FIX",
     "LARP_RAIN_FIX",
     "LARP_DS_TRIGGERS",
@@ -433,6 +434,10 @@ pub(super) fn build(
     }
     if !launch.async_compute {
         child.env("LARP_ASYNC_COMPUTE", "0");
+    }
+    // The runtime defaults to the VFS pack; only turning it off needs a value.
+    if !launch.vfs_cache {
+        child.env("LARP_VFS", "0");
     }
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");

@@ -366,6 +366,8 @@ export default {
   "Applying…": "Uygulanıyor…",
   "Arabic": "Arapça",
   "Async Compute Queue": "Eşzamansız hesaplama kuyruğu",
+  "Packed Shader Cache": "Paketlenmiş shader önbelleği",
+  "Stores new shaders in one pack file. Turn off to use separate cache files.": "Yeni shader'ları tek bir paket dosyasında saklar. Ayrı önbellek dosyalarını kullanmak için kapatın.",
   "Asynchronous compute": "Eşzamansız hesaplama",
   "Auto": "Otomatik",
   "Auto (0.2)": "Otomatik (0,2)",

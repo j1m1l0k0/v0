@@ -103,6 +103,9 @@ pub struct LaunchOptions {
     pub allow_tearing: bool,
     pub vsync: bool,
     pub async_compute: bool,
+    /// Keep the shader cache in the VFS pack. Off writes the legacy entry files
+    /// (`LARP_VFS=0`); the runtime's default is the pack.
+    pub vfs_cache: bool,
     pub weather_fix: bool,
     /// Restore missing rainfall during free roam.
     pub rain_fix: bool,
@@ -145,6 +148,7 @@ impl Default for LaunchOptions {
             allow_tearing: true,
             vsync: false,
             async_compute: true,
+            vfs_cache: true,
             weather_fix: false,
             rain_fix: false,
             gpu_crash_diagnostics: false,

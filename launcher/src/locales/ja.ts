@@ -348,6 +348,8 @@ export default {
   "Applying…": "適用しています…",
   "Arabic": "アラビア語",
   "Async Compute Queue": "非同期コンピュートキュー",
+  "Packed Shader Cache": "シェーダーキャッシュのパック",
+  "Stores new shaders in one pack file. Turn off to use separate cache files.": "新しいシェーダーを1つのパックファイルに保存します。オフにすると個別のキャッシュファイルを使用します。",
   "Asynchronous compute": "非同期コンピュート",
   "Auto": "自動",
   "Auto (0.2)": "自動 (0.2)",

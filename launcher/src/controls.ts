@@ -321,6 +321,12 @@ export const launchFields: LaunchFieldMeta[] = [
     unit: 'GB',
   },
   {
+    key: 'vfsCache',
+    label: 'Packed Shader Cache',
+    description: 'Stores new shaders in one pack file. Turn off to use separate cache files.',
+    control: 'toggle',
+  },
+  {
     key: 'mfgUnlocker',
     label: 'Custom MFG-Unlocker DLL',
     description: 'Leave blank to use the built-in file.',
@@ -535,6 +541,7 @@ export const advancedEngineFields: string[] = [
   'cardBudget',
   'keptMipsMb',
   'dstorageCacheGb',
+  'vfsCache',
   'scaling_mode',
   'taa',
   'motion_blur_limit',

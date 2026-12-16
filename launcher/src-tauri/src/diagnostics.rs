@@ -227,6 +227,7 @@ fn report(
             "console": opt.console, "resolution": opt.resolution, "rt": opt.rt,
             "dlssPreset": opt.dlss_preset, "dlssInt8": opt.dlss_int8,
             "useMfgUnlocker": opt.use_mfg_unlocker, "asyncCompute": opt.async_compute,
+            "vfsCache": opt.vfs_cache,
             "disableNativeMods": opt.disable_native_mods, "prepareMode": opt.prepare_mode,
             "lazyPipelines": opt.lazy_pipelines, "gpuCrashDiagnostics": opt.gpu_crash_diagnostics,
             "vsync": opt.vsync, "allowTearing": opt.allow_tearing, "ultrawide": opt.ultrawide,

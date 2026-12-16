@@ -368,6 +368,8 @@ export default {
   "Applying…": "Применение…",
   "Arabic": "Арабский",
   "Async Compute Queue": "Асинхронная очередь вычислений",
+  "Packed Shader Cache": "Упакованный кэш шейдеров",
+  "Stores new shaders in one pack file. Turn off to use separate cache files.": "Хранит новые шейдеры в одном файле-пакете. Отключите, чтобы использовать отдельные файлы кэша.",
   "Asynchronous compute": "Асинхронные вычисления",
   "Auto": "Авто",
   "Auto (0.2)": "Авто (0,2)",

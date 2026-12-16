@@ -60,6 +60,7 @@ export interface LaunchOptions {
   allowTearing: boolean
   vsync: boolean
   asyncCompute: boolean
+  vfsCache: boolean
   weatherFix: boolean
   rainFix: boolean
   gpuCrashDiagnostics: boolean

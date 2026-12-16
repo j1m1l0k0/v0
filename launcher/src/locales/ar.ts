@@ -366,6 +366,8 @@ export default {
   "Applying…": "جارٍ التطبيق…",
   "Arabic": "العربية",
   "Async Compute Queue": "قائمة انتظار الحوسبة غير المتزامنة",
+  "Packed Shader Cache": "حزمة ذاكرة المظللات المؤقتة",
+  "Stores new shaders in one pack file. Turn off to use separate cache files.": "يخزّن المظللات الجديدة في ملف حزمة واحد. أوقفه لاستخدام ملفات ذاكرة مؤقتة منفصلة.",
   "Asynchronous compute": "الحوسبة غير المتزامنة",
   "Auto": "تلقائي",
   "Auto (0.2)": "تلقائي (0.2)",

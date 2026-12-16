@@ -366,6 +366,8 @@ export default {
   "Applying…": "Wird übernommen…",
   "Arabic": "Arabisch",
   "Async Compute Queue": "Async-Compute-Warteschlange",
+  "Packed Shader Cache": "Gepackter Shader-Cache",
+  "Stores new shaders in one pack file. Turn off to use separate cache files.": "Speichert neue Shader in einer Paketdatei. Deaktivieren, um einzelne Cache-Dateien zu verwenden.",
   "Asynchronous compute": "Async Compute",
   "Auto": "Auto",
   "Auto (0.2)": "Auto (0,2)",

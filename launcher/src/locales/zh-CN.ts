@@ -368,6 +368,8 @@ export default {
   "Applying…": "正在应用…",
   "Arabic": "阿拉伯语",
   "Async Compute Queue": "异步计算队列",
+  "Packed Shader Cache": "着色器缓存打包",
+  "Stores new shaders in one pack file. Turn off to use separate cache files.": "将新着色器保存到单个包文件中。关闭后使用单独的缓存文件。",
   "Asynchronous compute": "异步计算",
   "Auto": "自动",
   "Auto (0.2)": "自动（0.2）",

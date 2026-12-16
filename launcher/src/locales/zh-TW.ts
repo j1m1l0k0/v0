@@ -375,6 +375,8 @@ export default {
   "Applying…": "正在套用…",
   "Arabic": "阿拉伯文",
   "Async Compute Queue": "非同步計算佇列",
+  "Packed Shader Cache": "著色器快取封裝",
+  "Stores new shaders in one pack file. Turn off to use separate cache files.": "將新的著色器儲存到單一封裝檔案中。關閉後使用個別的快取檔案。",
   "Asynchronous compute": "非同步運算",
   "Auto": "自動",
   "Auto (0.2)": "自動（0.2）",

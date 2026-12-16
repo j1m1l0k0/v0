@@ -370,6 +370,8 @@ export default {
   "Applying…": "적용 중…",
   "Arabic": "아랍어",
   "Async Compute Queue": "비동기 컴퓨트 큐 (Async Compute)",
+  "Packed Shader Cache": "셰이더 캐시 팩",
+  "Stores new shaders in one pack file. Turn off to use separate cache files.": "새 셰이더를 하나의 팩 파일에 저장합니다. 끄면 개별 캐시 파일을 사용합니다.",
   "Asynchronous compute": "비동기 연산",
   "Auto": "자동",
   "Auto (0.2)": "자동 (0.2)",
