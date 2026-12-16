@@ -1,13 +1,12 @@
 name: Build
 
-# Builds the runtime and the launcher on every push (and on demand).
-# Only a push to main publishes the stable release; every other branch is
-# built with a "-develop" version and only the portable folder artifact.
+# Builds the runtime and the launcher on every push to main (and on demand).
+# A manual run on another branch builds a "-develop" version and only the
+# portable folder artifact; a push to main publishes the stable release.
 
 on:
   push:
-    # Every branch builds; only main publishes the release.
-    branches: ['**']
+    branches: [main]
     paths-ignore:
       - '**/*.md'
       - '.github/ISSUE_TEMPLATE/**'
