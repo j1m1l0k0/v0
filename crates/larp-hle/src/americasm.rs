@@ -47,6 +47,8 @@ enum Command {
     Toggle,
     /// Leave the session and connect to this endpoint.
     Connect(String),
+    /// Send a chat line to the session.
+    Chat(String),
 }
 
 /// One public server from the AmericasM masterlist.
@@ -179,6 +181,14 @@ pub fn toggle() {
 pub fn connect_to(endpoint: &str) {
     if let Some(commands) = COMMANDS.get() {
         let _ = commands.send(Command::Connect(endpoint.to_owned()));
+    }
+}
+
+/// Sends a chat line to the session (the F11 chat page's Enter); nothing
+/// when no session was started.
+pub fn send_chat(message: &str) {
+    if let Some(commands) = COMMANDS.get() {
+        let _ = commands.send(Command::Chat(message.to_owned()));
     }
 }
 
@@ -436,6 +446,13 @@ fn run(mut server: String, nick: String, dir: PathBuf, commands: Receiver<Comman
                         s.online.clear();
                     });
                     client = connect(&server, &nick, &dir);
+                }
+                Ok(Command::Chat(message)) => {
+                    if let Some(c) = client.as_mut()
+                        && let Err(e) = c.send_chat(&message)
+                    {
+                        say(format!("AmericasM: could not send chat: {e}"));
+                    }
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,

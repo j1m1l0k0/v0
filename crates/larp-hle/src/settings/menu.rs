@@ -175,6 +175,10 @@ pub(super) struct Menu {
     multiplayer_cursor: usize,
     /// The F11 screen's page (a tab): Session, Servers, Players, Chat, Credits.
     multiplayer_page: usize,
+    /// The F11 chat line being typed, while the input owns the screen.
+    multiplayer_chat: Option<String>,
+    /// The raw keys held at the last poll (the chat input's rising edges).
+    raw: Vec<u8>,
 }
 
 /// The options of settings page `page`, by index into the state's: not one given
@@ -261,6 +265,16 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     }
     s.menu.held = held;
 
+    // The raw keys' rising edges feed the F11 chat input; every key held at
+    // this poll is what the next one compares against.
+    let typed: Vec<u8> = if s.menu.multiplayer_chat.is_some() {
+        raw_vks.iter().copied().filter(|k| !s.menu.raw.contains(k)).collect()
+    } else {
+        Vec::new()
+    };
+    s.menu.raw.clear();
+    s.menu.raw.extend_from_slice(raw_vks);
+
     // F10 is reserved even while waiting for Enter/A to go up or capturing
     // a new binding. Neither a stuck key nor a simultaneous click can trap it.
     if pressed & TOGGLE != 0 {
@@ -345,7 +359,7 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             crate::americasm::toggle();
         }
         if s.menu.multiplayer {
-            show_multiplayer(s.menu.multiplayer_cursor, s.menu.multiplayer_page);
+            show_multiplayer(s);
         }
         return true;
     }
@@ -358,13 +372,44 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             if multiplayer_loaded() && crate::americasm::snapshot().servers.is_empty() {
                 crate::americasm::refresh_servers();
             }
-            show_multiplayer(s.menu.multiplayer_cursor, s.menu.multiplayer_page);
+            show_multiplayer(s);
         } else {
             overlay::hide();
         }
         return true;
     }
     if s.menu.multiplayer {
+        // The chat input owns the screen while it is open: typed letters,
+        // Backspace, Enter to send and Esc to leave it.
+        if s.menu.multiplayer_chat.is_some() {
+            let shift = raw_vks.iter().any(|&k| matches!(k, 0x10 | 0xA0 | 0xA1));
+            for vk in typed {
+                match vk {
+                    0x1B /* Esc */ => s.menu.multiplayer_chat = None,
+                    0x0D /* Enter */ => {
+                        if let Some(message) = s.menu.multiplayer_chat.take()
+                            && !message.is_empty()
+                        {
+                            crate::americasm::send_chat(&message);
+                        }
+                    }
+                    0x08 /* Backspace */ => {
+                        if let Some(message) = &mut s.menu.multiplayer_chat {
+                            message.pop();
+                        }
+                    }
+                    _ => {
+                        if let Some(c) = char_for(vk, shift)
+                            && let Some(message) = &mut s.menu.multiplayer_chat
+                        {
+                            message.push(c);
+                        }
+                    }
+                }
+            }
+            show_multiplayer(s);
+            return true;
+        }
         if pressed & BACK != 0 {
             s.menu.multiplayer = false;
             overlay::hide();
@@ -388,10 +433,15 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
                     s.menu.multiplayer_cursor = (s.menu.multiplayer_cursor + 1) % servers.len();
                 }
                 if pressed & CONFIRM != 0
+                    && s.menu.multiplayer_page != MP_PAGE_CHAT
                     && let Some(entry) = servers.get(s.menu.multiplayer_cursor)
                 {
                     crate::americasm::connect_to(&entry.endpoint);
                 }
+            }
+            // Enter on the chat page writes a line instead of connecting.
+            if pressed & CONFIRM != 0 && s.menu.multiplayer_page == MP_PAGE_CHAT {
+                s.menu.multiplayer_chat = Some(String::new());
             }
             if pressed & NEXT_PAGE != 0 {
                 crate::americasm::refresh_servers();
@@ -410,7 +460,7 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             if pressed & (LEFT | RIGHT | UP | DOWN | CONFIRM | NEXT_PAGE | CREDITS) != 0
                 || s.menu.multiplayer_refresh == 0
             {
-                show_multiplayer(s.menu.multiplayer_cursor, s.menu.multiplayer_page);
+                show_multiplayer(s);
             }
         }
         return true;
@@ -1086,7 +1136,7 @@ fn multiplayer_loaded() -> bool {
 }
 
 /// The F11 AmericasM screen: shown from the next present.
-fn show_multiplayer(cursor: usize, page: usize) {
+fn show_multiplayer(s: &State) {
     if !multiplayer_loaded() {
         let rows = vec![
             row(Band::Head, vec![span(1, "AmericasM", Tone::Heading)]),
@@ -1098,7 +1148,12 @@ fn show_multiplayer(cursor: usize, page: usize) {
         overlay::show(Panel { columns: COLUMNS, rows });
         return;
     }
-    overlay::show(multiplayer_panel(&crate::americasm::snapshot(), cursor, page));
+    overlay::show(multiplayer_panel(
+        &crate::americasm::snapshot(),
+        s.menu.multiplayer_cursor,
+        s.menu.multiplayer_page,
+        s.menu.multiplayer_chat.as_deref(),
+    ));
 }
 
 /// The F11 screen for `snap`, laid out as the launcher's own window: the
@@ -1107,7 +1162,12 @@ fn show_multiplayer(cursor: usize, page: usize) {
 /// session's fields, the masterlist's servers with the cursor's selected,
 /// the players seen with their map, the newest chat lines, and the credits.
 /// No span passes the panel's width: overlong text ends in "...".
-fn multiplayer_panel(snap: &crate::americasm::Snapshot, cursor: usize, page: usize) -> Panel {
+fn multiplayer_panel(
+    snap: &crate::americasm::Snapshot,
+    cursor: usize,
+    page: usize,
+    typing: Option<&str>,
+) -> Panel {
     let page = page % MP_PAGES.len();
     let cursor = cursor.min(snap.servers.len().saturating_sub(1));
     let or_dash = |text: &str| if text.is_empty() { "-".to_owned() } else { text.to_owned() };
@@ -1180,6 +1240,9 @@ fn multiplayer_panel(snap: &crate::americasm::Snapshot, cursor: usize, page: usi
         }
         MP_PAGE_CHAT => {
             rows.push(mp_section("Chat"));
+            if let Some(message) = typing {
+                rows.push(line(format!("> {message}_"), Tone::Value));
+            }
             if snap.chat.is_empty() {
                 rows.push(line("Nothing yet.".to_owned(), Tone::Dim));
             } else {
@@ -1221,10 +1284,14 @@ fn multiplayer_panel(snap: &crate::americasm::Snapshot, cursor: usize, page: usi
         }
     }
     rows.push(rule());
-    rows.push(line(
-        "F11 close  Left/Right page  Enter connect  Tab refresh  F12 on/off  C credits".to_owned(),
-        Tone::Dim,
-    ));
+    let hints = if typing.is_some() {
+        "Enter send  Esc cancel  Backspace erase"
+    } else if page == MP_PAGE_CHAT {
+        "Enter write  Tab refresh  F11 close  Left/Right page  F12 on/off"
+    } else {
+        "F11 close  Left/Right page  Enter connect  Tab refresh  F12 on/off  C credits"
+    };
+    rows.push(line(hints.to_owned(), Tone::Dim));
     // As wide as the widest row needs, within bounds; the server rows' text
     // is then right-aligned, a name too long for the space left cut short.
     let columns = rows_columns(&rows);
@@ -1289,6 +1356,47 @@ fn shortened(text: &str, columns: usize) -> String {
     let mut cut: String = text.chars().take(columns - 3).collect();
     cut.push_str("...");
     cut
+}
+
+/// The character a virtual key types, `None` for keys that type nothing
+/// (modifiers, navigation, function keys). `shift` turns letters upper
+/// case and picks the shifted symbol of the number and punctuation keys.
+fn char_for(vk: u8, shift: bool) -> Option<char> {
+    let c = match vk {
+        0x20 => ' ',
+        0x30..=0x39 => {
+            if shift {
+                ")!@#$%^&*(".chars().nth(usize::from(vk - 0x30))?
+            } else {
+                char::from(b'0' + vk - 0x30)
+            }
+        }
+        0x41..=0x5A => {
+            let letter = char::from(vk);
+            if shift { letter } else { letter.to_ascii_lowercase() }
+        }
+        // The punctuation keys: one OEM code each, unshifted and shifted.
+        0xBA => if shift { ':' } else { ';' },
+        0xBB => if shift { '+' } else { '=' },
+        0xBC => if shift { '<' } else { ',' },
+        0xBD => if shift { '_' } else { '-' },
+        0xBE => if shift { '>' } else { '.' },
+        0xBF => if shift { '?' } else { '/' },
+        0xC0 => if shift { '~' } else { '`' },
+        0xDB => if shift { '{' } else { '[' },
+        0xDC => if shift { '|' } else { '\\' },
+        0xDD => if shift { '}' } else { ']' },
+        0xDE => if shift { '"' } else { '\'' },
+        // The numeric keypad.
+        0x60..=0x69 => char::from(b'0' + vk - 0x60),
+        0x6A => '*',
+        0x6B => '+',
+        0x6D => '-',
+        0x6E => '.',
+        0x6F => '/',
+        _ => return None,
+    };
+    Some(c)
 }
 
 /// Cuts every span to the panel's width, so no text is silently lost at
@@ -1984,7 +2092,7 @@ mod tests {
         let snap = full_snapshot();
         for page in 0..MP_PAGES.len() {
             for cursor in [0, 5, 11] {
-                let panel = multiplayer_panel(&snap, cursor, page);
+                let panel = multiplayer_panel(&snap, cursor, page, None);
                 assert!(
                     panel.rows.len() <= MP_ROWS_MAX,
                     "page {page}: {} rows",
@@ -2006,7 +2114,7 @@ mod tests {
     fn multiplayer_row_halves_keep_their_gap() {
         let snap = full_snapshot();
         for page in 0..MP_PAGES.len() {
-            let panel = multiplayer_panel(&snap, 0, page);
+            let panel = multiplayer_panel(&snap, 0, page, None);
             for row in panel.rows.iter().filter(|r| r.spans.len() == 2) {
                 let left = &row.spans[0];
                 let right = &row.spans[1];
@@ -2021,7 +2129,7 @@ mod tests {
     #[test]
     fn a_long_server_name_is_cut_before_its_endpoint() {
         let snap = full_snapshot();
-        let panel = multiplayer_panel(&snap, 0, MP_PAGE_SERVERS);
+        let panel = multiplayer_panel(&snap, 0, MP_PAGE_SERVERS, None);
         let row = panel.rows.iter().find(|r| r.band == Band::Selected).unwrap();
         assert!(row.spans[0].text.ends_with("..."), "{:?}", row.spans[0].text);
         let left_end = usize::from(row.spans[0].column) + row.spans[0].text.chars().count();
@@ -2040,7 +2148,7 @@ mod tests {
             players: 1,
             max_players: 128,
         }];
-        let panel = multiplayer_panel(&snap, 0, MP_PAGE_SERVERS);
+        let panel = multiplayer_panel(&snap, 0, MP_PAGE_SERVERS, None);
         let row = panel.rows.iter().find(|r| r.band == Band::Selected).unwrap();
         assert_eq!(row.spans[0].text, "> Vice City Roleplay [EU]");
         assert_eq!(row.spans[1].text, "136.148.214.244:30120   1/128");
@@ -2067,7 +2175,7 @@ mod tests {
                 z: -7.0,
             },
         ];
-        let panel = multiplayer_panel(&snap, 0, MP_PAGE_PLAYERS);
+        let panel = multiplayer_panel(&snap, 0, MP_PAGE_PLAYERS, None);
         let rows: Vec<String> = panel
             .rows
             .iter()
@@ -2082,5 +2190,53 @@ mod tests {
             rows.iter().any(|r| r.contains("zed") && r.contains("12") && r.contains("-7")),
             "{rows:?}"
         );
+    }
+
+    #[test]
+    fn chat_keys_type_their_characters() {
+        assert_eq!(char_for(0x41, false), Some('a'));
+        assert_eq!(char_for(0x41, true), Some('A'));
+        assert_eq!(char_for(0x31, false), Some('1'));
+        assert_eq!(char_for(0x31, true), Some('!'));
+        assert_eq!(char_for(0x20, false), Some(' '));
+        assert_eq!(char_for(0xBD, false), Some('-'));
+        assert_eq!(char_for(0xBD, true), Some('_'));
+        assert_eq!(char_for(0x60, false), Some('0')); // the numeric keypad
+        assert_eq!(char_for(0x10, false), None); // Shift types nothing
+        assert_eq!(char_for(0x25, false), None); // an arrow types nothing
+    }
+
+    /// Letters type into the F11 chat line on their rising edge only, Shift
+    /// makes capitals, Backspace erases and Esc cancels.
+    #[test]
+    fn f11_chat_types_on_rising_edges() {
+        let mut s = open_menu();
+        s.menu.multiplayer = true;
+        s.menu.multiplayer_chat = Some(String::new());
+        poll(&mut s, 0, true, &[0x48]); // H down
+        assert_eq!(s.menu.multiplayer_chat.as_deref(), Some("h"));
+        poll(&mut s, 0, true, &[0x48]); // still held: no repeat
+        assert_eq!(s.menu.multiplayer_chat.as_deref(), Some("h"));
+        poll(&mut s, 0, true, &[]); // release
+        poll(&mut s, 0, true, &[0x10, 0x48]); // Shift+H
+        assert_eq!(s.menu.multiplayer_chat.as_deref(), Some("hH"));
+        poll(&mut s, 0, true, &[]);
+        poll(&mut s, 0, true, &[0x08]); // Backspace
+        assert_eq!(s.menu.multiplayer_chat.as_deref(), Some("h"));
+        poll(&mut s, 0, true, &[]);
+        poll(&mut s, 0, true, &[0x1B]); // Esc
+        assert_eq!(s.menu.multiplayer_chat, None);
+    }
+
+    #[test]
+    fn the_chat_page_shows_the_line_being_typed() {
+        let snap = full_snapshot();
+        let panel = multiplayer_panel(&snap, 0, MP_PAGE_CHAT, Some("hello"));
+        let rows: Vec<String> = panel
+            .rows
+            .iter()
+            .map(|r| r.spans.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" "))
+            .collect();
+        assert!(rows.iter().any(|r| r == "> hello_"), "{rows:?}");
     }
 }
