@@ -173,8 +173,8 @@ pub(super) struct Menu {
     multiplayer_refresh: u32,
     /// The server the F11 list's cursor is on.
     multiplayer_cursor: usize,
-    /// The F11 screen shows the AmericasM credits.
-    multiplayer_credits: bool,
+    /// The F11 screen's page (a tab): Session, Servers, Players, Chat, Credits.
+    multiplayer_page: usize,
 }
 
 /// The options of settings page `page`, by index into the state's: not one given
@@ -345,7 +345,7 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             crate::americasm::toggle();
         }
         if s.menu.multiplayer {
-            show_multiplayer(s.menu.multiplayer_cursor, s.menu.multiplayer_credits);
+            show_multiplayer(s.menu.multiplayer_cursor, s.menu.multiplayer_page);
         }
         return true;
     }
@@ -358,7 +358,7 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             if multiplayer_loaded() && crate::americasm::snapshot().servers.is_empty() {
                 crate::americasm::refresh_servers();
             }
-            show_multiplayer(s.menu.multiplayer_cursor, s.menu.multiplayer_credits);
+            show_multiplayer(s.menu.multiplayer_cursor, s.menu.multiplayer_page);
         } else {
             overlay::hide();
         }
@@ -371,6 +371,13 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         } else if !multiplayer_loaded() {
             // The screen waits for the world: no list, no connection.
         } else {
+            if pressed & LEFT != 0 {
+                s.menu.multiplayer_page =
+                    (s.menu.multiplayer_page + MP_PAGES.len() - 1) % MP_PAGES.len();
+            }
+            if pressed & RIGHT != 0 {
+                s.menu.multiplayer_page = (s.menu.multiplayer_page + 1) % MP_PAGES.len();
+            }
             let servers = crate::americasm::snapshot().servers;
             if !servers.is_empty() {
                 if pressed & UP != 0 {
@@ -389,14 +396,21 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             if pressed & NEXT_PAGE != 0 {
                 crate::americasm::refresh_servers();
             }
+            // C: the credits tab, or back to the first page from it.
             if pressed & CREDITS != 0 {
-                s.menu.multiplayer_credits = !s.menu.multiplayer_credits;
-                show_multiplayer(s.menu.multiplayer_cursor, s.menu.multiplayer_credits);
+                s.menu.multiplayer_page = if s.menu.multiplayer_page == MP_PAGE_CREDITS {
+                    0
+                } else {
+                    MP_PAGE_CREDITS
+                };
             }
-            // Redrawn a few times a second while the session's numbers change.
+            // Redrawn at once on a key, and a few times a second while the
+            // session's numbers change underneath.
             s.menu.multiplayer_refresh = (s.menu.multiplayer_refresh + 1) % 15;
-            if s.menu.multiplayer_refresh == 0 {
-                show_multiplayer(s.menu.multiplayer_cursor, s.menu.multiplayer_credits);
+            if pressed & (LEFT | RIGHT | UP | DOWN | CONFIRM | NEXT_PAGE | CREDITS) != 0
+                || s.menu.multiplayer_refresh == 0
+            {
+                show_multiplayer(s.menu.multiplayer_cursor, s.menu.multiplayer_page);
             }
         }
         return true;
@@ -1036,6 +1050,25 @@ const MP_COLUMNS_MAX: u16 = 120;
 /// The F11 screen's only line until the game's world has loaded.
 const MP_WAITING: &str = "Aguardando jogo carregar...";
 
+/// The F11 screen's pages, in tab order.
+const MP_PAGES: [&str; 5] = ["Session", "Servers", "Players", "Chat", "Credits"];
+const MP_PAGE_SERVERS: usize = 1;
+const MP_PAGE_PLAYERS: usize = 2;
+const MP_PAGE_CHAT: usize = 3;
+const MP_PAGE_CREDITS: usize = 4;
+/// The F11 screen's field grid: the values start past the longest name
+/// ("World events") with a gap.
+const MP_VALUE_AT: u16 = 16;
+/// The gap between a server's name and its right-hand text.
+const MP_GAP: usize = 2;
+/// The players listed on the F11 screen and the map's lines.
+const MP_ONLINE: usize = 8;
+const MP_RADAR: usize = 6;
+/// The F11 screen's most rows: at 1080p a plain row is 26 pixels, the
+/// title 34, a rule 12 and the margins 21, so this stays on one screen at
+/// scale 1 (a panel too tall to fit is not drawn at all).
+const MP_ROWS_MAX: usize = 32;
+
 /// Whether the game has loaded enough for the F11 screen to connect.
 /// `vehicle::in_world` is the existing "the title has a local player and
 /// gameplay input is active" signal (menus, pauses and the frontend are
@@ -1052,14 +1085,11 @@ fn multiplayer_loaded() -> bool {
     loaded
 }
 
-/// The F11 AmericasM screen: the session's state and numbers, the
-/// masterlist's servers with the cursor, the last chat lines, the credits
-/// when asked for, and the keys it answers. The panel is as wide as its
-/// widest row needs, so a server entry shows whole.
-fn show_multiplayer(cursor: usize, credits: bool) {
+/// The F11 AmericasM screen: shown from the next present.
+fn show_multiplayer(cursor: usize, page: usize) {
     if !multiplayer_loaded() {
         let rows = vec![
-            row(Band::Title, vec![span(1, "AmericasM", Tone::Heading)]),
+            row(Band::Head, vec![span(1, "AmericasM", Tone::Heading)]),
             rule(),
             row(Band::Plain, vec![span(LABEL_AT, MP_WAITING, Tone::Later)]),
             rule(),
@@ -1068,129 +1098,192 @@ fn show_multiplayer(cursor: usize, credits: bool) {
         overlay::show(Panel { columns: COLUMNS, rows });
         return;
     }
-    let snap = crate::americasm::snapshot();
+    overlay::show(multiplayer_panel(&crate::americasm::snapshot(), cursor, page));
+}
+
+/// The F11 screen for `snap`, laid out as the launcher's own window: the
+/// title, the pages as tabs (the selected one in the accent), the page's
+/// section header and content, and a footer of keys. The pages are the
+/// session's fields, the masterlist's servers with the cursor's selected,
+/// the players seen with their map, the newest chat lines, and the credits.
+/// No span passes the panel's width: overlong text ends in "...".
+fn multiplayer_panel(snap: &crate::americasm::Snapshot, cursor: usize, page: usize) -> Panel {
+    let page = page % MP_PAGES.len();
     let cursor = cursor.min(snap.servers.len().saturating_sub(1));
-    let line = |text: String, tone| Row {
-        band: Band::Plain,
-        spans: vec![span(LABEL_AT, text, tone)],
-    };
-    let or_dash = |text: &str| {
-        if text.is_empty() {
-            "-".to_owned()
-        } else {
-            text.to_owned()
-        }
-    };
+    let or_dash = |text: &str| if text.is_empty() { "-".to_owned() } else { text.to_owned() };
+    // The panel is titled AmericasM: the status needs no second prefix.
+    let status = snap.line.strip_prefix("AmericasM: ").unwrap_or(&snap.line);
     let mut rows = vec![
-        row(Band::Title, vec![span(1, "AmericasM", Tone::Heading)]),
-        line(format!("Server: {}", or_dash(&snap.server)), Tone::Text),
-        line(format!("Nickname: {}", or_dash(&snap.nick)), Tone::Text),
-        line(format!("Identity: {}", or_dash(&snap.identity)), Tone::Text),
-        line(format!("Status: {}", or_dash(&snap.line)), Tone::Value),
-        line(
-            format!(
-                "Latency: {} ms   Players: {}/{}   World events: {}",
-                snap.rtt_ms, snap.players, snap.max_players, snap.world
-            ),
-            Tone::Text,
-        ),
-        row(Band::Rule, Vec::new()),
-        row(
-            Band::Plain,
-            vec![span(
-                LABEL_AT,
-                format!(
-                    "Servers (americasm.tech){}",
-                    if snap.fetching { "  fetching..." } else { "" }
-                ),
-                Tone::Heading,
-            )],
-        ),
+        row(Band::Head, vec![span(1, "AmericasM", Tone::Heading)]),
+        mp_tabs(page),
+        rule(),
     ];
-    // The server rows' right-hand text waits for the panel's width: it is
-    // right-aligned once every row is in (below).
+    // Each server's right-hand text (its endpoint and players) is placed
+    // against the panel's edge once its width is known (below).
     let mut right: Vec<(usize, String)> = Vec::new();
-    if snap.servers.is_empty() {
-        rows.push(line("Tab fetches the list.".to_owned(), Tone::Dim));
-    } else {
-        let top = if cursor >= MP_SERVERS { cursor + 1 - MP_SERVERS } else { 0 };
-        for (i, entry) in snap.servers.iter().enumerate().skip(top).take(MP_SERVERS) {
-            let chosen = i == cursor;
-            rows.push(Row {
-                band: if chosen { Band::Selected } else { Band::Plain },
-                spans: vec![span(
-                    LABEL_AT,
-                    format!("{} {}", if chosen { ">" } else { " " }, entry.name),
-                    if chosen { Tone::Heading } else { Tone::Text },
-                )],
-            });
-            right.push((
-                rows.len() - 1,
-                format!("{} {:>3}/{:<3}", entry.endpoint, entry.players, entry.max_players),
-            ));
-        }
-    }
-    rows.push(row(Band::Rule, Vec::new()));
-    rows.push(row(
-        Band::Plain,
-        vec![span(LABEL_AT, "Players online", Tone::Heading)],
-    ));
-    if snap.online.is_empty() {
-        rows.push(line("Waiting for the others' positions.".to_owned(), Tone::Dim));
-    } else {
-        for (i, mark) in snap.online.iter().take(4).enumerate() {
-            let dot = if i < 9 {
-                char::from(b'1' + i as u8)
+    match page {
+        MP_PAGE_SERVERS => {
+            rows.push(mp_section(format!(
+                "Servers (americasm.tech){}",
+                if snap.fetching { "  fetching..." } else { "" }
+            )));
+            if snap.servers.is_empty() {
+                rows.push(line("Tab fetches the list.".to_owned(), Tone::Dim));
             } else {
-                'o'
-            };
-            rows.push(line(
-                format!("{dot} {}  ({:.0}, {:.0})", mark.name, mark.x, mark.z),
+                let top = if cursor >= MP_SERVERS { cursor + 1 - MP_SERVERS } else { 0 };
+                for (i, entry) in snap.servers.iter().enumerate().skip(top).take(MP_SERVERS) {
+                    let chosen = i == cursor;
+                    rows.push(Row {
+                        band: if chosen { Band::Selected } else { Band::Plain },
+                        spans: vec![span(
+                            LABEL_AT,
+                            format!("{} {}", if chosen { ">" } else { " " }, entry.name),
+                            if chosen { Tone::Heading } else { Tone::Text },
+                        )],
+                    });
+                    right.push((
+                        rows.len() - 1,
+                        format!("{:<21} {:>3}/{}", entry.endpoint, entry.players, entry.max_players),
+                    ));
+                }
+            }
+        }
+        MP_PAGE_PLAYERS => {
+            rows.push(mp_section("Players online"));
+            if snap.online.is_empty() {
+                rows.push(line("Waiting for the others' positions.".to_owned(), Tone::Dim));
+            } else {
+                for (i, mark) in snap.online.iter().take(MP_ONLINE).enumerate() {
+                    let dot = if i < 9 { char::from(b'1' + i as u8) } else { 'o' };
+                    rows.push(line(
+                        format!(
+                            "{dot} {:<24} {:>7.0}, {:>7.0}",
+                            shortened(&mark.name, 24),
+                            mark.x,
+                            mark.z
+                        ),
+                        Tone::Text,
+                    ));
+                }
+                for text in crate::americasm::radar_lines(&snap.online, 56, MP_RADAR) {
+                    rows.push(line(text, Tone::Value));
+                }
+                rows.push(line("Map: X right, Z up".to_owned(), Tone::Dim));
+            }
+        }
+        MP_PAGE_CHAT => {
+            rows.push(mp_section("Chat"));
+            if snap.chat.is_empty() {
+                rows.push(line("Nothing yet.".to_owned(), Tone::Dim));
+            } else {
+                for text in &snap.chat {
+                    rows.push(line(text.clone(), Tone::Text));
+                }
+            }
+        }
+        MP_PAGE_CREDITS => {
+            rows.push(mp_section("Credits"));
+            for text in crate::americasm::CREDITS {
+                rows.push(line(text.to_owned(), Tone::Text));
+            }
+        }
+        _ => {
+            rows.push(mp_section("Session"));
+            rows.push(field("Server", or_dash(&snap.server), Tone::Text));
+            rows.push(field("Nickname", or_dash(&snap.nick), Tone::Text));
+            rows.push(field("Identity", or_dash(&snap.identity), Tone::Text));
+            rows.push(field("Status", or_dash(status), Tone::Value));
+            rows.push(field("Latency", format!("{:>4} ms", snap.rtt_ms), Tone::Text));
+            rows.push(field(
+                "Players",
+                format!("{}/{}", snap.players, snap.max_players),
                 Tone::Text,
             ));
-        }
-        for text in crate::americasm::radar_lines(&snap.online, 56, 6) {
-            rows.push(line(text, Tone::Value));
-        }
-        rows.push(line("Map: X right, Z up".to_owned(), Tone::Dim));
-    }
-    rows.push(row(Band::Rule, Vec::new()));
-    rows.push(row(Band::Plain, vec![span(LABEL_AT, "Chat", Tone::Heading)]));
-    if snap.chat.is_empty() {
-        rows.push(line("Nothing yet.".to_owned(), Tone::Dim));
-    } else {
-        for text in snap.chat {
-            rows.push(line(text, Tone::Text));
-        }
-    }
-    if credits {
-        rows.push(rule());
-        rows.push(row(Band::Plain, vec![span(LABEL_AT, "Credits", Tone::Heading)]));
-        for text in crate::americasm::CREDITS {
-            rows.push(line(text.to_owned(), Tone::Text));
+            rows.push(field("World events", snap.world.to_string(), Tone::Text));
         }
     }
     rows.push(rule());
     rows.push(line(
-        "F11 close  Enter connect  Tab refresh  F12 on/off  C credits".to_owned(),
+        "F11 close  Left/Right page  Enter connect  Tab refresh  F12 on/off  C credits".to_owned(),
         Tone::Dim,
     ));
-    // Wide enough for the left and right halves of every server row with a
-    // gap between them, and for the longest plain row.
-    let mut columns = rows_columns(&rows);
-    for (at, text) in &right {
-        let left_end = rows[*at]
-            .spans
-            .first()
-            .map_or(0, |s| usize::from(s.column) + s.text.chars().count());
-        let needed = left_end + 2 + text.chars().count() + 1;
-        columns = columns.max(narrow(needed));
-    }
+    // As wide as the widest row needs, within bounds; the server rows' text
+    // is then right-aligned, a name too long for the space left cut short.
+    let columns = rows_columns(&rows);
     for (at, text) in right {
-        let column = columns.saturating_sub(narrow(text.chars().count()) + 1);
-        rows[at].spans.push(span(column, text, Tone::Dim));
+        let column = usize::from(columns).saturating_sub(text.chars().count() + 1);
+        let left = &mut rows[at].spans[0];
+        let room = column.saturating_sub(usize::from(left.column) + MP_GAP);
+        if left.text.chars().count() > room {
+            left.text = shortened(&left.text, room);
+        }
+        rows[at].spans.push(span(u16::try_from(column).unwrap_or(u16::MAX), text, Tone::Dim));
     }
-    overlay::show(Panel { columns, rows });
+    clip_rows(&mut rows, columns);
+    debug_assert!(rows.len() <= MP_ROWS_MAX, "the F11 panel must stay one screen");
+    Panel { columns, rows }
+}
+
+/// The F11 screen's tab strip: every page's name, the selected one bracketed
+/// in the accent, as the launcher marks its own selected entry.
+fn mp_tabs(page: usize) -> Row {
+    let mut spans = Vec::new();
+    let mut column = LABEL_AT;
+    for (i, name) in MP_PAGES.iter().enumerate() {
+        let text = if i == page { format!("[{name}]") } else { format!(" {name} ") };
+        let width = u16::try_from(text.chars().count()).unwrap_or(u16::MAX);
+        spans.push(span(column, text, if i == page { Tone::Value } else { Tone::Dim }));
+        column = column.saturating_add(width + 1);
+    }
+    row(Band::Plain, spans)
+}
+
+/// A page's section header: the launcher's muted capitals.
+fn mp_section(title: impl Into<String>) -> Row {
+    row(
+        Band::Plain,
+        vec![span(LABEL_AT, title.into().to_ascii_uppercase(), Tone::Dim)],
+    )
+}
+
+/// A row of the F11 screen's field grid: the name at the left, the value
+/// at [`MP_VALUE_AT`].
+fn field(label: &str, value: impl Into<String>, tone: Tone) -> Row {
+    row(
+        Band::Plain,
+        vec![span(LABEL_AT, label, Tone::Dim), span(MP_VALUE_AT, value, tone)],
+    )
+}
+
+/// A plain row of the F11 screen, its text at the left margin.
+fn line(text: String, tone: Tone) -> Row {
+    row(Band::Plain, vec![span(LABEL_AT, text, tone)])
+}
+
+/// `text` cut to at most `columns` characters, "..." marking the cut.
+fn shortened(text: &str, columns: usize) -> String {
+    if text.chars().count() <= columns {
+        return text.to_owned();
+    }
+    if columns <= 3 {
+        return ".".repeat(columns);
+    }
+    let mut cut: String = text.chars().take(columns - 3).collect();
+    cut.push_str("...");
+    cut
+}
+
+/// Cuts every span to the panel's width, so no text is silently lost at
+/// the edge.
+fn clip_rows(rows: &mut [Row], columns: u16) {
+    for row in rows {
+        for span in &mut row.spans {
+            let room = usize::from(columns).saturating_sub(usize::from(span.column));
+            if span.text.chars().count() > room {
+                span.text = shortened(&span.text, room);
+            }
+        }
+    }
 }
 
 /// `columns` as the panel width: never under the menu's own width, never
@@ -1825,5 +1918,114 @@ mod tests {
             assert!(def.about.starts_with("Experimental"), "{key}");
             assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
         }
+    }
+
+    /// A snapshot as the F11 screen may see it at its fullest: more servers
+    /// than listed, more players than shown, the longest chat lines.
+    fn full_snapshot() -> crate::americasm::Snapshot {
+        use crate::americasm::{PlayerMark, ServerEntry, Snapshot};
+        let mut snap = Snapshot::default();
+        snap.server = "136.148.214.244:30120".to_owned();
+        snap.nick = "a very long nickname indeed".to_owned();
+        snap.identity = "cta:4b8c33c8ddd803e8d0a95cddb7e5b54d".to_owned();
+        snap.line = "AmericasM: connected to 136.148.214.244:30120 as player 46".to_owned();
+        snap.rtt_ms = 1234;
+        snap.players = 128;
+        snap.max_players = 128;
+        snap.world = u64::MAX;
+        snap.servers = (0..12)
+            .map(|i| ServerEntry {
+                name: format!(
+                    "{i} AmericasM [EU] a server name long enough to need the whole width of the panel"
+                ),
+                endpoint: format!("255.255.255.{i}:65535"),
+                players: i,
+                max_players: 128,
+            })
+            .collect();
+        snap.online = (0..10)
+            .map(|i| PlayerMark {
+                name: format!("player{i} with a long nickname"),
+                x: -12345.6,
+                z: 98765.4,
+            })
+            .collect();
+        snap.chat = (0..5)
+            .map(|i| {
+                format!("player: a chat line number {i} long enough to pass the panel's edge when it wants to")
+            })
+            .collect();
+        snap.fetching = true;
+        snap
+    }
+
+    /// Every page stays one screen, and every span ends inside the panel.
+    #[test]
+    fn multiplayer_pages_fit_the_panel() {
+        let snap = full_snapshot();
+        for page in 0..MP_PAGES.len() {
+            for cursor in [0, 5, 11] {
+                let panel = multiplayer_panel(&snap, cursor, page);
+                assert!(
+                    panel.rows.len() <= MP_ROWS_MAX,
+                    "page {page}: {} rows",
+                    panel.rows.len()
+                );
+                for row in &panel.rows {
+                    for span in &row.spans {
+                        let end = usize::from(span.column) + span.text.chars().count();
+                        assert!(end <= usize::from(panel.columns), "page {page}: {span:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Two spans of a row never overlap: the left one ends at least the gap
+    /// before the right one starts.
+    #[test]
+    fn multiplayer_row_halves_keep_their_gap() {
+        let snap = full_snapshot();
+        for page in 0..MP_PAGES.len() {
+            let panel = multiplayer_panel(&snap, 0, page);
+            for row in panel.rows.iter().filter(|r| r.spans.len() == 2) {
+                let left = &row.spans[0];
+                let right = &row.spans[1];
+                let left_end = usize::from(left.column) + left.text.chars().count();
+                assert!(left_end + MP_GAP <= usize::from(right.column), "{left:?} {right:?}");
+            }
+        }
+    }
+
+    /// A server row's name is cut, not drawn over, when the panel is at its
+    /// widest and the name still does not fit.
+    #[test]
+    fn a_long_server_name_is_cut_before_its_endpoint() {
+        let snap = full_snapshot();
+        let panel = multiplayer_panel(&snap, 0, MP_PAGE_SERVERS);
+        let row = panel.rows.iter().find(|r| r.band == Band::Selected).unwrap();
+        assert!(row.spans[0].text.ends_with("..."), "{:?}", row.spans[0].text);
+        let left_end = usize::from(row.spans[0].column) + row.spans[0].text.chars().count();
+        assert!(left_end + MP_GAP <= usize::from(row.spans[1].column));
+    }
+
+    /// A server that fits keeps its whole name, and its endpoint ends at the
+    /// panel's edge.
+    #[test]
+    fn a_short_server_shows_whole() {
+        use crate::americasm::{ServerEntry, Snapshot};
+        let mut snap = Snapshot::default();
+        snap.servers = vec![ServerEntry {
+            name: "Vice City Roleplay [EU]".to_owned(),
+            endpoint: "136.148.214.244:30120".to_owned(),
+            players: 1,
+            max_players: 128,
+        }];
+        let panel = multiplayer_panel(&snap, 0, MP_PAGE_SERVERS);
+        let row = panel.rows.iter().find(|r| r.band == Band::Selected).unwrap();
+        assert_eq!(row.spans[0].text, "> Vice City Roleplay [EU]");
+        assert_eq!(row.spans[1].text, "136.148.214.244:30120   1/128");
+        let end = usize::from(row.spans[1].column) + row.spans[1].text.chars().count();
+        assert_eq!(end, usize::from(panel.columns) - 1);
     }
 }
