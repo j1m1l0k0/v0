@@ -279,8 +279,9 @@ impl VfsStore {
 
     /// Copies and decompresses the payload of `entry` (a record of `key`).
     ///
-    /// `None` when the mapping changed between the lookup and this read: the
-    /// entry belongs to an older table of contents.
+    /// `None` when the mapping changed between the lookup and this read (the
+    /// entry belongs to an older table of contents), or when the entry is
+    /// corrupt: it is forgotten and the caller counts a miss.
     pub fn read(&self, key: u64, entry: &PakEntry) -> std::result::Result<Option<Vec<u8>>, VfsError> {
         let mut out = Vec::new();
         if self.read_into(key, entry, &mut out)? {
@@ -292,7 +293,8 @@ impl VfsStore {
 
     /// [`Self::read`] decompressing into `out`, which keeps its allocation.
     ///
-    /// Returns whether a payload was written.
+    /// Returns whether a payload was written; a corrupt entry is forgotten
+    /// and reports `false` instead of an error.
     pub fn read_into(
         &self,
         key: u64,
@@ -307,7 +309,10 @@ impl VfsStore {
         if !self.still_current(key, entry) {
             return Ok(false);
         }
-        let stored = pak_format::entry_payload(map, entry)?;
+        let stored = match pak_format::entry_payload(map, entry) {
+            Ok(stored) => stored,
+            Err(e) => return self.corrupt_miss(key, out, e.to_string()),
+        };
         match entry.compression {
             COMPRESSION_NONE => out.extend_from_slice(stored),
             COMPRESSION_LZ4 => {
@@ -315,12 +320,7 @@ impl VfsStore {
                 // the uncompressed size, then the LZ4 block.
                 let (size, compressed) = match lz4_flex::block::uncompressed_size(stored) {
                     Ok(parsed) => parsed,
-                    Err(e) => {
-                        return Err(VfsError::CorruptEntry {
-                            key,
-                            reason: e.to_string(),
-                        });
-                    }
+                    Err(e) => return self.corrupt_miss(key, out, e.to_string()),
                 };
                 out.resize(size, 0);
                 match lz4_flex::decompress_into(compressed, out) {
@@ -328,23 +328,30 @@ impl VfsStore {
                     // actually wrote; a valid block may write fewer than the
                     // declared size.
                     Ok(written) => out.truncate(written),
-                    Err(e) => {
-                        out.clear();
-                        return Err(VfsError::CorruptEntry {
-                            key,
-                            reason: e.to_string(),
-                        });
-                    }
+                    Err(e) => return self.corrupt_miss(key, out, e.to_string()),
                 }
             }
             other => {
-                return Err(VfsError::CorruptEntry {
-                    key,
-                    reason: format!("unknown compression {other}"),
-                });
+                return self.corrupt_miss(key, out, format!("unknown compression {other}"));
             }
         }
         Ok(true)
+    }
+
+    /// Drops a damaged entry and reports it as a miss: a corrupt cache record
+    /// must never fail the caller's lookup. The caller counts the miss; the
+    /// record stays in the file until a later insert replaces it and a vacuum
+    /// drops it.
+    fn corrupt_miss(
+        &self,
+        key: u64,
+        out: &mut Vec<u8>,
+        reason: String,
+    ) -> std::result::Result<bool, VfsError> {
+        tracing::warn!(key, reason = %reason, "vfs cache: dropping a corrupt entry");
+        out.clear();
+        self.forget(key);
+        Ok(false)
     }
 
     /// One hit or miss, for the store's counters (the caller decides which).
@@ -400,6 +407,37 @@ impl VfsStore {
         Ok(())
     }
 
+    /// [`Self::insert`] without waiting for room in the writer queue: a
+    /// best-effort import is dropped (`Err`) instead of stalling the caller.
+    pub fn try_insert(
+        &self,
+        key: u64,
+        kind: u8,
+        meta: [u64; 2],
+        payload: Vec<u8>,
+    ) -> std::result::Result<(), VfsError> {
+        self.pending.insert(
+            key,
+            PendingEntry {
+                meta,
+                payload: payload.clone(),
+            },
+        );
+        let command = PakWrite {
+            key,
+            compiler_stamp: meta[1],
+            feature_mask: meta[0],
+            kind,
+            payload,
+        };
+        if let Err(e) = self.writer.try_write(command) {
+            self.pending.remove(&key);
+            return Err(e);
+        }
+        self.inserts.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Waits for the writer to put every queued entry on disk, then remaps.
     pub fn flush(&self) -> std::result::Result<(), VfsError> {
         self.writer.flush()?;
@@ -446,9 +484,15 @@ impl VfsStore {
             let toc = match &mapped {
                 Some(map) => match pak_format::open_toc(map) {
                     Ok(toc) => Some(toc),
-                    // No intact footer at all: a fresh or fully corrupt file.
-                    // The writer appends a new TOC after it, so start empty.
-                    Err(PakError::BadMagic | PakError::TooShort { .. }) => {
+                    // No intact footer or index: a fresh or fully corrupt
+                    // file. The writer appends a new TOC after it, so start
+                    // empty instead of failing every reader.
+                    Err(
+                        PakError::BadMagic
+                        | PakError::TooShort { .. }
+                        | PakError::TocTruncated { .. }
+                        | PakError::IndexOutOfBounds { .. },
+                    ) => {
                         tracing::warn!(
                             path = %self.path.display(),
                             "vfs cache: no intact .pak footer, starting empty"
@@ -749,6 +793,22 @@ impl VfsShaderCache {
             .insert(key, KIND_SHADER, [features.bits(), compiler_stamp], payload)
     }
 
+    /// [`Self::insert`] without waiting for room in the writer queue: for a
+    /// best-effort import that may be dropped.
+    pub fn try_insert(
+        &self,
+        key: u64,
+        features: ShaderFeatures,
+        payload: Vec<u8>,
+    ) -> std::result::Result<(), VfsError> {
+        self.store.try_insert(
+            key,
+            KIND_SHADER,
+            [features.bits(), compute_compiler_stamp(features)],
+            payload,
+        )
+    }
+
     /// Waits for the writer to put every queued entry on disk, then remaps.
     pub fn flush(&self) -> std::result::Result<(), VfsError> {
         self.store.flush()
@@ -1002,6 +1062,92 @@ mod vfs_cache_tests {
         assert!(!cache.lookup_into(10, gfx, Some(stamp ^ 1), &mut out).unwrap());
         assert!(out.is_empty());
         assert_eq!(cache.get_with_stamp(10, gfx, stamp ^ 1).unwrap(), None);
+    }
+
+    /// Writes a `.pak` image with `entries` describing the payload bytes at
+    /// offset 0.
+    fn write_raw_pak(path: &Path, payload: &[u8], entries: &[PakEntry]) {
+        let toc = pak_format::serialize_toc(entries);
+        let footer = pak_format::PakFooter::new(
+            entries.len() as u32,
+            payload.len() as u64,
+            toc.len() as u64,
+            0,
+        );
+        let mut bytes = payload.to_vec();
+        bytes.extend_from_slice(&toc);
+        bytes.extend_from_slice(&footer.to_bytes());
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn an_out_of_bounds_entry_is_a_forgotten_miss_not_an_error() {
+        let dir = TempDir::new();
+        let payload = b"inside";
+        let entry = PakEntry {
+            key: 7,
+            compiler_stamp: compute_compiler_stamp(ShaderFeatures::empty()),
+            data_offset: 4096, // past the end of this file
+            compressed_size: payload.len() as u32,
+            uncompressed_size: payload.len() as u32,
+            compression: COMPRESSION_NONE,
+            ..PakEntry::default()
+        };
+        write_raw_pak(&dir.pak(), payload, &[entry]);
+        let cache = VfsShaderCache::open(dir.pak()).unwrap();
+        assert_eq!(cache.get(7, ShaderFeatures::all()).unwrap(), None);
+        assert_eq!(cache.stats().misses, 1);
+        assert!(
+            cache.store.entry(7).is_none(),
+            "the corrupt entry is forgotten"
+        );
+        // The next lookup misses without reading the file again.
+        assert_eq!(cache.get(7, ShaderFeatures::all()).unwrap(), None);
+        assert_eq!(cache.stats().misses, 2);
+        cache.shutdown().unwrap();
+    }
+
+    #[test]
+    fn an_undecodable_lz4_entry_is_a_miss_not_an_error() {
+        let dir = TempDir::new();
+        // A size prefix of 8 followed by a truncated block: the header
+        // parses, the block does not.
+        let stored: Vec<u8> = [8u32.to_le_bytes().as_slice(), &[0xF0]].concat();
+        let entry = PakEntry {
+            key: 9,
+            compiler_stamp: compute_compiler_stamp(ShaderFeatures::empty()),
+            data_offset: 0,
+            compressed_size: stored.len() as u32,
+            uncompressed_size: 8,
+            compression: COMPRESSION_LZ4,
+            ..PakEntry::default()
+        };
+        write_raw_pak(&dir.pak(), &stored, &[entry]);
+        let cache = VfsShaderCache::open(dir.pak()).unwrap();
+        assert_eq!(cache.get(9, ShaderFeatures::all()).unwrap(), None);
+        assert_eq!(cache.stats().misses, 1);
+        assert!(cache.store.entry(9).is_none());
+        cache.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_truncated_index_on_refresh_starts_empty() {
+        let dir = TempDir::new();
+        let cache = VfsShaderCache::open(dir.pak()).unwrap();
+        // A footer claiming three entries over an index holding one:
+        // `open_toc` reports TocTruncated.
+        let toc = pak_format::serialize_toc(&[PakEntry {
+            key: 1,
+            ..PakEntry::default()
+        }]);
+        let footer = pak_format::PakFooter::new(3, 0, toc.len() as u64, 0);
+        let mut bytes = toc;
+        bytes.extend_from_slice(&footer.to_bytes());
+        std::fs::write(dir.pak(), bytes).unwrap();
+        cache.refresh().unwrap();
+        assert_eq!(cache.stats().entries, 0);
+        assert_eq!(cache.get(1, ShaderFeatures::all()).unwrap(), None);
+        cache.shutdown().unwrap();
     }
 }
 

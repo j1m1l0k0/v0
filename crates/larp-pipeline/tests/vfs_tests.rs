@@ -7,14 +7,15 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
 
 use larp_pipeline::pak_format::{
     COMPRESSION_LZ4, DATA_ALIGN, ENTRY_SIZE, FOOTER_SIZE, KIND_SHADER, PAK_MAGIC, PakEntry,
     align_up_64, entry_map, entry_payload, find_latest_footer, open_toc, parse_toc,
 };
 use larp_pipeline::vfs_writer::{PakWrite, VfsWriter};
+use larp_pipeline::{ShaderFeatures, VfsShaderCache};
 use memmap2::Mmap;
 
 /// Base of the synthetic shader keys (distinct from real content hashes).
@@ -568,4 +569,90 @@ fn auto_vacuum_shrinks_file_and_keeps_all_shaders() {
             "key {key:#x}: latest payload after the vacuum"
         );
     }
+}
+
+#[test]
+fn readers_keep_reading_across_a_vacuum() {
+    const KEYS: u64 = 8;
+    const READERS: usize = 4;
+    const VACUUMS: u64 = 8;
+
+    let dir = TempDir::new("read-vacuum");
+    let path = dir.pak();
+    let cache = Arc::new(VfsShaderCache::open(&path).expect("open the shader cache"));
+    // The keys the readers use are never replaced, so every payload they see
+    // must be exactly this one, whatever the mapping.
+    for key in 0..KEYS {
+        cache
+            .insert(KEY_BASE + 0x300 + key, ShaderFeatures::all(), shader(key))
+            .expect("store the first generation");
+    }
+    cache.flush().expect("flush the first generation");
+    let first_generation = cache.generation();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let start = Arc::new(Barrier::new(READERS + 1));
+    let mut readers = Vec::new();
+    for _ in 0..READERS {
+        let cache = Arc::clone(&cache);
+        let done = Arc::clone(&done);
+        let start = Arc::clone(&start);
+        readers.push(std::thread::spawn(move || {
+            start.wait();
+            let mut rounds = 0u64;
+            while !done.load(Ordering::Acquire) {
+                for key in 0..KEYS {
+                    match cache.get(KEY_BASE + 0x300 + key, ShaderFeatures::all()) {
+                        Ok(Some(bytes)) => assert_eq!(bytes, shader(key), "key {key}: payload"),
+                        // A vacuum may swap the mapping between the TOC
+                        // lookup and the read: that is a miss, not an error.
+                        Ok(None) => {}
+                        Err(e) => panic!("key {key}: read failed: {e}"),
+                    }
+                }
+                rounds += 1;
+                assert!(rounds < 1_000_000, "the writer thread never finished");
+            }
+            // Once the writer is done, one last pass must see the vacuumed
+            // file: every read hits and the mapping was refreshed.
+            for key in 0..KEYS {
+                assert_eq!(
+                    cache
+                        .get(KEY_BASE + 0x300 + key, ShaderFeatures::all())
+                        .unwrap(),
+                    Some(shader(key)),
+                    "key {key}: final read"
+                );
+            }
+            assert!(
+                cache.generation() > first_generation,
+                "the reader did not remap across the vacuum"
+            );
+        }));
+    }
+    start.wait();
+    for round in 0..VACUUMS {
+        cache
+            .insert(
+                KEY_BASE + 0x400 + round,
+                ShaderFeatures::all(),
+                shader(1000 + round),
+            )
+            .expect("store during the reads");
+        cache.flush().expect("flush during the reads");
+        let outcome = cache.vacuum().expect("vacuum during the reads");
+        assert!(outcome.generation > first_generation);
+    }
+    done.store(true, Ordering::Release);
+    for reader in readers {
+        reader.join().expect("no reader panics");
+    }
+    assert!(
+        cache.generation() > first_generation,
+        "the vacuums bumped the generation"
+    );
+    let cache = Arc::try_unwrap(cache)
+        .map_err(|_| ())
+        .expect("all readers joined");
+    cache.shutdown().expect("shut the cache down");
 }

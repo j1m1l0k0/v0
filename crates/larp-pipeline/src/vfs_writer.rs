@@ -30,8 +30,8 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use thiserror::Error;
 
 use crate::pak_format::{
-    COMPRESSION_LZ4, FOOTER_SIZE, PakEntry, PakError, PakFooter, align_up_64, find_latest_footer,
-    open_toc, serialize_toc,
+    COMPRESSION_LZ4, COMPRESSION_NONE, FOOTER_SIZE, PakEntry, PakError, PakFooter, align_up_64,
+    find_latest_footer, open_toc, serialize_toc,
 };
 
 /// Commands the writer thread consumes.
@@ -251,6 +251,22 @@ impl VfsWriter {
         Ok(())
     }
 
+    /// [`Self::write`] without waiting for room: the command is refused
+    /// while the channel is full, so a best-effort import can be dropped
+    /// instead of stalling the caller.
+    pub fn try_write(&self, entry: PakWrite) -> Result<(), VfsError> {
+        match self.tx.try_send(WriterCommand::Write(entry)) {
+            Ok(()) => {
+                update_stats(&self.stats, |stats| stats.entries += 1);
+                Ok(())
+            }
+            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                Err(VfsError::Command("the writer queue is full".to_owned()))
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => Err(self.worker_gone()),
+        }
+    }
+
     /// Flushes every queued write and waits until it is on disk.
     pub fn flush(&self) -> Result<(), VfsError> {
         let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
@@ -438,9 +454,24 @@ impl Worker {
             return Ok(());
         }
         let pending = std::mem::take(&mut self.pending);
+        // Intra-batch dedup: a later write of a key supersedes an earlier one.
+        // The superseded payloads are never appended, but their aligned slots
+        // are still charged as dead bytes, so deduplication does not delay the
+        // vacuum the churn would otherwise have triggered.
+        let mut last: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut superseded = 0u64;
+        for (i, write) in pending.iter().enumerate() {
+            if let Some(earlier) = last.insert(write.key, i) {
+                superseded = superseded
+                    .saturating_add(align_up_64(stored_len(&pending[earlier].payload)));
+            }
+        }
         let mut offset = self.file_len;
         let mut written = 0u64;
-        for write in &pending {
+        for (i, write) in pending.iter().enumerate() {
+            if last.get(&write.key) != Some(&i) {
+                continue;
+            }
             // Payloads start at 64-byte aligned offsets, so a mapped reader
             // can hand them to the decompressor without copies.
             let aligned = align_up_64(offset);
@@ -450,10 +481,17 @@ impl Worker {
             }
             let uncompressed_size = u32::try_from(write.payload.len())
                 .map_err(|_| VfsError::Command("payload exceeds 4 GiB".to_owned()))?;
+            // LZ4 only when it shrinks the payload: a small or already dense
+            // entry is stored as-is and the TOC says so.
             let compressed = lz4_flex::compress_prepend_size(&write.payload);
-            let compressed_size = u32::try_from(compressed.len())
-                .map_err(|_| VfsError::Command("compressed payload exceeds 4 GiB".to_owned()))?;
-            write_at(&mut self.file, offset, &compressed)?;
+            let (stored, compression): (&[u8], u8) = if compressed.len() < write.payload.len() {
+                (&compressed, COMPRESSION_LZ4)
+            } else {
+                (&write.payload, COMPRESSION_NONE)
+            };
+            let stored_size = u32::try_from(stored.len())
+                .map_err(|_| VfsError::Command("stored payload exceeds 4 GiB".to_owned()))?;
+            write_at(&mut self.file, offset, stored)?;
             self.toc.insert(
                 write.key,
                 PakEntry {
@@ -461,15 +499,15 @@ impl Worker {
                     compiler_stamp: write.compiler_stamp,
                     feature_mask: write.feature_mask,
                     data_offset: offset,
-                    compressed_size,
+                    compressed_size: stored_size,
                     uncompressed_size,
-                    compression: COMPRESSION_LZ4,
+                    compression,
                     kind: write.kind,
                     _pad: [0; 6],
                 },
             );
-            offset += u64::from(compressed_size);
-            written += u64::from(compressed_size);
+            offset += u64::from(stored_size);
+            written += u64::from(stored_size);
         }
 
         // The previous TOC/footer stay untouched before the new payloads: a
@@ -486,7 +524,9 @@ impl Worker {
             .iter()
             .map(|entry| u64::from(entry.compressed_size))
             .sum();
-        let dead_bytes = index_offset.saturating_sub(live_bytes);
+        let dead_bytes = index_offset
+            .saturating_sub(live_bytes)
+            .saturating_add(superseded);
         let entry_count = u32::try_from(entries.len())
             .map_err(|_| VfsError::Command("too many entries for one TOC".to_owned()))?;
         let footer = PakFooter::new(entry_count, index_offset, toc_bytes.len() as u64, dead_bytes);
@@ -783,6 +823,17 @@ fn write_zeros(file: &mut File, offset: u64, len: u64) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Bytes a payload occupies on disk before alignment: LZ4 when it shrinks the
+/// payload, the raw size otherwise (the policy of the batch append).
+fn stored_len(payload: &[u8]) -> u64 {
+    let compressed = lz4_flex::compress_prepend_size(payload);
+    if compressed.len() < payload.len() {
+        compressed.len() as u64
+    } else {
+        payload.len() as u64
+    }
+}
+
 /// Applies `update` to the shared counters, ignoring mutex poisoning.
 fn update_stats(stats: &Mutex<WriterStats>, update: impl FnOnce(&mut WriterStats)) {
     match stats.lock() {
@@ -802,6 +853,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("cache.pak")
+    }
+
+    /// Deterministic incompressible bytes (xorshift64).
+    fn noise(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed | 1;
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            out.extend_from_slice(&state.to_le_bytes());
+        }
+        out.truncate(len);
+        out
     }
 
     fn write_entry(writer: &VfsWriter, key: u64, payload: &[u8]) {
@@ -871,8 +936,66 @@ mod tests {
         assert_eq!(footer.entry_count, 2);
         let entry = entry_map(&entries)[&1];
         let stored = entry_payload(&data, &entry).unwrap();
-        let plain = lz4_flex::decompress_size_prepended(stored).unwrap();
+        let plain = match entry.compression {
+            COMPRESSION_LZ4 => lz4_flex::decompress_size_prepended(stored).unwrap(),
+            COMPRESSION_NONE => stored.to_vec(),
+            other => panic!("unexpected compression {other}"),
+        };
         assert_eq!(plain, b"first payload v2");
+    }
+
+    #[test]
+    fn incompressible_payloads_are_stored_uncompressed() {
+        let path = temp_pak("compression");
+        let writer = VfsWriter::open(&path).unwrap();
+        let compressible = vec![0x5A; 4096];
+        let incompressible = noise(7, 1024);
+        write_entry(&writer, 1, &compressible);
+        write_entry(&writer, 2, &incompressible);
+        writer.flush().unwrap();
+        writer.shutdown().unwrap();
+
+        let data = std::fs::read(&path).unwrap();
+        let (_, entries) = open_toc(&data).unwrap();
+        let map = entry_map(&entries);
+        let lz4 = map[&1];
+        assert_eq!(lz4.compression, COMPRESSION_LZ4);
+        assert!(lz4.compressed_size < lz4.uncompressed_size);
+        assert_eq!(
+            lz4_flex::decompress_size_prepended(entry_payload(&data, &lz4).unwrap()).unwrap(),
+            compressible
+        );
+        let raw = map[&2];
+        assert_eq!(raw.compression, COMPRESSION_NONE);
+        assert_eq!(raw.compressed_size, raw.uncompressed_size);
+        assert_eq!(raw.uncompressed_size as usize, incompressible.len());
+        assert_eq!(entry_payload(&data, &raw).unwrap(), &incompressible[..]);
+    }
+
+    #[test]
+    fn a_key_written_twice_in_one_batch_keeps_the_last_payload() {
+        let path = temp_pak("dedup");
+        let writer = VfsWriter::open(&path).unwrap();
+        // A large incompressible filler keeps the file far above four times
+        // the superseded footprint, so the flush does not auto-vacuum it away.
+        write_entry(&writer, 1, &noise(1, 256 * 1024));
+        let first = noise(2, 800);
+        let second = b"the last write wins".to_vec();
+        write_entry(&writer, 2, &first);
+        write_entry(&writer, 2, &second);
+        writer.flush().unwrap();
+
+        // The earlier payload was never appended, but its aligned footprint
+        // is still counted as dead bytes.
+        assert_eq!(writer.stats().dead_bytes, align_up_64(first.len() as u64));
+
+        let data = std::fs::read(&path).unwrap();
+        let (footer, entries) = open_toc(&data).unwrap();
+        assert_eq!(footer.dead_bytes, writer.stats().dead_bytes);
+        let map = entry_map(&entries);
+        assert_eq!(map.len(), 2, "one record per key");
+        assert_eq!(entry_payload(&data, &map[&2]).unwrap(), &second[..]);
+        writer.shutdown().unwrap();
     }
 
     #[test]
