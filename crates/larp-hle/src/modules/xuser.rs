@@ -67,6 +67,11 @@ fn user() -> Handle {
     &USER
 }
 
+/// Logs an interface call for the sign-in investigation (debug level only).
+fn called(slot: &'static str) {
+    tracing::debug!(slot, "XUser: interface call");
+}
+
 fn found(found: bool, out: *mut Handle) -> HRESULT {
     if found {
         put(out, user())
@@ -117,7 +122,14 @@ static ADD: u8 = 0;
 
 /// Any options add the one user, silently.
 extern "system" fn add_async(_: This, options: u32, block: *mut AsyncBlock) -> HRESULT {
-    tracing::debug!(options, "XUserAddAsync: the offline local user");
+    // XUserAddOptions: 0x1 add silently, 0x2 allow guests, 0x4 allow UI.
+    tracing::debug!(
+        options = format_args!("{options:#x}"),
+        silent = options & 0x1 != 0,
+        guests = options & 0x2 != 0,
+        ui = options & 0x4 != 0,
+        "XUserAddAsync: the offline local user"
+    );
     xasync::XAsyncBegin(
         block,
         std::ptr::null_mut(),
@@ -152,6 +164,7 @@ extern "system" fn get_is_guest(_: This, _: Handle, out: *mut bool) -> HRESULT {
 }
 /// 0: signed in.
 extern "system" fn get_state(_: This, _: Handle, out: *mut u32) -> HRESULT {
+    called("get_state");
     put(out, 0)
 }
 /// The user's gamertag as the component asked for (`XUserGamertagComponent`):
@@ -263,8 +276,17 @@ extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
 }
 
 /// No input device belongs to a user.
-extern "system" fn find_for_device(_: This, _device: *const c_void, _: *mut Handle) -> HRESULT {
-    USER_NOT_FOUND
+extern "system" fn find_for_device(_: This, device: *const c_void, out: *mut Handle) -> HRESULT {
+    // The account selector may look the user up by its input device: log
+    // both so a "no account" decision can be traced to this call.
+    let result = USER_NOT_FOUND;
+    tracing::debug!(
+        device = format_args!("{device:p}"),
+        hr = format_args!("{result:#010x}"),
+        "XUserFindForDevice: no device is associated with the local user"
+    );
+    let _ = out;
+    result
 }
 
 // Unset slots (no title seen calls them): maximum users, gamer pictures,
