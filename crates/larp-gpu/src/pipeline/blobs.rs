@@ -1,11 +1,13 @@
 //! Compiled host pipelines kept on disk, one cached blob each.
 //!
-//! Each host pipeline's own cache, `GetCachedBlob`, is kept in a file of
-//! its own, named by a hash of all that its host description holds
-//! ([`name`]: kind, root signature, the translated shaders' code, which
-//! changes when a translation does, and the graphics state), and handed
-//! back at creation as `D3D12_CACHED_PIPELINE_STATE`. A pipeline is
-//! written once, when it is made, and nothing written is written again.
+//! Each host pipeline's own cache, `GetCachedBlob`, is kept in an entry of
+//! `blobs/cache.pak`, a VODKAPAK container read and written through
+//! `larp_pipeline`'s VFS ([`VfsStore`]), named by a hash of all that its host
+//! description holds ([`name`]: kind, root signature, the translated
+//! shaders' code, which changes when a translation does, and the graphics
+//! state), and handed back at creation as `D3D12_CACHED_PIPELINE_STATE`. A
+//! pipeline is written once, when it is made, and nothing written is written
+//! again.
 //!
 //! The host's pipeline library, which this replaced, is written whole at
 //! every save: 5.35 GB with the pipelines of earlier translations in it,
@@ -13,20 +15,30 @@
 //! it had compiled (two runs compiled the same 2,500 one after
 //! the other).
 //!
-//! - An entry is `blobs/<first two hex digits>/<the rest>` beside the
-//!   library's file: a header of ours (a tag, the blob's length and a hash
-//!   of it), then the host's blob. A file that is short, of another tag or
-//!   whose hash does not match is counted as damaged and taken as absent.
-//! - Entries are written by sharded workers (at the compiling workers'
+//! - An entry is a record of `cache.pak`: a header of ours (a tag, the
+//!   blob's length and a hash of it), then the host's blob, compressed with
+//!   LZ4 when that is smaller (the writer's fallback keeps an
+//!   incompressible payload stored). The table of contents carries a CRC32
+//!   of each record, checked on read. A record that is short, of another
+//!   tag or whose hash does not match is counted as damaged and taken as
+//!   absent.
+//! - A loose `blobs/<first two hex digits>/<the rest>` file of the layout
+//!   before the `.pak` stays readable, and is imported into the `.pak` at
+//!   the first open, but is never modified, renamed or removed. The import
+//!   runs in the background, one file at a time: each is validated before it
+//!   is handed to the writer (a damaged one is counted and skipped), a name
+//!   the `.pak` already holds is skipped, and the writer's byte budget
+//!   bounds what is queued.
+//! - Entries are handed by sharded workers (at the compiling workers'
 //!   priority while the title is held for its pipelines, below normal in
-//!   play), to a temporary name and renamed when complete: a
-//!   file under an entry's name is always whole. The locks shared with
-//!   creation are the map of blobs still queued, held for a lookup, an
-//!   insert or a removal and never over a disk call, and the count of
-//!   bytes queued ([`ByteGate`]), which a pipeline worker waits on, before
-//!   it takes the map, while the queue is full (at most 256 MiB, or an
-//!   eighth of the commit headroom); a title thread does not wait, and its
-//!   blob is then not kept. What the queue holds
+//!   play) to the VFS writer, which appends them to the `.pak` and
+//!   atomically compacts it when too much of it is dead space. The locks
+//!   shared with creation are the map of blobs still queued, held for a
+//!   lookup, an insert or a removal and never over a disk call, and the
+//!   count of bytes queued ([`ByteGate`]), which a pipeline worker waits
+//!   on, before it takes the map, while the queue is full (at most 256 MiB,
+//!   or an eighth of the commit headroom); a title thread does not wait, and
+//!   its blob is then not kept. What the queue holds
 //!   when the process is killed is lost and compiled again by the next run.
 //! - The host refuses a blob of another adapter, driver or vkd3d-proton
 //!   build (`D3D12_ERROR_ADAPTER_NOT_FOUND`, `D3D12_ERROR_DRIVER_VERSION_MISMATCH`,
@@ -54,6 +66,8 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use larp_pipeline::VfsStore;
+use larp_pipeline::pak_format::{KIND_PIPELINE, PakEntry};
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// The cache's folder for pipelines: the entries in `blobs/` under it, the
@@ -319,11 +333,38 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
     h.finalize().to_hex()[..32].to_owned()
 }
 
-/// The entry's file for the pipeline named `name` ([`name`], 32 hex
-/// digits).
+/// The entry's loose file for the pipeline named `name` ([`name`], 32 hex
+/// digits), of the layout before the `.pak`.
 fn path_of(dir: &Path, name: &str) -> PathBuf {
     let split = name.len().min(2);
     dir.join(&name[..split]).join(&name[split..])
+}
+
+/// The VODKAPAK file of the entries folder: new blobs are written here,
+/// beside the loose files of the earlier layout.
+const PAK: &str = "cache.pak";
+
+/// A blob name's identity in the `.pak`: its 16 bytes, 32 hex digits.
+///
+/// [`VfsStore`] keys entries by a `u64`, so the first half is the key and
+/// both halves are kept as the entry's two metadata words. A read compares
+/// them with the name it asked for: two names sharing a key (their first
+/// eight bytes) are a miss for each other, never a wrong hit. The later
+/// record then wins the table of contents and the earlier one is dead space
+/// until a vacuum.
+fn key_meta(name: &str) -> Option<(u64, [u64; 2])> {
+    parse_hex::<16>(name).map(|bytes| key_meta_bytes(&bytes))
+}
+
+fn key_meta_bytes(bytes: &[u8; 16]) -> (u64, [u64; 2]) {
+    let head = u64::from_be_bytes(bytes[..8].try_into().expect("eight bytes"));
+    let tail = u64::from_be_bytes(bytes[8..].try_into().expect("eight bytes"));
+    (head, [head, tail])
+}
+
+/// The metadata words an entry was written with ([`key_meta`]).
+fn entry_meta(entry: &PakEntry) -> [u64; 2] {
+    [entry.feature_mask, entry.compiler_stamp]
 }
 
 /// An entry's header: [`TAG`], the blob's length (u64, little-endian) and
@@ -337,6 +378,15 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
     header[8..16].copy_from_slice(&(blob.len() as u64).to_le_bytes());
     header[16..].copy_from_slice(&blake3::hash(blob).as_bytes()[..16]);
     header
+}
+
+/// The bytes stored for `blob`: the same header a loose file holds, so one
+/// validator ([`validated_payload`]) serves both.
+fn record(blob: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(HEADER + blob.len());
+    bytes.extend_from_slice(&header(blob));
+    bytes.extend_from_slice(blob);
+    bytes
 }
 
 fn validated_payload(bytes: &[u8]) -> Option<&[u8]> {
@@ -458,6 +508,161 @@ fn invalidate_indexed(name: &str) {
     if let (Some(dir), Some(key)) = (entries(), parse_hex(name)) {
         disk_index(dir).remove(&key);
     }
+    if let Some(store) = vfs() {
+        forget_entry(store, name);
+    }
+}
+
+/// The `.pak` of the entries folder, opened on first use.
+///
+/// `None` when no folder is configured or the `.pak` cannot be opened
+/// (another process holds its writer lock, an I/O error): the loose entries
+/// stay readable and new blobs are not kept this run. The first open also
+/// starts the one import of the loose files ([`import_once`]).
+fn vfs() -> Option<&'static VfsStore> {
+    static VFS: OnceLock<Option<VfsStore>> = OnceLock::new();
+    let store = VFS
+        .get_or_init(|| {
+            let dir = entries()?;
+            let path = dir.join(PAK);
+            match VfsStore::open(&path) {
+                Ok(store) => Some(store),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        path = %path.display(),
+                        "pipeline blobs: the .pak is not opened, the loose entries stay as they are \
+                         and new blobs are not kept"
+                    );
+                    None
+                }
+            }
+        })
+        .as_ref()?;
+    import_once(store);
+    Some(store)
+}
+
+/// Starts the one import of the loose files into the `.pak`.
+fn import_once(store: &'static VfsStore) {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    if STARTED.set(()).is_err() {
+        return;
+    }
+    let Some(dir) = entries() else { return };
+    let spawned = std::thread::Builder::new()
+        .name("pipeline-blobs-import".to_owned())
+        .spawn(move || {
+            let found = import_legacy(store, dir);
+            if found.imported > 0 || found.corrupt > 0 || found.failed > 0 {
+                tracing::info!(
+                    imported = found.imported,
+                    already = found.present,
+                    corrupt = found.corrupt,
+                    failed = found.failed,
+                    "pipeline blobs: the loose entries are imported into the .pak (the loose files stay)"
+                );
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "pipeline blobs: the import thread did not start");
+    }
+}
+
+/// What an import of the loose files found.
+#[derive(Default)]
+struct Imported {
+    /// Put in the `.pak` now.
+    imported: u64,
+    /// Already in the `.pak` (an earlier import or a write since).
+    present: u64,
+    /// Damaged: the header's length or digest does not match the payload.
+    corrupt: u64,
+    /// Not read, or the writer would not take them.
+    failed: u64,
+}
+
+/// Imports the loose fanout files into `store`, one at a time.
+///
+/// Each `VICBLOB1` file is validated (the header's length and the digest over
+/// the payload) before it is handed to the writer: a damaged file is counted
+/// and left alone. A key the `.pak` already holds - imported by an earlier
+/// run or written since - is not written again. The writes go through
+/// [`VfsStore::insert`], so the writer's byte budget bounds what is queued
+/// and this waits for room instead of reading the whole fanout into memory.
+/// Loose files are only read: never rewritten, renamed or removed.
+fn import_legacy(store: &VfsStore, dir: &Path) -> Imported {
+    let mut found = Imported::default();
+    let Ok(entries) = std::fs::read_dir(dir) else { return found };
+    'buckets: for bucket in entries.flatten() {
+        if !bucket.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Some([prefix]) = bucket.file_name().to_str().and_then(parse_hex::<1>) else {
+            continue;
+        };
+        let Ok(files) = std::fs::read_dir(bucket.path()) else { continue };
+        for file in files.flatten() {
+            if !file.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let Some(suffix) = file.file_name().to_str().and_then(parse_hex::<15>) else {
+                continue;
+            };
+            let mut name = [0u8; 16];
+            name[0] = prefix;
+            name[1..].copy_from_slice(&suffix);
+            let (key, meta) = key_meta_bytes(&name);
+            if occupied(store, key) {
+                found.present += 1;
+                continue;
+            }
+            let bytes = match std::fs::read(file.path()) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    found.failed += 1;
+                    continue;
+                }
+            };
+            if validated_payload(&bytes).is_none() {
+                found.corrupt += 1;
+                continue;
+            }
+            match store.insert(key, KIND_PIPELINE, meta, bytes) {
+                Ok(()) => found.imported += 1,
+                Err(_) => {
+                    // The writer is gone or refusing: nothing more will import.
+                    found.failed += 1;
+                    break 'buckets;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Whether the `.pak` holds anything under `key`, queued or mapped.
+fn occupied(store: &VfsStore, key: u64) -> bool {
+    store.pending(key).is_some() || store.entry(key).is_some()
+}
+
+/// Whether the `.pak` holds this exact name (not merely its key).
+fn pak_has(store: &VfsStore, name: &str) -> bool {
+    let Some((key, meta)) = key_meta(name) else { return false };
+    store.pending(key).is_some_and(|(stored, _)| stored == meta)
+        || store.entry(key).is_some_and(|entry| entry_meta(&entry) == meta)
+}
+
+/// Forgets the `.pak`'s entry for `name` in memory, if it is this name's: a
+/// key collision must not evict the other blob. The record stays in the file
+/// until a later write replaces it and a vacuum drops it.
+fn forget_entry(store: &VfsStore, name: &str) {
+    let Some((key, meta)) = key_meta(name) else { return };
+    let ours = store.pending(key).is_some_and(|(stored, _)| stored == meta)
+        || store.entry(key).is_some_and(|entry| entry_meta(&entry) == meta);
+    if ours {
+        store.forget(key);
+    }
 }
 
 thread_local! {
@@ -520,6 +725,9 @@ pub(crate) fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
+    if parse_hex::<16>(name).is_some() && vfs().is_some_and(|store| pak_has(store, name)) {
+        return true;
+    }
     let Some(dir) = entries() else { return false };
     if let Some(key) = parse_hex(name) {
         return disk_index(dir).contains(&key);
@@ -537,29 +745,121 @@ enum Found {
     Damaged,
 }
 
-/// The entry named `name`: still in the writer's queue, or on disk.
+/// The entry named `name`: still in the writer's queue, or on disk in the
+/// `.pak` or a loose file.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
         return Found::Blob(blob.clone());
     }
-    let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let bytes = std::fs::read(path_of(dir, name));
-    let found = match bytes {
+    let found = read_sources(name);
+    COUNTS.read.add(began.elapsed());
+    found
+}
+
+fn read_sources(name: &str) -> Found {
+    read_from(vfs(), entries(), name)
+}
+
+fn read_from(store: Option<&VfsStore>, dir: Option<&Path>, name: &str) -> Found {
+    let from_pak = store.map_or(Found::Absent, |store| read_pak(store, name));
+    if matches!(from_pak, Found::Blob(_)) {
+        return from_pak;
+    }
+    // A loose file of the earlier layout still serves a name the `.pak` lacks
+    // (or holds damaged): the transition never loses a readable entry.
+    let from_file = dir.map_or(Found::Absent, |dir| read_file(dir, name));
+    match from_file {
+        Found::Blob(_) => from_file,
+        file => match from_pak {
+            Found::Damaged => Found::Damaged,
+            _ => file,
+        },
+    }
+}
+
+/// The `.pak`'s entry for `name`, validated against the name and its header.
+fn read_pak(store: &VfsStore, name: &str) -> Found {
+    // A vacuum renames a fresh file over the mapped one: remap first.
+    if store.prepare().is_err() {
+        return Found::Absent;
+    }
+    let Some((key, meta)) = key_meta(name) else { return Found::Absent };
+    if let Some((stored, bytes)) = store.pending(key)
+        && stored == meta
+    {
+        return match validated_payload(&bytes) {
+            Some(blob) => Found::Blob(Arc::from(blob)),
+            None => {
+                store.forget(key);
+                Found::Damaged
+            }
+        };
+    }
+    let Some(entry) = store.entry(key) else { return Found::Absent };
+    if entry_meta(&entry) != meta {
+        // A key collision: this is another blob's record. Never a hit.
+        return Found::Absent;
+    }
+    match store.read(key, &entry) {
+        Ok(Some(bytes)) => match validated_payload(&bytes) {
+            Some(blob) => Found::Blob(Arc::from(blob)),
+            None => {
+                store.forget(key);
+                Found::Damaged
+            }
+        },
+        Ok(None) => {
+            // The mapping moved under the read, or the store forgot a corrupt
+            // entry: a miss either way.
+            if store.entry(key).is_some_and(|entry| entry_meta(&entry) == meta) {
+                Found::Absent
+            } else {
+                Found::Damaged
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "pipeline blobs: an entry of the .pak is not read");
+            Found::Damaged
+        }
+    }
+}
+
+/// A loose file of the earlier layout, validated as it always was.
+fn read_file(dir: &Path, name: &str) -> Found {
+    match std::fs::read(path_of(dir, name)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
         Ok(bytes) => validated_payload(&bytes)
             .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload))),
-    };
-    COUNTS.read.add(began.elapsed());
-    found
+    }
 }
 
 /// The offline preparation hint needs a valid payload, not just a filename.
 /// Never use this as a substitute for driver validation when loading a PSO.
 pub(super) fn valid_payload(name: &str) -> bool {
-    // Check the file in place without building a second, resident PSO.
+    if let Some(store) = vfs() {
+        let _ = store.prepare();
+        let Some((key, meta)) = key_meta(name) else { return false };
+        if let Some((stored, bytes)) = store.pending(key)
+            && stored == meta
+            && validated_payload(&bytes).is_some()
+        {
+            return true;
+        }
+        if let Some(entry) = store.entry(key)
+            && entry_meta(&entry) == meta
+            && matches!(store.read(key, &entry), Ok(Some(bytes)) if validated_payload(&bytes).is_some())
+        {
+            return true;
+        }
+    }
+    valid_file_payload(name)
+}
+
+/// The loose file checked in place, without building a second, resident PSO.
+fn valid_file_payload(name: &str) -> bool {
     use std::io::Read;
     let Some(dir) = entries() else { return false };
     let Ok(mut file) = std::fs::File::open(path_of(dir, name)) else { return false };
@@ -961,8 +1261,6 @@ fn run_writer(
 }
 
 static FLUSH: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
-static CREATED_DIRS: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn writer_count(logical: usize) -> usize {
     (logical / 4).clamp(2, 4)
@@ -973,26 +1271,6 @@ fn shard(name: &str, count: usize) -> usize {
     let mut hash = DefaultHasher::new();
     name.hash(&mut hash);
     hash.finish() as usize % count
-}
-
-fn created_dirs() -> &'static RwLock<HashSet<PathBuf>> {
-    CREATED_DIRS.get_or_init(|| RwLock::new(HashSet::new()))
-}
-
-fn ensure_parent_dir(parent: &Path) -> std::io::Result<()> {
-    let cache = created_dirs();
-    if !cache
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(parent)
-    {
-        std::fs::create_dir_all(parent)?;
-        cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(parent.to_path_buf());
-    }
-    Ok(())
 }
 
 /// Hands `blob` to the writer, once the writers' queue has room for it
@@ -1084,8 +1362,10 @@ fn send(job: Job) -> bool {
                     &CREATED_WANTED,
                     |name, blob, replace| {
                         super::make::sync_worker_priority(super::make::bulk_building(), &mut current_bulk);
-                        if let Some(dir) = entries() {
-                            write(dir, disk_index(dir), &name, &blob, replace);
+                        if let (Some(dir), Some(store)) = (entries(), vfs()) {
+                            write(store, dir, disk_index(dir), &name, &blob, replace);
+                        } else {
+                            COUNTS.write_failed.fetch_add(1, Relaxed);
                         }
                         forget(&name, &blob);
                     },
@@ -1112,66 +1392,40 @@ fn send(job: Job) -> bool {
     writers[index].send(job).is_ok()
 }
 
-/// Writes to a unique temporary path beside the entry, then renames it when whole.
-fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) {
+/// Hands the blob to the `.pak` unless it is there already (or, with
+/// `replace`, over the entry that was refused or damaged).
+///
+/// The record keeps the loose file's header, so the digest is still checked
+/// on every read. The VFS writer compresses it (LZ4 when that shrinks it) and
+/// atomically compacts the file when too much of it is dead.
+fn write(store: &VfsStore, dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
-    let path = path_of(dir, name);
-    let key = parse_hex(name);
-    if !replace && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
-        if let Some(key) = key {
-            index.insert(key);
+    let Some((key, meta)) = key_meta(name) else { return };
+    if !replace {
+        let path = path_of(dir, name);
+        if std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
+            if let Some(bytes) = parse_hex(name) {
+                index.insert(bytes);
+            }
+            return;
         }
-        return;
+        if pak_has(store, name) {
+            return;
+        }
     }
     let began = Instant::now();
-    let seq = TMP_SEQ.fetch_add(1, Relaxed);
-    let tmp = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
-    let written = (|| -> std::io::Result<()> {
-        let parent = path.parent().expect("blob path has a parent");
-        ensure_parent_dir(parent)?;
-        let mut file = match std::fs::File::create(&tmp) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                created_dirs()
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(parent);
-                ensure_parent_dir(parent)?;
-                std::fs::File::create(&tmp)?
-            }
-            result => result?,
-        };
-        use std::io::Write;
-        thread_local! {
-            static WRITE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-        }
-        WRITE_BUF.with(|buf| {
-            let mut buf = buf.borrow_mut();
-            buf.reserve(HEADER + blob.len());
-            buf.extend_from_slice(&header(blob));
-            buf.extend_from_slice(blob);
-            let result = file.write_all(&buf);
-            buf.clear();
-            if buf.capacity() > (4 << 20) {
-                buf.shrink_to(1 << 20);
-            }
-            result
-        })?;
-        drop(file);
-        std::fs::rename(&tmp, &path)
-    })();
+    let bytes = record(blob);
+    let stored = bytes.len() as u64;
+    let result = store.insert(key, KIND_PIPELINE, meta, bytes);
     COUNTS.write.add(began.elapsed());
-    match written {
+    match result {
         Ok(()) => {
-            if let Some(key) = key {
-                index.insert(key);
-            }
             COUNTS.written.fetch_add(1, Relaxed);
-            COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+            COUNTS.written_bytes.fetch_add(stored, Relaxed);
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
             if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
+                tracing::warn!(error = %e, name, "pipeline blobs: an entry was not written");
             }
         }
     }
@@ -1266,7 +1520,8 @@ fn request_save() {
 }
 
 /// At the end (`end_title`): waits up to 2 s for the
-/// writer's queue to be written, then says the counts.
+/// writer's queue to be written, flushes the `.pak` (which compacts it when
+/// too much of it is dead), then says the counts.
 pub(crate) fn end() {
     let (lock, done) = &FLUSH;
     let held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1276,6 +1531,24 @@ pub(crate) fn end() {
         })
         .unwrap_or_else(|e| e.into_inner()),
     );
+    if let Some(store) = vfs() {
+        match store.flush() {
+            Ok(()) => {
+                let stats = store.stats();
+                tracing::debug!(
+                    entries = stats.entries,
+                    pending = stats.pending,
+                    writes = stats.writer.entries,
+                    flushes = stats.writer.flushes,
+                    vacuums = stats.writer.vacuums,
+                    written_bytes = stats.writer.bytes_written,
+                    dead_bytes = stats.writer.dead_bytes,
+                    "pipeline blobs: the .pak is written"
+                );
+            }
+            Err(e) => tracing::warn!(error = %e, "pipeline blobs: the .pak is not flushed"),
+        }
+    }
     say("the end");
 }
 
@@ -1409,10 +1682,52 @@ mod tests {
         }
     }
 
+    /// A fresh folder outside the source tree, removed first if a run of the
+    /// same process left it.
+    fn scratch(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("larp-blob-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn open_store(root: &Path) -> VfsStore {
+        VfsStore::open(root.join(PAK)).unwrap()
+    }
+
+    /// A loose file of the earlier layout, as the fanout held it.
+    fn loose(root: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = path_of(root, name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// Deterministic incompressible bytes (xorshift64).
+    fn noise(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed | 1;
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            out.extend_from_slice(&state.to_le_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+
+    fn read_blob(found: Found) -> Arc<[u8]> {
+        match found {
+            Found::Blob(bytes) => bytes,
+            Found::Absent => panic!("no entry"),
+            Found::Damaged => panic!("a damaged entry"),
+        }
+    }
+
     #[test]
     fn scan_uses_metadata_and_load_validates_payload() -> std::io::Result<()> {
-        let root = std::env::temp_dir().join(format!("larp-blob-scan-{}", std::process::id()));
-        std::fs::create_dir(&root)?;
+        let root = scratch("scan");
         let name = "01000000000000000000000000000000";
         let key = parse_hex(name).unwrap();
         let path = path_of(&root, name);
@@ -1429,36 +1744,180 @@ mod tests {
         assert!(validated_payload(&std::fs::read(&path)?).is_none());
 
         index.remove(&key);
-        write(&root, &index, name, b"repaired", true);
+        assert!(!index.contains(&key));
+        // A whole record is indexed and validated; a flipped payload byte is
+        // caught by the digest, not by the scan.
+        std::fs::write(&path, record(b"repaired"))?;
+        let index = DiskIndex::scan(&root);
         assert!(index.contains(&key));
         let mut bytes = std::fs::read(&path)?;
         assert_eq!(validated_payload(&bytes), Some(b"repaired".as_slice()));
         bytes[HEADER] ^= 1;
         assert!(validated_payload(&bytes).is_none());
-
-        std::fs::remove_file(&path)?;
-        std::fs::remove_dir(path.parent().unwrap())?;
-        write(&root, &index, name, b"recreated directory", false);
-        assert_eq!(
-            validated_payload(&std::fs::read(&path)?),
-            Some(b"recreated directory".as_slice())
-        );
-        std::fs::remove_file(&path)?;
-        std::fs::remove_file(&other_path)?;
-        std::fs::remove_dir(path.parent().unwrap())?;
-        std::fs::remove_dir(other_path.parent().unwrap())?;
-        std::fs::remove_dir(root)
+        Ok(())
     }
 
     #[test]
-    fn flush_waits_for_writes_on_every_shard() -> std::io::Result<()> {
-        let root = std::env::temp_dir().join(format!("larp-blob-writers-{}", std::process::id()));
-        std::fs::create_dir(&root)?;
+    fn a_blob_round_trips_through_the_pak() {
+        let root = scratch("pak-round-trip");
+        let store = open_store(&root);
+        let index = DiskIndex::scan(&root);
+        let name = "ab0102030405060708090a0b0c0d0e0f";
+        let blob = vec![0x5A; 8192];
+        write(&store, &root, &index, name, &blob, false);
+        assert!(pak_has(&store, name));
+        assert_eq!(&*read_blob(read_pak(&store, name)), blob.as_slice());
+
+        // A second write of a name the `.pak` holds is skipped.
+        let entries = store.stats().writer.entries;
+        write(&store, &root, &index, name, &blob, false);
+        assert_eq!(store.stats().writer.entries, entries, "an entry there is not written again");
+
+        // A replacement is appended and the newest record wins.
+        let newer = b"a newer blob".to_vec();
+        write(&store, &root, &index, name, &newer, true);
+        store.flush().unwrap();
+        assert_eq!(&*read_blob(read_pak(&store, name)), newer.as_slice());
+        store.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_writer_compresses_what_it_can_and_stores_the_rest() {
+        use larp_pipeline::pak_format::{
+            COMPRESSION_LZ4, COMPRESSION_NONE, entry_map, open_toc,
+        };
+        let root = scratch("pak-compression");
+        let store = open_store(&root);
+        let index = DiskIndex::scan(&root);
+        let compressible = "01010101010101010101010101010101";
+        let incompressible = "02020202020202020202020202020202";
+        write(&store, &root, &index, compressible, &[0x5A; 8192], false);
+        write(&store, &root, &index, incompressible, &noise(7, 4096), false);
+        store.flush().unwrap();
+
+        let data = std::fs::read(root.join(PAK)).unwrap();
+        let (_, entries) = open_toc(&data).unwrap();
+        let map = entry_map(&entries);
+        let lz4 = map[&key_meta(compressible).unwrap().0];
+        assert_eq!(lz4.compression, COMPRESSION_LZ4);
+        assert!(lz4.compressed_size < lz4.uncompressed_size);
+        let stored = map[&key_meta(incompressible).unwrap().0];
+        assert_eq!(stored.compression, COMPRESSION_NONE);
+        assert_eq!(stored.compressed_size, stored.uncompressed_size);
+        store.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_key_collision_is_a_miss_not_another_blobs_hit() {
+        let root = scratch("pak-collision");
+        let store = open_store(&root);
+        let index = DiskIndex::scan(&root);
+        // The same first eight bytes (the `.pak` key), different rest.
+        let first = "01020304050607080000000000000000";
+        let second = "01020304050607081111111111111111";
+        assert_eq!(key_meta(first).unwrap().0, key_meta(second).unwrap().0);
+        assert_ne!(key_meta(first).unwrap().1, key_meta(second).unwrap().1);
+        write(&store, &root, &index, first, b"first", false);
+        write(&store, &root, &index, second, b"second", false);
+        store.flush().unwrap();
+        assert!(matches!(read_pak(&store, first), Found::Absent), "the evicted name is a miss");
+        assert_eq!(&*read_blob(read_pak(&store, second)), b"second");
+        store.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_pak_record_with_a_wrong_digest_is_a_miss() {
+        let root = scratch("pak-damaged");
+        let store = open_store(&root);
+        let name = "aa0102030405060708090a0b0c0d0e0f";
+        let (key, meta) = key_meta(name).unwrap();
+        let mut damaged = record(b"payload");
+        damaged[HEADER] ^= 1;
+        store.insert(key, KIND_PIPELINE, meta, damaged).unwrap();
+        store.flush().unwrap();
+        assert!(matches!(read_pak(&store, name), Found::Damaged));
+        assert!(store.entry(key).is_none(), "the damaged record is forgotten");
+        store.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loose_files_are_imported_once_and_stay_readable() {
+        let root = scratch("pak-import");
+        let name = "ef0102030405060708090a0b0c0d0e0f";
+        let payload = b"a loose blob";
+        let loose_bytes = record(payload);
+        let path = loose(&root, name, &loose_bytes);
+        let bad_name = "ef111111111111111111111111111111";
+        let mut bad = record(b"corrupt");
+        bad[HEADER] ^= 1;
+        let bad_path = loose(&root, bad_name, &bad);
+
+        let store = open_store(&root);
+        // The old layout serves reads as it always did.
+        assert_eq!(&*read_blob(read_file(&root, name)), payload);
+
+        let imported = import_legacy(&store, &root);
+        assert_eq!((imported.imported, imported.corrupt), (1, 1));
+        assert_eq!(std::fs::read(&path).unwrap(), loose_bytes, "the loose file is untouched");
+        assert_eq!(std::fs::read(&bad_path).unwrap(), bad, "the damaged one is untouched too");
+        store.flush().unwrap();
+        assert_eq!(&*read_blob(read_pak(&store, name)), payload, "the pak serves it after the import");
+        assert!(!pak_has(&store, bad_name), "a damaged loose file is never imported");
+
+        // A second import finds it present and writes nothing.
+        let entries = store.stats().writer.entries;
+        let again = import_legacy(&store, &root);
+        assert_eq!((again.imported, again.present, again.corrupt), (0, 1, 1));
+        assert_eq!(store.stats().writer.entries, entries);
+        store.shutdown().unwrap();
+
+        // A new open of the same `.pak` does not import it again either.
+        let store = open_store(&root);
+        let third = import_legacy(&store, &root);
+        assert_eq!((third.imported, third.present), (0, 1));
+        store.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_pak_entry_is_preferred_and_a_loose_file_is_the_fallback() {
+        let root = scratch("pak-precedence");
+        let name = "770102030405060708090a0b0c0d0e0f";
+        loose(&root, name, &record(b"loose"));
+        let store = open_store(&root);
+        assert_eq!(&*read_blob(read_from(Some(&store), Some(&root), name)), b"loose");
+
+        let (key, meta) = key_meta(name).unwrap();
+        store.insert(key, KIND_PIPELINE, meta, record(b"pak")).unwrap();
+        store.flush().unwrap();
+        assert_eq!(&*read_blob(read_from(Some(&store), Some(&root), name)), b"pak");
+
+        // A damaged pak record falls back to the loose file, never to a wrong hit.
+        let mut damaged = record(b"damaged");
+        damaged[HEADER] ^= 1;
+        store.insert(key, KIND_PIPELINE, meta, damaged).unwrap();
+        store.flush().unwrap();
+        assert_eq!(&*read_blob(read_from(Some(&store), Some(&root), name)), b"loose");
+        store.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn entries_are_written_to_the_pak_and_read_back() {
+        let root = scratch("writers");
         use_pipeline_cache(root.clone());
         let dir = entries().expect("pipeline cache has an entries directory");
         assert!(dir.starts_with(&root));
 
-        let keys: Vec<_> = (0..32).map(|i| format!("{i:032x}")).collect();
+        // Names as `name` makes them: the first 32 hex digits of a hash, so
+        // their first eight bytes are spread over the key space.
+        let keys: Vec<_> = (0..32)
+            .map(|i: u32| blake3::hash(&i.to_le_bytes()).to_hex()[..32].to_owned())
+            .collect();
         for name in &keys {
             queue(name, Arc::from(name.as_bytes()), false);
         }
@@ -1467,30 +1926,24 @@ mod tests {
         end();
 
         assert_eq!(COUNTS.queue.load(Acquire), 0);
+        assert!(dir.join(PAK).is_file(), "new entries are in the .pak");
         for name in &keys {
-            let path = path_of(dir, name);
-            let bytes = std::fs::read(&path)?;
-            let expected = if name == last {
-                b"replacement".as_slice()
-            } else {
-                name.as_bytes()
-            };
-            assert_eq!(validated_payload(&bytes), Some(expected));
+            let expected: &[u8] = if name == last { b"replacement" } else { name.as_bytes() };
             assert!(on_disk(name));
             assert!(valid_payload(name));
-            if name == last {
-                // A stale index entry or a file with the right length is not enough.
-                let mut damaged = bytes;
-                damaged[HEADER] ^= 1;
-                std::fs::write(&path, damaged)?;
-                assert!(!valid_payload(name));
-            }
-            std::fs::remove_file(path)?;
-            assert!(!valid_payload(name));
+            assert_eq!(&*read_blob(read(name)), expected);
+            assert!(!path_of(dir, name).exists(), "nothing new is written as a loose file");
         }
-        std::fs::remove_dir(dir.join("00"))?;
-        std::fs::remove_dir(dir)?;
-        std::fs::remove_dir(root)
+
+        // A record whose digest does not match its payload is a miss, not a hit.
+        let store = vfs().expect("the .pak is open");
+        let (key, meta) = key_meta(last).unwrap();
+        let mut damaged = record(b"damaged");
+        damaged[HEADER] ^= 1;
+        store.insert(key, KIND_PIPELINE, meta, damaged).unwrap();
+        store.flush().unwrap();
+        assert!(!valid_payload(last));
+        assert!(matches!(read(last), Found::Damaged));
     }
 
     const MIB: u64 = 1 << 20;

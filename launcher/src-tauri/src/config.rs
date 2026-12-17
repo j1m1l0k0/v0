@@ -262,6 +262,15 @@ impl Config {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = crate::platform::migrate_core(&mut config.paths, beside.as_deref());
+                // Older builds could store the title executable as the core.
+                // Repair it so every in-memory user gets the vodka.exe runtime.
+                #[cfg(windows)]
+                if let Ok(core) = resolve_core_exe(&config.paths.larp_exe)
+                    && core != config.paths.larp_exe
+                {
+                    config.paths.larp_exe = core;
+                    dirty = true;
+                }
                 let workers = config.launch.subrender_workers;
                 if workers != 0 && !(5..=8).contains(&workers) {
                     config.launch.subrender_workers = workers.clamp(5, 8);
@@ -296,10 +305,20 @@ impl Config {
         #[cfg(target_os = "linux")]
         let saved = &crate::platform::for_storage(self);
         #[cfg(windows)]
-        let saved = self;
+        let saved = &self.with_resolved_core();
         let mut bytes = serde_json::to_vec_pretty(saved)?;
         bytes.push(b'\n');
         settings::atomic_write(&base.join("launcher-config.json"), &bytes)
+    }
+
+    /// Store the runner, never the title executable, as `larp_exe`.
+    #[cfg(windows)]
+    fn with_resolved_core(&self) -> Self {
+        let mut config = self.clone();
+        if let Ok(core) = resolve_core_exe(&config.paths.larp_exe) {
+            config.paths.larp_exe = core;
+        }
+        config
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -435,6 +454,25 @@ pub fn data_dir(path: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// The title executable is not the runner: every internal use of
+/// `paths.larp_exe` expects the `vodka.exe` runtime (shader preparation,
+/// nvprofile, build id, instance locks). A title selection resolves to the
+/// `vodka.exe` beside it instead of being stored as the core.
+pub fn resolve_core_exe(path: &Path) -> Result<PathBuf> {
+    let is_title = path
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(GAME_EXE));
+    if !is_title {
+        return Ok(path.to_owned());
+    }
+    let sibling = path.with_file_name("vodka.exe");
+    ensure!(
+        sibling.is_file(),
+        "vodka.exe must be in the same folder as {GAME_EXE}. Check the VODKA core in Settings → Folders."
+    );
+    Ok(sibling)
+}
+
 /// A custom runner may have any name, including in the title directory.
 /// Check both the saved name and the file it points at before launching (#1456).
 pub fn validate_runner_target(path: &Path) -> Result<()> {
@@ -475,14 +513,17 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
             );
         }
         "larpExe" => {
+            // Accept the title executable by using the vodka.exe beside it;
+            // a title without vodka.exe reports which file is missing.
+            let core = resolve_core_exe(path)?;
             ensure!(
-                absolute(path)?.is_file()
-                    && path
+                absolute(&core)?.is_file()
+                    && core
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
                 "Check the VODKA core in Settings → Folders."
             );
-            validate_runner_target(path)?;
+            validate_runner_target(&core)?;
         }
         "dataDir" => {
             data_dir(path)?;
@@ -560,6 +601,54 @@ mod tests {
         assert!(check_runner_names(alias, Some(launcher)).is_err());
         assert!(check_runner_names(launcher, None).is_err());
         assert!(check_runner_names(alias, Some(Path::new("vodka.exe"))).is_ok());
+    }
+
+    #[test]
+    fn title_selection_resolves_to_the_vodka_runtime_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let title = dir.path().join(GAME_EXE);
+        let vodka = dir.path().join("vodka.exe");
+        fs::write(&title, b"title").unwrap();
+        fs::write(&vodka, b"runner").unwrap();
+        assert_eq!(resolve_core_exe(&title).unwrap(), vodka);
+        validate_path("larpExe", &title).unwrap();
+    }
+
+    #[test]
+    fn title_without_vodka_reports_the_missing_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let title = dir.path().join(GAME_EXE);
+        fs::write(&title, b"title").unwrap();
+        let error = validate_path("larpExe", &title).unwrap_err().to_string();
+        assert_eq!(error, resolve_core_exe(&title).unwrap_err().to_string());
+        assert!(error.contains("vodka.exe"), "{error}");
+    }
+
+    #[test]
+    fn launcher_executables_are_still_rejected_as_the_core() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["vodka-launcher.exe", "larp-launcher.exe"] {
+            let launcher = dir.path().join(name);
+            fs::write(&launcher, b"launcher").unwrap();
+            assert!(resolve_core_exe(&launcher).is_ok(), "{name} is not a title");
+            let error = validate_path("larpExe", &launcher).unwrap_err().to_string();
+            assert!(error.contains("launcher itself"), "{name}: {error}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saved_and_loaded_configs_keep_the_runner_instead_of_the_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let title = dir.path().join(GAME_EXE);
+        let vodka = dir.path().join("vodka.exe");
+        fs::write(&title, b"title").unwrap();
+        fs::write(&vodka, b"runner").unwrap();
+        let mut config = Config::default();
+        config.paths.larp_exe = title.clone();
+        config.save(dir.path()).unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.paths.larp_exe, vodka);
     }
 
     #[test]

@@ -20,9 +20,16 @@ impl LaunchContext {
     pub(crate) fn new(_: &mut Config, _: Kind) -> Result<Self> {
         Ok(Self)
     }
-    pub(crate) fn child(&self, c: &Config, root: &Path, _: Kind) -> Command {
-        let mut cmd = command(&c.paths.larp_exe);
-        cmd.current_dir(root);
+    pub(crate) fn child(&self, c: &Config, root: &Path, kind: Kind) -> Command {
+        // Play starts the title itself; the runtime DLLs it loads are synced
+        // into the title's folder before the launch. Everything else keeps
+        // using vodka.exe as the runner.
+        let (program, working_dir) = match kind {
+            Kind::Play => (c.paths.game_dir.join(GAME_EXE), c.paths.game_dir.as_path()),
+            _ => (c.paths.larp_exe.clone(), root),
+        };
+        let mut cmd = command(program);
+        cmd.current_dir(working_dir);
         for (key, _) in std::env::vars_os() {
             if crate::process::is_managed_larp_env(&key.to_string_lossy().to_ascii_uppercase()) {
                 cmd.env_remove(key);
@@ -33,10 +40,8 @@ impl LaunchContext {
     pub(crate) fn inherited(&self, _: &str) -> Option<&OsStr> {
         None
     }
-    pub(crate) fn play(&self, cmd: &mut Command, c: &Config) {
-        cmd.arg("run")
-            .arg(c.paths.game_dir.join(GAME_EXE))
-            .arg("--execute");
+    pub(crate) fn play(&self, _: &mut Command, _: &Config) {
+        // No `run <title> --execute`: Kind::Play already targets the title.
     }
     pub(crate) fn preflight(&self, _: &Command, _: bool) -> Result<String> {
         Ok(String::new())
@@ -63,8 +68,11 @@ impl RunningChild {
         installation: &mut crate::instance::Installation,
     ) -> Result<Self> {
         use anyhow::Context;
+        let program = cmd.get_program().to_string_lossy().into_owned();
         Ok(Self {
-            child: installation.spawn(cmd).context("Starting vodka.exe")?,
+            child: installation
+                .spawn(cmd)
+                .with_context(|| format!("Starting {program}"))?,
         })
     }
     pub(crate) fn poll(&mut self, cancel: bool) -> Result<Option<std::process::ExitStatus>> {
@@ -88,5 +96,44 @@ impl LaunchContext {
     }
     pub(crate) fn mouse_override(&self) -> Option<std::ffi::OsString> {
         std::env::var_os("LARP_MOUSE_RAW_THREAD")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Paths;
+
+    fn config(root: &Path, game: &Path) -> Config {
+        Config {
+            paths: Paths {
+                game_dir: game.to_owned(),
+                larp_exe: root.join("vodka.exe"),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn play_targets_the_title_and_other_actions_target_the_runner() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        let c = config(&root, &game);
+        let ctx = LaunchContext;
+
+        let mut play = ctx.child(&c, &root, Kind::Play);
+        ctx.play(&mut play, &c);
+        assert_eq!(play.get_program(), game.join(GAME_EXE).as_os_str());
+        assert_eq!(play.get_current_dir(), Some(game.as_path()));
+        assert_eq!(play.get_args().count(), 0);
+
+        for kind in [Kind::Shaders, Kind::Profile] {
+            let cmd = ctx.child(&c, &root, kind);
+            assert_eq!(cmd.get_program(), root.join("vodka.exe").as_os_str());
+            assert_eq!(cmd.get_current_dir(), Some(root.as_path()));
+        }
     }
 }

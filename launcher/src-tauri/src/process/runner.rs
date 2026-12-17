@@ -289,7 +289,7 @@ impl Runner {
                 let missing = crate::runtime_files::missing(root);
                 if !missing.is_empty() {
                     output.note(format!(
-                        "Warning: missing runtime DLLs next to vodka.exe ({}). The launcher still runs the game, but starting it without VODKA will fail. Extract the full vodka-win64.zip archive.",
+                        "Warning: missing runtime DLLs next to vodka.exe ({}). The title is started directly and cannot load without them. Extract the full vodka-win64.zip archive.",
                         missing.join(", ")
                     ));
                 }

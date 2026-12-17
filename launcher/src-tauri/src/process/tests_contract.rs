@@ -62,6 +62,7 @@ fn shared() -> Env {
 fn play() -> Env {
     let mut env = shared();
     env.extend([
+        ("LARP_CONSOLE", "series-s"),
         ("LARP_DS_TRIGGER_STRENGTH", "strong"),
         ("LARP_LAZY_PIPELINES", "0"),
         ("LARP_MNK_BINDINGS", "@/game $ 雪/bindings.ini"),
@@ -71,9 +72,16 @@ fn play() -> Env {
     env
 }
 
-fn assert_command(child: &Command, root: &Path, args: &[&str], env: Env) {
-    assert_eq!(child.get_program(), root.join("vodka.exe").as_os_str());
-    assert_eq!(child.get_current_dir(), Some(root));
+fn assert_command(
+    child: &Command,
+    program: &Path,
+    cwd: &Path,
+    root: &Path,
+    args: &[&str],
+    env: Env,
+) {
+    assert_eq!(child.get_program(), program.as_os_str());
+    assert_eq!(child.get_current_dir(), Some(cwd));
     assert_eq!(
         child
             .get_args()
@@ -108,18 +116,17 @@ fn default_play_command() {
     let config = fixture(root);
     assert_eq!(runtime_dir(&config.paths.larp_exe).unwrap(), root);
     let child = action(&config, root, Kind::Play, false);
+    assert!(
+        !child
+            .get_args()
+            .any(|arg| arg == "run" || arg == "--execute")
+    );
     assert_command(
         &child,
+        &config.paths.game_dir.join(GAME_EXE),
+        &config.paths.game_dir,
         root,
-        &[
-            "run",
-            "@/game $ 雪/game_scarlett_master.exe",
-            "--execute",
-            "--console",
-            "series-s",
-            "--",
-            "-skipToIIS",
-        ],
+        &["-skipToIIS"],
         play(),
     );
     assert!(config.paths.game_dir.join("bindings.ini").is_file());
@@ -206,6 +213,8 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
     ]);
     assert_command(
         &action(&config, root, Kind::Shaders, false),
+        &root.join("vodka.exe"),
+        root,
         root,
         &[
             "prepare-shaders",
@@ -219,6 +228,9 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
 
     expected.extend([
         ("LARP_ASYNC_COMPUTE", "0"),
+        ("LARP_CARD_BUDGET_MB", "6144"),
+        ("LARP_CONSOLE", "series-x"),
+        ("LARP_STREAM_BUDGET_MB", "3072"),
         ("LARP_VFS", "0"),
         ("LARP_DLSS_PRESET", "K"),
         ("LARP_DSTORAGE_CACHE_GB", "0"),
@@ -242,19 +254,10 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
     ]);
     assert_command(
         &action(&config, root, Kind::Play, false),
+        &config.paths.game_dir.join(GAME_EXE),
+        &config.paths.game_dir,
         root,
-        &[
-            "run",
-            "@/game $ 雪/game_scarlett_master.exe",
-            "--execute",
-            "--console",
-            "series-x",
-            "--stream-budget",
-            "3072",
-            "--card-budget",
-            "6144",
-            "--",
-        ],
+        &[],
         expected,
     );
     assert!(root.join(MFG_UI_INI).is_file());
@@ -295,6 +298,8 @@ fn prepare_and_legacy_translate_argv_and_environment() {
         config.launch.prepare_mode = mode.into();
         assert_command(
             &action(&config, root, Kind::Shaders, translate),
+            &root.join("vodka.exe"),
+            root,
             root,
             args,
             env,
@@ -306,6 +311,8 @@ fn prepare_and_legacy_translate_argv_and_environment() {
     append_action_args(&mut warp, &config, Kind::Shaders, false);
     assert_command(
         &warp,
+        &root.join("vodka.exe"),
+        root,
         root,
         &[
             "prepare-shaders",
@@ -455,6 +462,8 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
     config.paths.game_dir.clear();
     assert_command(
         &action(&config, root, Kind::Profile, false),
+        &root.join("vodka.exe"),
+        root,
         root,
         &["nvprofile"],
         Env::from([("LARP_LOG", "info"), ("NO_COLOR", "1")]),
@@ -465,14 +474,21 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
         assert!(nvprofile_probe(name, exe, root).is_none());
     }
     let probe = nvprofile_probe(Some("nViDiA GeForce"), exe, root).unwrap();
-    assert_command(&probe, root, &["nvprofile"], Env::new());
+    assert_command(
+        &probe,
+        &root.join("vodka.exe"),
+        root,
+        root,
+        &["nvprofile"],
+        Env::new(),
+    );
     assert_eq!(probe.get_envs().count(), 0);
     assert!(nvprofile_probe(Some("NVIDIA"), &root.join("missing.exe"), root).is_none());
 }
 
 // Independent snapshot, including launch settings supplied by the shared title schema.
 const MANAGED: &str = "
-    LOG GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
+    LOG GAME_DIR CONSOLE CARD_BUDGET_MB STREAM_BUDGET_MB CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
     STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
     DLSS_INT8 DLSS_INT8_DIR OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE

@@ -17,6 +17,20 @@
 ### Build & toolchain
 - **Windows GNU (`x86_64-pc-windows-gnu`) parity:** Add `agility.def` import-library generation in `apps/larp/build.rs` and MinGW compiler flag compatibility in `crates/larp-opus/build.rs` so full `--release --locked` Fat-LTO builds succeed on WinLibs MinGW-w64 UCRT as well as MSVC.
 
+## 0.7.75 - DLL runtime split, game-level data/cache, VFS integrity
+
+**Upgrading from v0.7.5?** Keep your existing shader cache. The on-disk cache formats are unchanged: existing `.cache` files are imported into the pack without being modified or deleted.
+
+### Runtime split into DLLs
+- **`vodka_core.dll` plus nine shims** (`d3d12_xs`, `xg_xs`, `xapu`, `AcpHal`, `chad`, `xmem`, `GameInput`, `XCRDAPI`, `xgameruntime`): the title can now be started directly, without going through `vodka.exe`. `vodka.exe` remains the CLI and the launcher's runner (`inspect`, `prepare-shaders`, `config`, `run`).
+- **Game-level data and cache:** `data` and `cache` are anchored at the game executable's folder, created on demand with a fallback when read-only; `LARP_DATA_DIR`/`LARP_CACHE_DIR` and `vodka.ini` keep precedence.
+- **Launcher runtime deployment:** the launcher installs, syncs and repairs the runtime DLLs from release packages on Play and in PC Setup, and the updater accepts them in the release allowlist.
+
+### Storage
+- **Append-only `VODKAPAK` VFS writer:** bounded queue (1024 commands / 256 MiB), batching, dedup, atomic vacuum with generation bump, and versioned footer; readers keep compatibility with v1 packs.
+- **CRC32-verified entries:** every entry is stamped on write and verified after decompression before delivery; corrupt entries become misses instead of reaching consumers.
+- **In-game compilation progress panel:** shader/pipeline progress is drawn inside the game's own presented frame (no external overlay).
+
 ## 0.7.5 - 1-click Reflex 2 Frame Warp runtime installer
 
 **Upgrading from v0.7.2, v0.7.3, or v0.7.4?** Keep your existing shader cache. v0.7.5 preserves **100% of existing CPU VSH5 shader translations and cached PSO blobs** with **zero full shader rebuild**.

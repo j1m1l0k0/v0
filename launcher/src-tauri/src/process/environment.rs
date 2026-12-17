@@ -64,6 +64,9 @@ pub(super) fn overlay_theme_env(theme: &config::Theme) -> String {
 pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_LOG",
     "LARP_GAME_DIR",
+    "LARP_CONSOLE",
+    "LARP_CARD_BUDGET_MB",
+    "LARP_STREAM_BUDGET_MB",
     "LARP_CACHE_DIR",
     "LARP_SHADER_REPLACE",
     "LARP_DATA_DIR",
@@ -472,6 +475,23 @@ pub(super) fn build(
     }
 
     if kind == Kind::Shaders {
+        return Ok(child);
+    }
+    if kind == Kind::Play && !crate::platform::WRAPPED {
+        // Play starts the title directly on Windows. The console model and
+        // the memory budgets go through the environment vodka_core reads
+        // (`configuration::apply_runtime_env`), as vodka.ini's [runtime]
+        // values do; only the title's own arguments stay on its command line.
+        child.env("LARP_CONSOLE", &launch.console);
+        if let Some(mb) = launch.stream_budget {
+            child.env("LARP_STREAM_BUDGET_MB", mb.to_string());
+        }
+        if let Some(mb) = launch.card_budget {
+            child.env("LARP_CARD_BUDGET_MB", mb.to_string());
+        }
+        if launch.skip_intro {
+            child.arg("-skipToIIS");
+        }
         return Ok(child);
     }
     ctx.play(&mut child, config);

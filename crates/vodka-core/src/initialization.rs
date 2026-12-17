@@ -6,7 +6,8 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use crate::configuration::{
-    ModulePaths, VodkaIni, apply_unset_env_defaults, find_vodka_ini, parse_vodka_ini,
+    ModulePaths, VodkaIni, apply_runtime_env, apply_unset_env_defaults, find_vodka_ini,
+    parse_vodka_ini,
 };
 
 static RUNTIME: OnceLock<()> = OnceLock::new();
@@ -56,7 +57,8 @@ fn bootstrap_once() {
         };
 
         let explicit_ini = std::env::var_os("VODKA_INI").map(std::path::PathBuf::from);
-        let ini = match find_vodka_ini(&paths.exe_dir, &paths.core_dir, explicit_ini.as_deref()) {
+        let mut ini = match find_vodka_ini(&paths.exe_dir, &paths.core_dir, explicit_ini.as_deref())
+        {
             Some(ini_path) => match std::fs::read_to_string(&ini_path) {
                 Ok(text) => {
                     let base = ini_path.parent().unwrap_or(&paths.exe_dir).to_path_buf();
@@ -66,6 +68,8 @@ fn bootstrap_once() {
             },
             None => VodkaIni::default(),
         };
+        // Explicit LARP_* values win over vodka.ini, without touching it.
+        apply_runtime_env(&mut ini);
 
         // SAFETY: runs once before logging or worker threads start.
         unsafe { apply_unset_env_defaults(&ini, &paths.exe_dir, &paths.core_dir) };

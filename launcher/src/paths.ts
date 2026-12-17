@@ -125,7 +125,29 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
       const resolved = await invoke<[string, string]>('resolve_game_path', { path: value })
       value = resolved[0]
       gameFile = resolved[1]
-    } else await invoke<void>('check_path', { key, path: value })
+    } else {
+      if (key === 'larpExe') {
+        // Every internal use of paths.larpExe expects the vodka.exe runtime.
+        // A title selection uses the vodka.exe beside it; without one, keep
+        // the title path so the backend explains what is missing.
+        const dir = value.replace(/[\\/][^\\/]+$/, '')
+        const gameDir = (state.config.paths.gameDir || '').replace(/[\\/]+$/, '')
+        if (dir && dir !== value && gameDir && dir.toLowerCase() === gameDir.toLowerCase()) {
+          const title = await invoke<[string, string]>('resolve_game_path', { path: dir })
+            .then(result => result[1]).catch(() => '')
+          if (title && title.toLowerCase() === value.toLowerCase()) {
+            const sibling = dir + value.slice(dir.length, dir.length + 1) + 'vodka.exe'
+            try {
+              await invoke<void>('check_path', { key: 'larpExe', path: sibling })
+              value = sibling
+            } catch {
+              // Keep the title so the backend reports the missing vodka.exe.
+            }
+          }
+        }
+      }
+      await invoke<void>('check_path', { key, path: value })
+    }
     if (revision === state.updateRevision && (key === 'dataDir' || key === 'bindings' || key === 'gameDir')) {
       await flushPendingWrites()
     }

@@ -88,10 +88,103 @@ fn title_executable_is_never_the_runner_for_play_or_preparation() {
     assert!(!config::migrate_core_exe(&mut cfg.paths, Some(&folder)));
     assert_eq!(cfg.paths.larp_exe, title);
     let message = "Check the VODKA core in Settings → Folders.";
-    assert_eq!(runtime_dir(&title).unwrap_err().to_string(), message);
+    // The title is not the runner: with vodka.exe beside it, a title
+    // selection uses that runtime instead.
+    assert_eq!(runtime_dir(&title).unwrap(), folder);
     for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
         let err = prepare_command(&cfg, root, kind).unwrap_err();
         assert_eq!(err.to_string(), message);
+    }
+    // Without vodka.exe beside it, the title is refused with the same advice.
+    fs::remove_file(folder.join("vodka.exe")).unwrap();
+    let err = runtime_dir(&title).unwrap_err().to_string();
+    assert!(err.contains(message), "{err}");
+}
+
+#[test]
+fn play_without_the_title_fails_with_the_gamedir_message() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let game = root.join("game");
+    fs::create_dir(&game).unwrap();
+    fs::create_dir(root.join("shader-replace")).unwrap();
+    let cfg = Config {
+        paths: config::Paths {
+            game_dir: game,
+            larp_exe: root.join("vodka.exe"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let error = prepare_command(&cfg, root, Kind::Play).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("Select the folder containing {GAME_EXE}")
+    );
+}
+
+#[test]
+fn direct_play_passes_only_the_titles_arguments() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut cfg = shader_config(root);
+    let args = |cfg: &Config| {
+        prepare_command(cfg, root, Kind::Play)
+            .unwrap()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(args(&cfg), ["-skipToIIS"]);
+    for vodka_only in [
+        "run",
+        "--execute",
+        "--console",
+        "--stream-budget",
+        "--card-budget",
+        "--",
+    ] {
+        assert!(
+            !args(&cfg).iter().any(|arg| arg == vodka_only),
+            "{vodka_only}"
+        );
+    }
+    cfg.launch.skip_intro = false;
+    assert!(args(&cfg).is_empty());
+}
+
+#[test]
+fn direct_play_routes_console_and_budgets_through_the_runtime_environment() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut cfg = shader_config(root);
+    cfg.launch.console = "series-x".into();
+    cfg.launch.stream_budget = Some(3072);
+    cfg.launch.card_budget = Some(6144);
+    let play = prepare_command(&cfg, root, Kind::Play).unwrap();
+    for (key, value) in [
+        ("LARP_CONSOLE", "series-x"),
+        ("LARP_STREAM_BUDGET_MB", "3072"),
+        ("LARP_CARD_BUDGET_MB", "6144"),
+    ] {
+        assert_eq!(
+            child_env(&play, key),
+            Some(std::ffi::OsStr::new(value)),
+            "{key}"
+        );
+    }
+    // The runner actions keep their own argv and never receive these.
+    for kind in [Kind::Shaders, Kind::Profile] {
+        let child = prepare_command(&cfg, root, kind).unwrap();
+        for key in [
+            "LARP_CONSOLE",
+            "LARP_STREAM_BUDGET_MB",
+            "LARP_CARD_BUDGET_MB",
+        ] {
+            assert!(child_env(&child, key).is_none(), "{kind:?} {key}");
+        }
     }
 }
 

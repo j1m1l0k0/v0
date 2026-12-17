@@ -113,6 +113,15 @@ pub fn discover_shader_replace_dir(exe_dir: &Path, core_dir: &Path) -> Option<Pa
     candidates.into_iter().find(|p| p.is_dir())
 }
 
+/// The console model named by an ini or environment value.
+fn console_value(value: &str) -> Option<Console> {
+    match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "series_s" | "seriess" | "s" | "lockhart" => Some(Console::SeriesS),
+        "series_x" | "seriesx" | "x" | "anaconda" => Some(Console::SeriesX),
+        _ => None,
+    }
+}
+
 /// Parses `vodka.ini` text, anchoring relative path values to `ini_dir` rather than CWD.
 pub fn parse_vodka_ini(text: &str, ini_dir: &Path, source_path: Option<PathBuf>) -> VodkaIni {
     let mut out = VodkaIni {
@@ -198,11 +207,11 @@ pub fn parse_vodka_ini(text: &str, ini_dir: &Path, source_path: Option<PathBuf>)
                 out.env_defaults
                     .insert("LARP_XESS_PATH".into(), p.to_string_lossy().into_owned());
             }
-            ("" | "runtime", "console") => match val.to_ascii_lowercase().as_str() {
-                "series_s" | "seriess" | "s" | "lockhart" => out.console = Some(Console::SeriesS),
-                "series_x" | "seriesx" | "x" | "anaconda" => out.console = Some(Console::SeriesX),
-                _ => {}
-            },
+            ("" | "runtime", "console") => {
+                if let Some(console) = console_value(val) {
+                    out.console = Some(console);
+                }
+            }
             ("" | "runtime", "card_budget_mb" | "card_budget") => {
                 if let Ok(mb) = val.parse::<u64>() {
                     out.card_budget_mb = Some(mb);
@@ -283,6 +292,37 @@ pub fn parse_vodka_ini(text: &str, ini_dir: &Path, source_path: Option<PathBuf>)
     }
 
     out
+}
+
+/// Overlays explicit runtime values on `ini`. The process environment wins
+/// over `vodka.ini`, as the module precedence documents. An absent or
+/// unparsable value leaves the ini's choice in place.
+pub fn merge_runtime_overrides(
+    ini: &mut VodkaIni,
+    console: Option<&str>,
+    card_budget_mb: Option<&str>,
+    stream_budget_mb: Option<&str>,
+) {
+    if let Some(console) = console.and_then(console_value) {
+        ini.console = Some(console);
+    }
+    if let Some(mb) = card_budget_mb.and_then(|value| value.trim().parse().ok()) {
+        ini.card_budget_mb = Some(mb);
+    }
+    if let Some(mb) = stream_budget_mb.and_then(|value| value.trim().parse().ok()) {
+        ini.stream_budget_mb = Some(mb);
+    }
+}
+
+/// Applies [`merge_runtime_overrides`] from this process's `LARP_*` environment.
+pub fn apply_runtime_env(ini: &mut VodkaIni) {
+    let var = |key| std::env::var(key).ok();
+    merge_runtime_overrides(
+        ini,
+        var("LARP_CONSOLE").as_deref(),
+        var("LARP_CARD_BUDGET_MB").as_deref(),
+        var("LARP_STREAM_BUDGET_MB").as_deref(),
+    );
 }
 
 /// Applies `vodka.ini` derived environment defaults without overwriting any
@@ -455,6 +495,29 @@ mod tests {
             parsed.env_defaults.get("LARP_PERF_OVERLAY").map(String::as_str),
             Some("1")
         );
+    }
+
+    #[test]
+    fn runtime_environment_overrides_the_console_and_budgets() {
+        let sample =
+            "[runtime]\nconsole = series_x\ncard_budget_mb = 1024\nstream_budget_mb = 2048\n";
+        let mut parsed = parse_vodka_ini(sample, Path::new("."), None);
+        merge_runtime_overrides(&mut parsed, Some("series-s"), Some("14336"), Some("4096"));
+        assert_eq!(parsed.console, Some(Console::SeriesS));
+        assert_eq!(parsed.card_budget_mb, Some(14_336));
+        assert_eq!(parsed.stream_budget_mb, Some(4_096));
+
+        // An unknown console or unparsable size never discards the ini's value.
+        merge_runtime_overrides(&mut parsed, Some("not a console"), Some("lots"), Some("-1"));
+        assert_eq!(parsed.console, Some(Console::SeriesS));
+        assert_eq!(parsed.card_budget_mb, Some(14_336));
+        assert_eq!(parsed.stream_budget_mb, Some(4_096));
+
+        // An absent environment value also leaves it alone.
+        merge_runtime_overrides(&mut parsed, None, None, None);
+        assert_eq!(parsed.console, Some(Console::SeriesS));
+        assert_eq!(parsed.card_budget_mb, Some(14_336));
+        assert_eq!(parsed.stream_budget_mb, Some(4_096));
     }
 
     #[test]
