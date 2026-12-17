@@ -29,6 +29,15 @@ pub unsafe extern "system" fn DllMain(
     1
 }
 
+/// The `IID_ID3D12Device` the title compares against, as a data export. It
+/// is the same 16-byte constant `vodka_core.dll` exports
+/// (`VODKA_IID_ID3D12DEVICE`): immutable ABI data, not runtime state, so
+/// each module may carry its own copy (the MSVC linker does not forward
+/// data exports).
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub static IID_ID3D12Device: VodkaGuid = vodka_abi::VODKA_IID_ID3D12DEVICE;
+
 /// # Safety
 /// Stateless C-ABI trampoline to `vodka_core.dll!vodka_D3D12ConfigureVirtualMemoryX`.
 #[cfg(windows)]

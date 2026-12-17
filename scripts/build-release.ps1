@@ -227,8 +227,8 @@ $launcherExe = Join-Path $launcherTargetDir 'release\larp-launcher.exe'
 # shims the title's imports bind to (docs/hack_dlls.md). These are the crates'
 # library outputs, so their names are the [lib] names in each Cargo.toml.
 $runtimeCrates = @(
-    'vodka-core', 'd3d12_xs', 'xg_xs', 'xapu', 'AcpHal',
-    'chad', 'xmem', 'GameInput', 'XCRDAPI', 'xgameruntime'
+    'vodka-core', 'd3d12_xs', 'xg_xs', 'xapu', 'acphal',
+    'chad', 'xmem', 'gameinput', 'xcrdapi', 'xgameruntime'
 )
 $runtimeDlls = @(
     'vodka_core.dll', 'd3d12_xs.dll', 'xg_xs.dll', 'xapu.dll', 'AcpHal.dll',

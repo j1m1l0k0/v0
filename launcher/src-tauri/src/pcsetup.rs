@@ -374,6 +374,52 @@ pub(crate) fn setup_runner(exe: &Path) -> Result<&Path> {
     Ok(exe)
 }
 
+/// The split runtime's DLLs: beside `vodka.exe` (the release archive puts
+/// them there) and, to start the title without VODKA, beside the title's
+/// executable too (`docs/hack_dlls.md`).
+pub(crate) fn check_runtime(root: &Path, game_dir: &Path) -> Check {
+    let title = "Runtime DLLs";
+    let missing = crate::runtime_files::missing(root);
+    if !missing.is_empty() {
+        return Check::new(
+            "runtime",
+            title,
+            Status::Warn,
+            format!(
+                "Missing next to vodka.exe: {}. Extract the full vodka-win64.zip archive (not just the executables).",
+                missing.join(", ")
+            ),
+        );
+    }
+    let stale = match crate::runtime_files::stale(root, game_dir) {
+        Ok(stale) => stale,
+        Err(error) => return Check::new("runtime", title, Status::Warn, format!("{error:#}")),
+    };
+    if stale.is_empty() {
+        Check::new(
+            "runtime",
+            title,
+            Status::Ok,
+            format!(
+                "All {} runtime DLLs are in place.",
+                crate::runtime_files::DLLS.len()
+            ),
+        )
+    } else {
+        Check::new(
+            "runtime",
+            title,
+            Status::Warn,
+            format!(
+                "Starting the game without VODKA needs these beside {}: {}.",
+                crate::config::GAME_EXE,
+                stale.join(", ")
+            ),
+        )
+        .fix("Copy next to the game", false, false)
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn cpu_check(reason: String) -> Check {
     Check::new("cpu", "CPU", Status::Bad, reason)
@@ -773,5 +819,27 @@ mod shared_tests {
         let missing = check_game_files(temp.path());
         assert_eq!(missing.status, Status::Bad);
         assert!(missing.detail.contains(GAME_FILES[0].1));
+    }
+
+    #[test]
+    fn runtime_check_reports_missing_dlls_then_offers_the_copy_to_the_game() {
+        let root = tempfile::tempdir().unwrap();
+        let game = tempfile::tempdir().unwrap();
+        let check = check_runtime(root.path(), game.path());
+        assert_eq!(check.id, "runtime");
+        assert_eq!(check.status, Status::Warn);
+        assert!(check.fix.is_none());
+        assert!(check.detail.contains("vodka_core.dll"));
+        for dll in crate::runtime_files::DLLS {
+            fs::write(root.path().join(dll), dll).unwrap();
+        }
+        // In place next to vodka.exe, but not next to the title yet.
+        let check = check_runtime(root.path(), game.path());
+        assert_eq!(check.status, Status::Warn);
+        assert_eq!(check.fix, Some("Copy next to the game"));
+        crate::runtime_files::deploy(root.path(), game.path()).unwrap();
+        assert_eq!(check_runtime(root.path(), game.path()).status, Status::Ok);
+        // No game folder chosen: nothing to copy, the runtime is enough.
+        assert_eq!(check_runtime(root.path(), Path::new("")).status, Status::Ok);
     }
 }

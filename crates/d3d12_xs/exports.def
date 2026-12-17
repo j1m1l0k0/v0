@@ -5,4 +5,4 @@ EXPORTS
     D3D12SerializeRootSignature
     D3D12SerializeVersionedRootSignature
     D3D12XboxCreateDevice
-    IID_ID3D12Device = vodka_core.vodka_IID_ID3D12Device DATA
+    IID_ID3D12Device DATA

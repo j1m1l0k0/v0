@@ -286,6 +286,16 @@ impl Runner {
                 }
                 crate::pcsetup::repair_bundled_promoted_sidecars(config, root);
                 warn_foreign_shaders(config, root, output);
+                let missing = crate::runtime_files::missing(root);
+                if !missing.is_empty() {
+                    output.note(format!(
+                        "Warning: missing runtime DLLs next to vodka.exe ({}). The launcher still runs the game, but starting it without VODKA will fail. Extract the full vodka-win64.zip archive.",
+                        missing.join(", ")
+                    ));
+                }
+                if let Some(note) = crate::runtime_files::update_for_launch(root, &config.paths.game_dir) {
+                    output.note(note);
+                }
                 if nvidia {
                     ensure_nvprofile(&config.paths.larp_exe, root, output);
                 }

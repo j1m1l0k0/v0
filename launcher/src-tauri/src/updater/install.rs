@@ -51,7 +51,7 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
         if matches!(
             name.as_ref(),
             "vodka.exe" | "larp.exe" | "vodka-launcher.exe"
-        ) || runtime_dll(&name)
+        ) || crate::runtime_files::is_runtime_dll(&name)
         {
             ensure!(
                 !bytes.is_empty(),

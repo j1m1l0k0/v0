@@ -471,26 +471,6 @@ fn update_shader_name(name: &str) -> bool {
         )
 }
 
-/// The runtime DLLs a release ships beside `vodka.exe`: the core and the
-/// console shims the title's imports bind to (`docs/hack_dlls.md`).
-/// Compared case-insensitively, as Windows resolves them.
-const RUNTIME_DLLS: &[&str] = &[
-    "vodka_core.dll",
-    "d3d12_xs.dll",
-    "xg_xs.dll",
-    "xapu.dll",
-    "AcpHal.dll",
-    "chad.dll",
-    "xmem.dll",
-    "GameInput.dll",
-    "XCRDAPI.dll",
-    "xgameruntime.dll",
-];
-
-fn runtime_dll(name: &str) -> bool {
-    RUNTIME_DLLS.iter().any(|dll| name.eq_ignore_ascii_case(dll))
-}
-
 /// Relative path allowed to be extracted from a VODKA release archive.
 /// Never touches `data/`, `cache/`, runtime DLL folders, `launcher-config.json`, or game files.
 fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
@@ -516,7 +496,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
             | "CHANGELOG.md",
             None,
         ) => Some(clean),
-        (name, None) if runtime_dll(name) => Some(clean),
+        (name, None) if crate::runtime_files::is_runtime_dll(name) => Some(clean),
         ("linux", Some(file))
             if iter.next().is_none()
                 && matches!(file.as_os_str().to_str()?, "setup.sh" | "run.sh" | "common.sh" | "README.md") =>
@@ -882,7 +862,7 @@ mod tests {
 
     #[test]
     fn release_allowlist_carries_the_runtime_dlls() {
-        for dll in super::RUNTIME_DLLS {
+        for dll in crate::runtime_files::DLLS {
             assert!(super::allowed_release_entry(dll).is_some(), "{dll}");
             // Windows resolves them case-insensitively.
             assert!(
