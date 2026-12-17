@@ -220,6 +220,12 @@ pub(super) fn build(
     };
     child.env("LARP_SHADER_REPLACE", dir);
     let launch = &config.launch;
+    // The runtime defaults to the VFS pack; only turning it off needs a value.
+    // Applied before `Kind::Shaders`'s early returns so preparation and Play
+    // always target the same cache layout.
+    if !launch.vfs_cache {
+        child.env("LARP_VFS", "0");
+    }
     if kind == Kind::Shaders {
         // Match the screen effects selected during play without requiring a writable profile.
         if paths.data_dir.is_absolute() {
@@ -454,10 +460,6 @@ pub(super) fn build(
     }
     if !launch.async_compute {
         child.env("LARP_ASYNC_COMPUTE", "0");
-    }
-    // The runtime defaults to the VFS pack; only turning it off needs a value.
-    if !launch.vfs_cache {
-        child.env("LARP_VFS", "0");
     }
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");

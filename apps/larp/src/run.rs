@@ -191,6 +191,8 @@ pub fn run(
     // A direct entry-point return bypasses the CRT exit hook. Drain before
     // the loader's atexit handler ends the other threads.
     larp_hle::modules::lifecycle::drain_saves();
+    larp_hle::modules::d3d12x::save_pipeline_cache();
+    larp_hle::modules::d3d12x::flush_shader_cache_on_exit();
     println!("title exited with {code}");
     Ok(())
 }

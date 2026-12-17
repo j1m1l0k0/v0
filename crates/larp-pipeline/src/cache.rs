@@ -1,8 +1,11 @@
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use dashmap::DashMap;
@@ -10,7 +13,8 @@ use memmap2::Mmap;
 
 use crate::Converter;
 use crate::pak_format::{
-    self, COMPRESSION_LZ4, COMPRESSION_NONE, Integrity, KIND_SHADER, PakEntry, PakError,
+    self, COMPRESSION_LZ4, COMPRESSION_NONE, FOOTER_SIZE, Integrity, KIND_SHADER, PAK_MAGIC,
+    PakEntry, PakError, PakFooter,
 };
 use crate::shader_features::{
     ShaderFeatures, compute_compiler_stamp, compute_compiler_stamp_with_override,
@@ -179,10 +183,160 @@ pub struct VfsStore {
     crc32_failures: AtomicU64,
 }
 
-/// Shader translations in a [`VfsStore`], served only when the stored feature
-/// mask is supported and its compiler stamp is still current.
+/// Lock-free read-only reader of a shader cache `.pak` used when another
+/// process owns `<pak>.lock`.
+///
+/// Uses positional reads (`seek_read`/`read_at`) instead of `Mmap` so a
+/// read-only reader never takes the writer lock and never blocks the owning
+/// writer from atomically replacing the `.pak` during vacuum on Windows.
+struct ReadOnlyShaderStore {
+    path: PathBuf,
+    lock_path: PathBuf,
+    file: Option<File>,
+    file_len: u64,
+    entries: DashMap<u64, PakEntry>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    crc32_checks: AtomicU64,
+    crc32_failures: AtomicU64,
+}
+
+enum ShaderBackend {
+    ReadWrite {
+        store: Arc<VfsStore>,
+        /// `writer.stats().flushes` observed at the last `settle()`.
+        last_settled_flushes: AtomicU64,
+        /// Set when an insert overwrites a key already present in the store,
+        /// deferring `settle()` until the next durable `flush()`.
+        has_overwrite: AtomicBool,
+    },
+    ReadOnly(Arc<ReadOnlyShaderStore>),
+}
+
+/// Shader translations in a `.pak` VFS store, served only when the stored
+/// feature mask is supported and its compiler stamp is still current.
+///
+/// When another process owns `<pak>.lock`, [`VfsShaderCache::open`] retries
+/// briefly and then opens a lock-free read-only reader over the `.pak` instead
+/// of falling back to loose shard directories.
 pub struct VfsShaderCache {
-    store: VfsStore,
+    backend: ShaderBackend,
+}
+
+struct RegisteredShaderCache {
+    path: PathBuf,
+    writable: bool,
+    store: Weak<VfsStore>,
+    ro: Weak<ReadOnlyShaderStore>,
+}
+
+fn shader_cache_registry() -> &'static Mutex<Vec<RegisteredShaderCache>> {
+    static REGISTRY: OnceLock<Mutex<Vec<RegisteredShaderCache>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let norm = |p: &Path| {
+            p.to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        };
+        norm(a) == norm(b)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn register_rw_shader_cache(path: PathBuf, store: &Arc<VfsStore>) {
+    let mut reg = shader_cache_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.retain(|entry| entry.store.strong_count() > 0 || entry.ro.strong_count() > 0);
+    reg.push(RegisteredShaderCache {
+        path,
+        writable: true,
+        store: Arc::downgrade(store),
+        ro: Weak::new(),
+    });
+}
+
+fn register_ro_shader_cache(path: PathBuf, ro: &Arc<ReadOnlyShaderStore>) {
+    let mut reg = shader_cache_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.retain(|entry| entry.store.strong_count() > 0 || entry.ro.strong_count() > 0);
+    reg.push(RegisteredShaderCache {
+        path,
+        writable: false,
+        store: Weak::new(),
+        ro: Arc::downgrade(ro),
+    });
+}
+
+fn unregister_rw_shader_cache(store: &Arc<VfsStore>) {
+    let mut reg = shader_cache_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.retain(|entry| {
+        let same = entry
+            .store
+            .upgrade()
+            .is_some_and(|existing| Arc::ptr_eq(&existing, store));
+        !same && (entry.store.strong_count() > 0 || entry.ro.strong_count() > 0)
+    });
+}
+
+/// Durably flushes every active writable [`VfsShaderCache`] in this process
+/// (`sync_data` + automatic vacuum when dead bytes exceed a quarter of the
+/// file). Returns how many stores were flushed.
+pub fn flush_shader_caches() -> std::result::Result<usize, VfsError> {
+    let stores: Vec<Arc<VfsStore>> = {
+        let mut reg = shader_cache_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reg.retain(|entry| entry.store.strong_count() > 0 || entry.ro.strong_count() > 0);
+        reg.iter()
+            .filter_map(|entry| entry.store.upgrade())
+            .collect()
+    };
+    let mut flushed = 0usize;
+    let mut first_err: Option<VfsError> = None;
+    for store in stores {
+        match store.flush() {
+            Ok(()) => flushed += 1,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(flushed)
+}
+
+/// Reports whether an active [`VfsShaderCache`] registered for `path` owns the
+/// writer lock (`Some(true)`), fell back to read-only mode because another
+/// writer owns `<pak>.lock` (`Some(false)`), or has no active instance (`None`).
+pub fn shader_cache_is_writable(path: &Path) -> Option<bool> {
+    let mut reg = shader_cache_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.retain(|entry| entry.store.strong_count() > 0 || entry.ro.strong_count() > 0);
+    reg.iter()
+        .rev()
+        .find(|entry| paths_match(&entry.path, path))
+        .map(|entry| entry.writable)
 }
 
 /// The key of one cached translation: the shader's content hash, the
@@ -663,7 +817,292 @@ impl VfsStore {
     }
 }
 
-/// The shader cache's validation over a [`VfsStore`].
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut out: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !out.is_empty() {
+        match file.seek_read(out, offset)? {
+            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            n => {
+                out = &mut out[n..];
+                offset += n as u64;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, out: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(out, offset)
+}
+
+thread_local! {
+    /// Reusable compressed-payload scratch buffer for [`ReadOnlyShaderStore`].
+    static RO_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+impl ReadOnlyShaderStore {
+    fn open(path: PathBuf, lock_path: PathBuf) -> std::result::Result<Self, VfsError> {
+        larp_core::ensure_outside_repo(&path)?;
+        let empty = || Self {
+            path: path.clone(),
+            lock_path: lock_path.clone(),
+            file: None,
+            file_len: 0,
+            entries: DashMap::new(),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            crc32_checks: AtomicU64::new(0),
+            crc32_failures: AtomicU64::new(0),
+        };
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(empty()),
+            Err(e) => return Err(VfsError::Io(e)),
+        };
+        let file_len = file.metadata()?.len();
+        if file_len < FOOTER_SIZE as u64 {
+            return Ok(empty());
+        }
+        let Some(footer) = Self::find_footer_in_file(&file, file_len)? else {
+            tracing::warn!(
+                path = %path.display(),
+                "shader cache (read-only): no intact .pak footer, starting empty"
+            );
+            return Ok(empty());
+        };
+        let Ok(index_size) = usize::try_from(footer.index_size) else {
+            return Ok(empty());
+        };
+        let mut toc_bytes = vec![0u8; index_size];
+        if let Err(e) = read_exact_at(&file, &mut toc_bytes, footer.index_offset) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "shader cache (read-only): could not read .pak table of contents"
+            );
+            return Ok(empty());
+        }
+        let parsed = match pak_format::parse_toc(&toc_bytes, footer.entry_count) {
+            Ok(entries) => entries,
+            Err(
+                PakError::BadMagic
+                | PakError::TooShort { .. }
+                | PakError::TocTruncated { .. }
+                | PakError::IndexOutOfBounds { .. },
+            ) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "shader cache (read-only): truncated .pak table of contents, starting empty"
+                );
+                return Ok(empty());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let entries = DashMap::with_capacity(parsed.len());
+        for (key, entry) in pak_format::entry_map(&parsed) {
+            if entry.validate_data(file_len).is_ok() {
+                entries.insert(key, entry);
+            }
+        }
+        Ok(Self {
+            path,
+            lock_path,
+            file: Some(file),
+            file_len,
+            entries,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            crc32_checks: AtomicU64::new(0),
+            crc32_failures: AtomicU64::new(0),
+        })
+    }
+
+    /// Finds the newest valid footer without reading the entire `.pak` into RAM.
+    fn find_footer_in_file(file: &File, file_len: u64) -> std::io::Result<Option<PakFooter>> {
+        if file_len < FOOTER_SIZE as u64 {
+            return Ok(None);
+        }
+        let mut tail = [0u8; FOOTER_SIZE];
+        read_exact_at(file, &mut tail, file_len - FOOTER_SIZE as u64)?;
+        if let Ok(footer) = PakFooter::from_bytes(&tail)
+            && footer.validate().is_ok()
+            && footer.validate_index(file_len).is_ok()
+        {
+            return Ok(Some(footer));
+        }
+        // Torn tail recovery: scan backwards in bounded 4 MiB windows.
+        const WINDOW: u64 = 4 * 1024 * 1024;
+        let overlap = (FOOTER_SIZE - 1) as u64;
+        let mut end = file_len;
+        let mut buf = Vec::new();
+        while end >= FOOTER_SIZE as u64 {
+            let start = end.saturating_sub(WINDOW);
+            let len = (end - start) as usize;
+            buf.resize(len, 0);
+            read_exact_at(file, &mut buf, start)?;
+            if len >= FOOTER_SIZE {
+                for pos in (0..=len - FOOTER_SIZE).rev() {
+                    if buf[pos..pos + 8] != PAK_MAGIC {
+                        continue;
+                    }
+                    if let Ok(footer) = PakFooter::from_bytes(&buf[pos..pos + FOOTER_SIZE])
+                        && footer.validate().is_ok()
+                        && footer.validate_index(file_len).is_ok()
+                    {
+                        return Ok(Some(footer));
+                    }
+                }
+            }
+            if start == 0 {
+                break;
+            }
+            end = start.saturating_add(overlap).min(file_len);
+        }
+        Ok(None)
+    }
+
+    fn stats(&self) -> VfsCacheStats {
+        VfsCacheStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            inserts: 0,
+            entries: self.entries.len(),
+            pending: 0,
+            writer: WriterStats::default(),
+            crc32_checks: self.crc32_checks.load(Ordering::Relaxed),
+            crc32_failures: self.crc32_failures.load(Ordering::Relaxed),
+        }
+    }
+
+    fn corrupt_miss(&self, key: u64, out: &mut Vec<u8>, reason: String) -> bool {
+        tracing::warn!(key, reason = %reason, "vfs cache (read-only): dropping a corrupt entry");
+        out.clear();
+        self.entries.remove(&key);
+        false
+    }
+
+    fn read_into(&self, key: u64, entry: &PakEntry, out: &mut Vec<u8>) -> bool {
+        out.clear();
+        let Some(file) = &self.file else {
+            return false;
+        };
+        if let Err(e) = entry.validate_data(self.file_len) {
+            return self.corrupt_miss(key, out, e.to_string());
+        }
+        match entry.compression {
+            COMPRESSION_NONE => {
+                let stored_len = entry.compressed_size as usize;
+                out.resize(stored_len, 0);
+                if let Err(e) = read_exact_at(file, out, entry.data_offset) {
+                    return self.corrupt_miss(key, out, e.to_string());
+                }
+            }
+            COMPRESSION_LZ4 => {
+                let stored_len = entry.compressed_size as usize;
+                let res = RO_SCRATCH.with_borrow_mut(|scratch| -> std::result::Result<(), String> {
+                    scratch.resize(stored_len, 0);
+                    read_exact_at(file, scratch, entry.data_offset).map_err(|e| e.to_string())?;
+                    let (size, compressed) =
+                        lz4_flex::block::uncompressed_size(scratch).map_err(|e| e.to_string())?;
+                    if size as u64 != u64::from(entry.uncompressed_size) {
+                        return Err(format!(
+                            "lz4 size prefix {size} disagrees with the entry's {}",
+                            entry.uncompressed_size
+                        ));
+                    }
+                    out.resize(size, 0);
+                    let written =
+                        lz4_flex::decompress_into(compressed, out).map_err(|e| e.to_string())?;
+                    out.truncate(written);
+                    Ok(())
+                });
+                if let Err(reason) = res {
+                    return self.corrupt_miss(key, out, reason);
+                }
+            }
+            other => {
+                return self.corrupt_miss(key, out, format!("unknown compression {other}"));
+            }
+        }
+        match entry.integrity() {
+            Integrity::Legacy => {}
+            Integrity::Checked(expected) => {
+                self.crc32_checks.fetch_add(1, Ordering::Relaxed);
+                let actual = pak_format::payload_crc32(out);
+                if actual != expected {
+                    self.crc32_failures.fetch_add(1, Ordering::Relaxed);
+                    return self.corrupt_miss(
+                        key,
+                        out,
+                        format!(
+                            "crc32 mismatch: stored {expected:#010x}, computed {actual:#010x}"
+                        ),
+                    );
+                }
+            }
+            Integrity::Corrupt => {
+                self.crc32_failures.fetch_add(1, Ordering::Relaxed);
+                return self.corrupt_miss(
+                    key,
+                    out,
+                    format!("corrupt integrity slot {:02x?}", entry._pad),
+                );
+            }
+        }
+        true
+    }
+
+    fn lookup_into(
+        &self,
+        key: u64,
+        features: ShaderFeatures,
+        stamp: Option<u64>,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let Some(entry) = self.entries.get(&key).map(|entry| *entry) else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            out.clear();
+            return false;
+        };
+        let valid = match stamp {
+            None => entry_is_valid(&entry, features),
+            Some(stamp) => entry.compiler_stamp == stamp && entry_is_valid(&entry, features),
+        };
+        if !valid {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            out.clear();
+            return false;
+        }
+        let read = self.read_into(key, &entry, out);
+        if read {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+        }
+        read
+    }
+}
+
+/// Short bounded retry when opening `shaders.pak.lock`, covering the brief
+/// window while a previous process is finishing its exit flush.
+const SHADER_LOCK_RETRY_ATTEMPTS: usize = 10;
+const SHADER_LOCK_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+/// Pending-entry watermark above which [`VfsShaderCache`] calls `settle()` once
+/// the writer has flushed a new batch, keeping RAM bounded during bulk writes.
+const SHADER_SETTLE_PENDING_THRESHOLD: usize = 512;
+
+fn lock_path_for(path: &Path) -> PathBuf {
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    PathBuf::from(lock_path)
+}
+
+/// The shader cache's validation over a [`VfsStore`] (or a lock-free read-only
+/// reader when another writer owns `<pak>.lock`).
 ///
 /// Keys are content keys combined with the translator's identity
 /// ([`VfsShaderCache::cache_key`]), and every entry carries the
@@ -673,10 +1112,63 @@ impl VfsStore {
 /// shaders whose mask contains that module.
 impl VfsShaderCache {
     /// Opens (creating) the shader cache at `path` and maps what is there.
+    ///
+    /// If another process owns `<pak>.lock`, retries briefly and then opens
+    /// `path` in lock-free read-only mode so callers keep serving from the
+    /// `.pak` without creating loose entry files on disk.
     pub fn open(path: impl Into<PathBuf>) -> std::result::Result<Self, VfsError> {
+        let path = path.into();
+        let mut attempt = 0;
+        loop {
+            match VfsStore::open(&path) {
+                Ok(store) => {
+                    let flushes = store.writer.stats().flushes;
+                    let store = Arc::new(store);
+                    register_rw_shader_cache(path, &store);
+                    return Ok(VfsShaderCache {
+                        backend: ShaderBackend::ReadWrite {
+                            store,
+                            last_settled_flushes: AtomicU64::new(flushes),
+                            has_overwrite: AtomicBool::new(false),
+                        },
+                    });
+                }
+                Err(VfsError::Busy { .. }) if attempt < SHADER_LOCK_RETRY_ATTEMPTS => {
+                    attempt += 1;
+                    std::thread::sleep(SHADER_LOCK_RETRY_DELAY);
+                }
+                Err(VfsError::Busy { path: lock_path }) => {
+                    let ro = Arc::new(ReadOnlyShaderStore::open(path.clone(), lock_path.clone())?);
+                    tracing::warn!(
+                        path = %path.display(),
+                        lock = %lock_path.display(),
+                        entries = ro.entries.len(),
+                        "shader cache: another writer owns the .pak lock; opened read-only (no loose entry files will be written)"
+                    );
+                    register_ro_shader_cache(path, &ro);
+                    return Ok(VfsShaderCache {
+                        backend: ShaderBackend::ReadOnly(ro),
+                    });
+                }
+                Err(other) => return Err(other),
+            }
+        }
+    }
+
+    /// Opens an existing shader cache `.pak` strictly read-only without taking
+    /// `<pak>.lock`.
+    pub fn open_read_only(path: impl Into<PathBuf>) -> std::result::Result<Self, VfsError> {
+        let path = path.into();
+        let lock_path = lock_path_for(&path);
+        let ro = Arc::new(ReadOnlyShaderStore::open(path, lock_path)?);
         Ok(VfsShaderCache {
-            store: VfsStore::open(path)?,
+            backend: ShaderBackend::ReadOnly(ro),
         })
+    }
+
+    /// Whether this handle owns the writer lock and accepts inserts.
+    pub fn is_writable(&self) -> bool {
+        matches!(self.backend, ShaderBackend::ReadWrite { .. })
     }
 
     /// [`cache_key`] of a translation.
@@ -686,17 +1178,34 @@ impl VfsShaderCache {
 
     /// The `.pak` this cache reads and writes.
     pub fn path(&self) -> &Path {
-        self.store.path()
+        match &self.backend {
+            ShaderBackend::ReadWrite { store, .. } => store.path(),
+            ShaderBackend::ReadOnly(ro) => &ro.path,
+        }
     }
 
     /// Generation of the mapped file: changes after every vacuum.
     pub fn generation(&self) -> u64 {
-        self.store.generation()
+        match &self.backend {
+            ShaderBackend::ReadWrite { store, .. } => store.generation(),
+            ShaderBackend::ReadOnly(_) => 0,
+        }
     }
 
     /// A snapshot of the cache counters.
     pub fn stats(&self) -> VfsCacheStats {
-        self.store.stats()
+        match &self.backend {
+            ShaderBackend::ReadWrite { store, .. } => store.stats(),
+            ShaderBackend::ReadOnly(ro) => ro.stats(),
+        }
+    }
+
+    #[cfg(test)]
+    fn entry_record(&self, key: u64) -> Option<PakEntry> {
+        match &self.backend {
+            ShaderBackend::ReadWrite { store, .. } => store.entry(key),
+            ShaderBackend::ReadOnly(ro) => ro.entries.get(&key).map(|e| *e),
+        }
     }
 
     /// Looks `key` up for a shader that this build may translate with
@@ -708,28 +1217,40 @@ impl VfsShaderCache {
         key: u64,
         features: ShaderFeatures,
     ) -> std::result::Result<Option<Vec<u8>>, VfsError> {
-        self.store.prepare()?;
-        if let Some((meta, payload)) = self.store.pending(key) {
-            let used = ShaderFeatures::from_bits_retain(meta[0]);
-            if features.contains(used) && meta[1] == compute_compiler_stamp(used) {
-                self.store.count_hit();
-                return Ok(Some(payload));
+        match &self.backend {
+            ShaderBackend::ReadWrite { store, .. } => {
+                store.prepare()?;
+                if let Some((meta, payload)) = store.pending(key) {
+                    let used = ShaderFeatures::from_bits_retain(meta[0]);
+                    if features.contains(used) && meta[1] == compute_compiler_stamp(used) {
+                        store.count_hit();
+                        return Ok(Some(payload));
+                    }
+                }
+                let Some(entry) = store.entry(key) else {
+                    store.count_miss();
+                    return Ok(None);
+                };
+                if !entry_is_valid(&entry, features) {
+                    store.count_miss();
+                    return Ok(None);
+                }
+                let read = store.read(key, &entry)?;
+                match read {
+                    Some(_) => store.count_hit(),
+                    None => store.count_miss(),
+                }
+                Ok(read)
+            }
+            ShaderBackend::ReadOnly(ro) => {
+                let mut out = Vec::new();
+                if ro.lookup_into(key, features, None, &mut out) {
+                    Ok(Some(out))
+                } else {
+                    Ok(None)
+                }
             }
         }
-        let Some(entry) = self.store.entry(key) else {
-            self.store.count_miss();
-            return Ok(None);
-        };
-        if !entry_is_valid(&entry, features) {
-            self.store.count_miss();
-            return Ok(None);
-        }
-        let read = self.store.read(key, &entry)?;
-        match read {
-            Some(_) => self.store.count_hit(),
-            None => self.store.count_miss(),
-        }
-        Ok(read)
     }
 
     /// [`Self::get`] with the stamp the instrumented translation returned
@@ -746,29 +1267,41 @@ impl VfsShaderCache {
         features: ShaderFeatures,
         compiler_stamp: u64,
     ) -> std::result::Result<Option<Vec<u8>>, VfsError> {
-        self.store.prepare()?;
-        let mask = features.bits();
-        if let Some((meta, payload)) = self.store.pending(key)
-            && meta[0] == mask
-            && meta[1] == compiler_stamp
-        {
-            self.store.count_hit();
-            return Ok(Some(payload));
+        match &self.backend {
+            ShaderBackend::ReadWrite { store, .. } => {
+                store.prepare()?;
+                let mask = features.bits();
+                if let Some((meta, payload)) = store.pending(key)
+                    && meta[0] == mask
+                    && meta[1] == compiler_stamp
+                {
+                    store.count_hit();
+                    return Ok(Some(payload));
+                }
+                let Some(entry) = store.entry(key) else {
+                    store.count_miss();
+                    return Ok(None);
+                };
+                if entry.compiler_stamp != compiler_stamp || !entry_is_valid(&entry, features) {
+                    store.count_miss();
+                    return Ok(None);
+                }
+                let read = store.read(key, &entry)?;
+                match read {
+                    Some(_) => store.count_hit(),
+                    None => store.count_miss(),
+                }
+                Ok(read)
+            }
+            ShaderBackend::ReadOnly(ro) => {
+                let mut out = Vec::new();
+                if ro.lookup_into(key, features, Some(compiler_stamp), &mut out) {
+                    Ok(Some(out))
+                } else {
+                    Ok(None)
+                }
+            }
         }
-        let Some(entry) = self.store.entry(key) else {
-            self.store.count_miss();
-            return Ok(None);
-        };
-        if entry.compiler_stamp != compiler_stamp || !entry_is_valid(&entry, features) {
-            self.store.count_miss();
-            return Ok(None);
-        }
-        let read = self.store.read(key, &entry)?;
-        match read {
-            Some(_) => self.store.count_hit(),
-            None => self.store.count_miss(),
-        }
-        Ok(read)
     }
 
     /// [`Self::get`] into a caller-owned buffer.
@@ -804,43 +1337,76 @@ impl VfsShaderCache {
         stamp: Option<u64>,
         out: &mut Vec<u8>,
     ) -> std::result::Result<bool, VfsError> {
-        self.store.prepare()?;
-        let mask = features.bits();
-        if let Some((meta, payload)) = self.store.pending(key) {
-            let eligible = match stamp {
-                None => {
-                    let used = ShaderFeatures::from_bits_retain(meta[0]);
-                    features.contains(used) && meta[1] == compute_compiler_stamp(used)
+        match &self.backend {
+            ShaderBackend::ReadWrite { store, .. } => {
+                store.prepare()?;
+                let mask = features.bits();
+                if let Some((meta, payload)) = store.pending(key) {
+                    let eligible = match stamp {
+                        None => {
+                            let used = ShaderFeatures::from_bits_retain(meta[0]);
+                            features.contains(used) && meta[1] == compute_compiler_stamp(used)
+                        }
+                        Some(stamp) => meta[0] == mask && meta[1] == stamp,
+                    };
+                    if eligible {
+                        store.count_hit();
+                        out.clear();
+                        out.extend_from_slice(&payload);
+                        return Ok(true);
+                    }
                 }
-                Some(stamp) => meta[0] == mask && meta[1] == stamp,
-            };
-            if eligible {
-                self.store.count_hit();
-                out.clear();
-                out.extend_from_slice(&payload);
-                return Ok(true);
+                let Some(entry) = store.entry(key) else {
+                    store.count_miss();
+                    out.clear();
+                    return Ok(false);
+                };
+                let valid = match stamp {
+                    None => entry_is_valid(&entry, features),
+                    Some(stamp) => entry.compiler_stamp == stamp && entry_is_valid(&entry, features),
+                };
+                if !valid {
+                    store.count_miss();
+                    out.clear();
+                    return Ok(false);
+                }
+                let read = store.read_into(key, &entry, out)?;
+                match read {
+                    true => store.count_hit(),
+                    false => store.count_miss(),
+                }
+                Ok(read)
             }
+            ShaderBackend::ReadOnly(ro) => Ok(ro.lookup_into(key, features, stamp, out)),
         }
-        let Some(entry) = self.store.entry(key) else {
-            self.store.count_miss();
-            out.clear();
-            return Ok(false);
+    }
+
+    /// Drops settled entries from `pending` once enough unique inserts have
+    /// accumulated and the writer has published a new batch.
+    fn maybe_settle(&self) {
+        let ShaderBackend::ReadWrite {
+            store,
+            last_settled_flushes,
+            has_overwrite,
+        } = &self.backend
+        else {
+            return;
         };
-        let valid = match stamp {
-            None => entry_is_valid(&entry, features),
-            Some(stamp) => entry.compiler_stamp == stamp && entry_is_valid(&entry, features),
-        };
-        if !valid {
-            self.store.count_miss();
-            out.clear();
-            return Ok(false);
+        if has_overwrite.load(Ordering::Acquire) {
+            return;
         }
-        let read = self.store.read_into(key, &entry, out)?;
-        match read {
-            true => self.store.count_hit(),
-            false => self.store.count_miss(),
+        if store.pending.len() < SHADER_SETTLE_PENDING_THRESHOLD {
+            return;
         }
-        Ok(read)
+        let flushes = store.writer.stats().flushes;
+        let prev = last_settled_flushes.load(Ordering::Relaxed);
+        if flushes > prev
+            && last_settled_flushes
+                .compare_exchange(prev, flushes, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            let _ = store.settle();
+        }
     }
 
     /// Queues a translation; the stamp is computed from `features`.
@@ -862,8 +1428,23 @@ impl VfsShaderCache {
         compiler_stamp: u64,
         payload: Vec<u8>,
     ) -> std::result::Result<(), VfsError> {
-        self.store
-            .insert(key, KIND_SHADER, [features.bits(), compiler_stamp], payload)
+        match &self.backend {
+            ShaderBackend::ReadWrite {
+                store,
+                has_overwrite,
+                ..
+            } => {
+                if store.contains(key) {
+                    has_overwrite.store(true, Ordering::Release);
+                }
+                store.insert(key, KIND_SHADER, [features.bits(), compiler_stamp], payload)?;
+                self.maybe_settle();
+                Ok(())
+            }
+            ShaderBackend::ReadOnly(ro) => Err(VfsError::Busy {
+                path: ro.lock_path.clone(),
+            }),
+        }
     }
 
     /// [`Self::insert`] without waiting for room in the writer queue: for a
@@ -874,60 +1455,154 @@ impl VfsShaderCache {
         features: ShaderFeatures,
         payload: Vec<u8>,
     ) -> std::result::Result<(), VfsError> {
-        self.store.try_insert(
-            key,
-            KIND_SHADER,
-            [features.bits(), compute_compiler_stamp(features)],
-            payload,
-        )
+        match &self.backend {
+            ShaderBackend::ReadWrite {
+                store,
+                has_overwrite,
+                ..
+            } => {
+                if store.contains(key) {
+                    has_overwrite.store(true, Ordering::Release);
+                }
+                store.try_insert(
+                    key,
+                    KIND_SHADER,
+                    [features.bits(), compute_compiler_stamp(features)],
+                    payload,
+                )?;
+                self.maybe_settle();
+                Ok(())
+            }
+            ShaderBackend::ReadOnly(ro) => Err(VfsError::Busy {
+                path: ro.lock_path.clone(),
+            }),
+        }
     }
 
     /// Waits for the writer to put every queued entry on disk, then remaps.
     pub fn flush(&self) -> std::result::Result<(), VfsError> {
-        self.store.flush()
+        match &self.backend {
+            ShaderBackend::ReadWrite {
+                store,
+                last_settled_flushes,
+                has_overwrite,
+            } => {
+                store.flush()?;
+                has_overwrite.store(false, Ordering::Release);
+                last_settled_flushes.store(store.writer.stats().flushes, Ordering::Release);
+                Ok(())
+            }
+            ShaderBackend::ReadOnly(ro) => Err(VfsError::Busy {
+                path: ro.lock_path.clone(),
+            }),
+        }
     }
 
     /// Compacts the `.pak` now and remaps it.
     pub fn vacuum(&self) -> std::result::Result<VacuumOutcome, VfsError> {
-        self.store.vacuum()
+        match &self.backend {
+            ShaderBackend::ReadWrite {
+                store,
+                last_settled_flushes,
+                has_overwrite,
+            } => {
+                let outcome = store.vacuum()?;
+                has_overwrite.store(false, Ordering::Release);
+                last_settled_flushes.store(store.writer.stats().flushes, Ordering::Release);
+                Ok(outcome)
+            }
+            ShaderBackend::ReadOnly(ro) => Err(VfsError::Busy {
+                path: ro.lock_path.clone(),
+            }),
+        }
     }
 
     /// Compacts the `.pak` keeping only the entries this build can still
     /// serve ([`entry_is_valid`]); nothing is dropped when none would
     /// survive, so a version bump never wipes the cache whole.
     pub fn prune_stale(&self) -> std::result::Result<Option<VacuumOutcome>, VfsError> {
-        let keep: BTreeSet<u64> = self
-            .store
-            .entries
-            .iter()
-            .filter(|entry| entry_is_valid(entry.value(), ShaderFeatures::all()))
-            .map(|entry| *entry.key())
-            .collect();
-        if keep.is_empty() {
-            return Ok(None);
+        match &self.backend {
+            ShaderBackend::ReadWrite {
+                store,
+                last_settled_flushes,
+                has_overwrite,
+            } => {
+                let keep: BTreeSet<u64> = store
+                    .entries
+                    .iter()
+                    .filter(|entry| entry_is_valid(entry.value(), ShaderFeatures::all()))
+                    .map(|entry| *entry.key())
+                    .collect();
+                if keep.is_empty() {
+                    return Ok(None);
+                }
+                let outcome = store.prune(&keep)?;
+                has_overwrite.store(false, Ordering::Release);
+                last_settled_flushes.store(store.writer.stats().flushes, Ordering::Release);
+                Ok(Some(outcome))
+            }
+            ShaderBackend::ReadOnly(ro) => Err(VfsError::Busy {
+                path: ro.lock_path.clone(),
+            }),
         }
-        self.store.prune(&keep).map(Some)
     }
 
     /// Keeps only `keep`'s entries, compacts the `.pak` and remaps it.
     pub fn prune(&self, keep: &BTreeSet<u64>) -> std::result::Result<VacuumOutcome, VfsError> {
-        self.store.prune(keep)
+        match &self.backend {
+            ShaderBackend::ReadWrite {
+                store,
+                last_settled_flushes,
+                has_overwrite,
+            } => {
+                let outcome = store.prune(keep)?;
+                has_overwrite.store(false, Ordering::Release);
+                last_settled_flushes.store(store.writer.stats().flushes, Ordering::Release);
+                Ok(outcome)
+            }
+            ShaderBackend::ReadOnly(ro) => Err(VfsError::Busy {
+                path: ro.lock_path.clone(),
+            }),
+        }
     }
 
     /// Stops the writer thread (flushing what is queued).
     pub fn shutdown(self) -> std::result::Result<(), VfsError> {
-        self.store.shutdown()
+        match self.backend {
+            ShaderBackend::ReadWrite { store, .. } => {
+                unregister_rw_shader_cache(&store);
+                match Arc::try_unwrap(store) {
+                    Ok(store) => store.shutdown(),
+                    Err(store) => store.flush(),
+                }
+            }
+            ShaderBackend::ReadOnly(_) => Ok(()),
+        }
     }
 
     /// Remaps the `.pak` and reloads its table of contents.
     pub fn refresh(&self) -> std::result::Result<(), VfsError> {
-        self.store.refresh()
+        match &self.backend {
+            ShaderBackend::ReadWrite { store, .. } => store.refresh(),
+            ShaderBackend::ReadOnly(_) => Ok(()),
+        }
     }
 
     /// Publishes what the writer already put on disk and drops settled
     /// pending entries.
     pub fn settle(&self) -> std::result::Result<(), VfsError> {
-        self.store.settle()
+        match &self.backend {
+            ShaderBackend::ReadWrite {
+                store,
+                last_settled_flushes,
+                ..
+            } => {
+                store.settle()?;
+                last_settled_flushes.store(store.writer.stats().flushes, Ordering::Release);
+                Ok(())
+            }
+            ShaderBackend::ReadOnly(_) => Ok(()),
+        }
     }
 }
 
@@ -1171,7 +1846,7 @@ mod vfs_cache_tests {
         assert_eq!(cache.get(7, ShaderFeatures::all()).unwrap(), None);
         assert_eq!(cache.stats().misses, 1);
         assert!(
-            cache.store.entry(7).is_none(),
+            cache.entry_record(7).is_none(),
             "the corrupt entry is forgotten"
         );
         // The next lookup misses without reading the file again.
@@ -1199,7 +1874,7 @@ mod vfs_cache_tests {
         let cache = VfsShaderCache::open(dir.pak()).unwrap();
         assert_eq!(cache.get(9, ShaderFeatures::all()).unwrap(), None);
         assert_eq!(cache.stats().misses, 1);
-        assert!(cache.store.entry(9).is_none());
+        assert!(cache.entry_record(9).is_none());
         cache.shutdown().unwrap();
     }
 
@@ -1226,7 +1901,7 @@ mod vfs_cache_tests {
         let cache = VfsShaderCache::open(dir.pak()).unwrap();
         assert_eq!(cache.get(10, ShaderFeatures::all()).unwrap(), None);
         assert_eq!(cache.stats().misses, 1);
-        assert!(cache.store.entry(10).is_none(), "the corrupt entry is forgotten");
+        assert!(cache.entry_record(10).is_none(), "the corrupt entry is forgotten");
         cache.shutdown().unwrap();
     }
 
@@ -1248,6 +1923,211 @@ mod vfs_cache_tests {
         assert_eq!(cache.stats().entries, 0);
         assert_eq!(cache.get(1, ShaderFeatures::all()).unwrap(), None);
         cache.shutdown().unwrap();
+    }
+
+    #[test]
+    fn busy_lock_opens_read_only_verifies_crc32_and_refuses_writes() {
+        let dir = TempDir::new();
+        let pak = dir.pak();
+        let writer = VfsShaderCache::open(&pak).unwrap();
+        assert!(writer.is_writable());
+        assert_eq!(shader_cache_is_writable(&pak), Some(true));
+
+        let compressible: Vec<u8> = b"float4 main() : SV_Target { return 1.0; }\n".repeat(40);
+        let tiny = b"raw".to_vec();
+        writer.insert(1, features(), compressible.clone()).unwrap();
+        writer.insert(2, features(), tiny.clone()).unwrap();
+        writer.flush().unwrap();
+
+        // While `writer` still owns `<pak>.lock`, a second opener falls back to
+        // lock-free read-only mode instead of failing or forcing loose files.
+        let reader = VfsShaderCache::open(&pak).unwrap();
+        assert!(!reader.is_writable());
+        assert_eq!(shader_cache_is_writable(&pak), Some(false));
+        assert_eq!(reader.get(1, ShaderFeatures::all()).unwrap(), Some(compressible.clone()));
+        assert_eq!(reader.get(2, ShaderFeatures::all()).unwrap(), Some(tiny.clone()));
+        let mut buf = Vec::new();
+        reader.get_into(1, ShaderFeatures::all(), &mut buf).unwrap();
+        assert_eq!(buf, compressible);
+        assert!(reader.stats().crc32_checks >= 3);
+        assert_eq!(reader.stats().crc32_failures, 0);
+
+        // Writes and flush are rejected with Busy rather than mutating disk.
+        assert!(matches!(
+            reader.insert(3, features(), b"nope".to_vec()),
+            Err(VfsError::Busy { .. })
+        ));
+        assert!(matches!(
+            reader.try_insert(3, features(), b"nope".to_vec()),
+            Err(VfsError::Busy { .. })
+        ));
+        assert!(matches!(reader.flush(), Err(VfsError::Busy { .. })));
+
+        // A corrupt payload byte in the read-only store fails CRC32 and misses.
+        let mut corrupt_dir = TempDir::new();
+        let mut entry = PakEntry {
+            key: 42,
+            compiler_stamp: compute_compiler_stamp(features()),
+            feature_mask: features().bits(),
+            data_offset: 0,
+            compressed_size: 4,
+            uncompressed_size: 4,
+            compression: COMPRESSION_NONE,
+            ..PakEntry::default()
+        };
+        entry.set_crc32(pak_format::payload_crc32(b"good"));
+        write_raw_pak(&corrupt_dir.pak(), b"evil", &[entry]);
+        let ro_corrupt = VfsShaderCache::open_read_only(corrupt_dir.pak()).unwrap();
+        assert_eq!(ro_corrupt.get(42, ShaderFeatures::all()).unwrap(), None);
+        assert_eq!(ro_corrupt.stats().crc32_failures, 1);
+        assert!(ro_corrupt.entry_record(42).is_none());
+        let _ = &mut corrupt_dir;
+
+        reader.shutdown().unwrap();
+        writer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn transient_lock_contention_retries_and_opens_writable() {
+        let dir = TempDir::new();
+        let pak = dir.pak();
+        let first = VfsShaderCache::open(&pak).unwrap();
+        first.insert(7, features(), b"warm".to_vec()).unwrap();
+        first.flush().unwrap();
+
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(120));
+                first.shutdown().unwrap();
+            });
+            let second = VfsShaderCache::open(&pak).unwrap();
+            assert!(
+                second.is_writable(),
+                "transient lock holder released within retry window"
+            );
+            assert_eq!(second.get(7, ShaderFeatures::all()).unwrap(), Some(b"warm".to_vec()));
+            second.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn flush_shader_caches_persists_tail_batch_and_auto_vacuums() {
+        let dir = TempDir::new();
+        let pak = dir.pak();
+        let cache = VfsShaderCache::open(&pak).unwrap();
+
+        // Fewer than BATCH_MAX_ENTRIES (32): stays in pending/writer buffer
+        // until flushed explicitly via `flush_shader_caches()`.
+        for i in 0..5u64 {
+            cache
+                .insert(100 + i, features(), vec![(i as u8) + 1; 128])
+                .unwrap();
+        }
+        assert!(flush_shader_caches().unwrap() >= 1);
+
+        let ro = VfsShaderCache::open_read_only(&pak).unwrap();
+        for i in 0..5u64 {
+            assert_eq!(
+                ro.get(100 + i, ShaderFeatures::all()).unwrap(),
+                Some(vec![(i as u8) + 1; 128])
+            );
+        }
+        drop(ro);
+
+        // Overwrite one key with incompressible data across several batches so
+        // dead bytes exceed 25% of the file, then verify `flush_shader_caches`
+        // compacts the file automatically.
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_blob = |len: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(len);
+            while out.len() < len {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                out.extend_from_slice(&seed.to_le_bytes());
+            }
+            out.truncate(len);
+            out
+        };
+        let last_payload = next_blob(32 * 1024);
+        for round in 0..40u64 {
+            let payload = if round == 39 {
+                last_payload.clone()
+            } else {
+                next_blob(32 * 1024)
+            };
+            cache.insert(999, features(), payload).unwrap();
+        }
+        // Let the background periodic batch write land before our durable flush.
+        std::thread::sleep(Duration::from_millis(600));
+        let size_before = std::fs::metadata(&pak).unwrap().len();
+        flush_shader_caches().unwrap();
+        let size_after = std::fs::metadata(&pak).unwrap().len();
+        assert!(
+            size_after < size_before,
+            "auto-vacuum via flush_shader_caches should shrink dead bytes ({size_before} -> {size_after})"
+        );
+        assert_eq!(cache.get(999, ShaderFeatures::all()).unwrap(), Some(last_payload));
+        cache.shutdown().unwrap();
+    }
+
+    #[test]
+    fn auto_settle_bounds_pending_entries_during_bulk_writes() {
+        let dir = TempDir::new();
+        let pak = dir.pak();
+        let cache = VfsShaderCache::open(&pak).unwrap();
+
+        let total = (SHADER_SETTLE_PENDING_THRESHOLD + 256) as u64;
+        for i in 0..total {
+            cache
+                .insert(10_000 + i, features(), format!("shader-{i}").into_bytes())
+                .unwrap();
+            if i == SHADER_SETTLE_PENDING_THRESHOLD as u64 {
+                // Give the background writer a moment to commit earlier batches
+                // so subsequent inserts observe a higher flush counter.
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        let stats = cache.stats();
+        assert!(
+            stats.pending < total as usize,
+            "pending entries should settle as batches publish (pending={}, total={total})",
+            stats.pending
+        );
+        cache.flush().unwrap();
+        for i in [0, total / 2, total - 1] {
+            assert_eq!(
+                cache.get(10_000 + i, ShaderFeatures::all()).unwrap(),
+                Some(format!("shader-{i}").into_bytes())
+            );
+        }
+        cache.shutdown().unwrap();
+    }
+
+    #[test]
+    fn read_only_store_recovers_torn_tail_footer() {
+        let dir = TempDir::new();
+        let pak = dir.pak();
+        let cache = VfsShaderCache::open(&pak).unwrap();
+        // Use large enough first-batch payloads so the old TOC/footer stays
+        // below the 25% auto-vacuum threshold when the second batch flushes.
+        let payload1: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(31) ^ (i >> 3)) as u8).collect();
+        cache.insert(1, features(), payload1.clone()).unwrap();
+        cache.flush().unwrap();
+        cache.insert(2, features(), b"second-batch".to_vec()).unwrap();
+        cache.flush().unwrap();
+        cache.shutdown().unwrap();
+
+        // Truncate inside the second footer so the read-only scanner must walk
+        // backwards to the first intact footer.
+        let len = std::fs::metadata(&pak).unwrap().len();
+        let file = std::fs::OpenOptions::new().write(true).open(&pak).unwrap();
+        file.set_len(len - (FOOTER_SIZE as u64 / 2)).unwrap();
+        drop(file);
+
+        let ro = VfsShaderCache::open_read_only(&pak).unwrap();
+        assert_eq!(ro.get(1, ShaderFeatures::all()).unwrap(), Some(payload1));
+        assert_eq!(ro.get(2, ShaderFeatures::all()).unwrap(), None);
     }
 }
 

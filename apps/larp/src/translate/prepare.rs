@@ -438,6 +438,12 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     larp_hle::settings::prepare_screen_effects(&settings_path(&cfg, &paths));
     let cache_dir = cfg.cache_subdir("shaders")?;
     d3d12x::use_shader_cache(cache_dir.clone());
+    if !d3d12x::shader_cache_is_writable(&cache_dir) {
+        anyhow::bail!(
+            "Shader cache pack ({}) is locked by another running VODKA process. Close the game or other shader compiler instance, then retry.",
+            cache_dir.join("shaders.pak").display()
+        );
+    }
     d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     let device = preparation_device(mode, d3d12x::prepare_host_for_cache, larp_gpu::shader_cache::pipeline_host)?
         .map(|h| (h, host::stub_ps()));
@@ -548,6 +554,10 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     })?;
 
     if total == 0 {
+        if let Err(error) = d3d12x::flush_shader_cache() {
+            eprintln!("Shader preparation: failed to flush shader cache pack: {error}");
+            return check_cache_writes(1);
+        }
         println!("prepared     0/0 shaders (no shader containers found)");
         return Ok(());
     }
@@ -585,8 +595,14 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         println!("{line}");
     }
     // A usable shader in this process is not a warm entry for the next
-    // launch. Finish all work and preserve the summary before failing.
-    let failures = larp_gpu::shader_cache::store_failures().saturating_sub(failures_before);
+    // launch. Finish all work, durably flush the shader cache pack (syncing
+    // the final batch and running auto-vacuum if needed) and preserve the
+    // summary before failing.
+    let mut failures = larp_gpu::shader_cache::store_failures().saturating_sub(failures_before);
+    if let Err(error) = d3d12x::flush_shader_cache() {
+        eprintln!("Shader preparation: failed to flush shader cache pack: {error}");
+        failures = failures.saturating_add(1);
+    }
     check_cache_writes(failures)
 }
 

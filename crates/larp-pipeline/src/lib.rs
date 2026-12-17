@@ -16,7 +16,7 @@ pub mod vfs_writer;
 
 pub use cache::{
     Cache, CacheKey, VfsCacheStats, VfsShaderCache, VfsStore, cache_key, entry_is_valid,
-    entry_is_valid_with_override,
+    entry_is_valid_with_override, flush_shader_caches, shader_cache_is_writable,
 };
 pub use shader_features::{
     ShaderFeatures, compute_compiler_stamp, compute_compiler_stamp_with_override,

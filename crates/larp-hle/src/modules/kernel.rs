@@ -245,6 +245,7 @@ pub extern "C" fn exit(code: i32) -> ! {
     super::lifecycle::drain_saves();
     super::gameinput::shutdown();
     larp_gpu::pipeline::save_pipeline_cache();
+    larp_gpu::flush_shader_cache_on_exit();
     host::exit(code)
 }
 
@@ -260,6 +261,7 @@ pub fn save_pipelines_on_console_close() {
         if event <= 2 {
             super::xgamesave::flush_on_console_event();
             larp_gpu::pipeline::save_pipeline_cache();
+            larp_gpu::flush_shader_cache_on_exit();
         }
         0
     }

@@ -234,3 +234,25 @@ fn enabled_by_default(name: &str) -> bool {
         value == "0" || value.eq_ignore_ascii_case("off")
     })
 }
+
+/// Durably flushes every active writable shader cache `.pak` (syncing the last
+/// batch and running automatic compaction when dead bytes exceed a quarter of
+/// the file).
+pub fn flush_shader_cache() -> Result<(), String> {
+    larp_pipeline::flush_shader_caches()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Best-effort shader cache flush for process shutdown hooks.
+pub fn flush_shader_cache_on_exit() {
+    if let Err(error) = larp_pipeline::flush_shader_caches() {
+        tracing::warn!(%error, "shader cache: exit flush failed");
+    }
+}
+
+/// Whether the shader cache `.pak` in `dir` owns the writer lock (as opposed
+/// to read-only fallback because another process owns `shaders.pak.lock`).
+pub fn shader_cache_is_writable(dir: &std::path::Path) -> bool {
+    larp_pipeline::shader_cache_is_writable(&dir.join("shaders.pak")).unwrap_or(true)
+}

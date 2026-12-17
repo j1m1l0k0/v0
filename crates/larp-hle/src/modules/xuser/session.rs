@@ -16,7 +16,8 @@ use std::sync::Mutex;
 
 /// The documented `XUserState` values the getter reports.
 pub const SIGNED_IN: u32 = 0;
-pub const SIGNED_OUT: u32 = 1;
+pub const SIGNING_OUT: u32 = 1;
+pub const SIGNED_OUT: u32 = 2;
 
 /// Where a session is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +34,7 @@ impl State {
     pub fn xuser_state(self) -> u32 {
         match self {
             Self::SignedOut => SIGNED_OUT,
-            _ => SIGNED_IN,
+            Self::SigningIn | Self::SignedInOffline | Self::SignedInOnline => SIGNED_IN,
         }
     }
 
@@ -153,8 +154,20 @@ pub fn cancel(generation: u64) -> bool {
     SESSION.cancel(generation)
 }
 
+/// The process-level sign-out: the documented `SigningOut` then `SignedOut`
+/// change events surround the transition. The method above is only the state
+/// machine (its unit tests use private sessions), so it does not touch the
+/// process-wide event registry.
 pub fn sign_out() -> State {
-    SESSION.sign_out()
+    let was_signed_out = SESSION.current() == State::SignedOut;
+    if !was_signed_out {
+        super::events::notify(super::events::CHANGE_SIGNING_OUT);
+    }
+    let state = SESSION.sign_out();
+    if !was_signed_out {
+        super::events::notify(super::events::CHANGE_SIGNED_OUT);
+    }
+    state
 }
 
 #[cfg(test)]
@@ -174,6 +187,22 @@ mod tests {
             State::SignedInOffline
         );
         assert_eq!(State::SignedInOffline.xuser_state(), SIGNED_IN);
+        assert_eq!(State::SignedOut.xuser_state(), SIGNED_OUT);
+    }
+
+    #[test]
+    fn xuser_state_values_match_the_documented_enum() {
+        assert_eq!(SIGNED_IN, 0);
+        assert_eq!(SIGNING_OUT, 1);
+        assert_eq!(SIGNED_OUT, 2);
+        for state in [
+            State::SignedInOffline,
+            State::SignedInOnline,
+            // The local user still exists during an online attempt.
+            State::SigningIn,
+        ] {
+            assert_eq!(state.xuser_state(), SIGNED_IN, "{state:?}");
+        }
         assert_eq!(State::SignedOut.xuser_state(), SIGNED_OUT);
     }
 

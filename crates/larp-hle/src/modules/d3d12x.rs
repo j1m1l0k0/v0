@@ -48,6 +48,7 @@ pub use larp_gpu::pipeline::{save_pipeline_cache, stacks_at_stall, wait_until_al
 pub use larp_gpu::shader_cache::{
     prepare_host_for_cache, stats as shader_cache_stats, warm_container,
 };
+pub use larp_gpu::{flush_shader_cache, flush_shader_cache_on_exit, shader_cache_is_writable};
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
 pub use larp_gpu::shader_replace;

@@ -18155,6 +18155,7 @@ fn window_gone(hwnd: HWND) {
         Some(end) => end(),
         None => {
             crate::pipeline::save_pipeline_cache();
+            crate::flush_shader_cache_on_exit();
             use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
             // SAFETY: ends our own process, with no DLL teardown.
             let _ = unsafe { TerminateProcess(GetCurrentProcess(), 1) };

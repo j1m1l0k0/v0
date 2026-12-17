@@ -11,11 +11,12 @@ use std::ffi::{c_char, c_void};
 
 pub mod profile;
 mod devices;
+mod events;
 mod session;
 
 use super::xasync::{self, AsyncBlock, ProviderData};
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, text, token,
+    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, text,
 };
 
 /// The user provider.
@@ -110,6 +111,12 @@ extern "system" fn compare(_: This, a: Handle, b: Handle) -> i32 {
     i32::from(a != b)
 }
 
+/// The documented maximum number of users. This runtime serves exactly one
+/// local user, so the answer is 1.
+extern "system" fn max_users(_: This, out: *mut u32) -> HRESULT {
+    put(out, 1)
+}
+
 /// The async provider for adding a user: done at once, the result is a
 /// handle.
 extern "system" fn add_provider(op: u32, data: *const ProviderData) -> HRESULT {
@@ -128,18 +135,34 @@ extern "system" fn add_provider(op: u32, data: *const ProviderData) -> HRESULT {
 /// Tells our add calls apart from other async calls on the same block.
 static ADD: u8 = 0;
 
-/// Any options add the one user, silently.
+/// The documented `XUserAddOptions` bits.
+const ADD_DEFAULT_USER_SILENTLY: u32 = 0x1;
+const ALLOW_GUESTS: u32 = 0x2;
+const ADD_DEFAULT_USER_ALLOWING_UI: u32 = 0x4;
+
+/// Any accepted options add the one user, silently.
 extern "system" fn add_async(_: This, options: u32, block: *mut AsyncBlock) -> HRESULT {
-    // XUserAddOptions: 0x1 add silently, 0x2 allow guests, 0x4 allow UI.
     tracing::debug!(
         options = format_args!("{options:#x}"),
-        silent = options & 0x1 != 0,
-        guests = options & 0x2 != 0,
-        ui = options & 0x4 != 0,
+        silent = options & ADD_DEFAULT_USER_SILENTLY != 0,
+        guests = options & ALLOW_GUESTS != 0,
+        ui = options & ADD_DEFAULT_USER_ALLOWING_UI != 0,
         "XUserAddAsync: the offline local user"
     );
-    // Adding a user makes it the process's signed-in identity again.
+    // The GDK documents that a silent add cannot allow guests: there is no
+    // UI to create one from.
+    if options & (ALLOW_GUESTS | ADD_DEFAULT_USER_SILENTLY)
+        == ALLOW_GUESTS | ADD_DEFAULT_USER_SILENTLY
+    {
+        return xasync::E_INVALIDARG;
+    }
+    // Adding a user makes it the process's signed-in identity again. Only a
+    // user that was really gone is "signed in again".
+    let was_signed_out = session::current() == session::State::SignedOut;
     session::sign_in_local();
+    if was_signed_out {
+        events::notify(events::CHANGE_SIGNED_IN_AGAIN);
+    }
     xasync::XAsyncBegin(
         block,
         std::ptr::null_mut(),
@@ -188,11 +211,27 @@ extern "system" fn get_gamertag(
     buffer: *mut u8,
     used: *mut usize,
 ) -> HRESULT {
+    const CLASSIC: u32 = 0;
+    const MODERN: u32 = 1;
     const MODERN_SUFFIX: u32 = 2;
+    const UNIQUE_MODERN: u32 = 3;
     let text = match component {
         MODERN_SUFFIX => "",
-        _ => profile::active().gamertag.as_str(),
+        CLASSIC | MODERN | UNIQUE_MODERN => profile::active().gamertag.as_str(),
+        // Documented: an unknown component is E_INVALIDARG.
+        _ => return xasync::E_INVALIDARG,
     };
+    // The docs have a caller probe with a null or small buffer: on the
+    // insufficient-buffer error, report the required length (with the NUL)
+    // so it can allocate and retry.
+    let required = text.len() + 1;
+    if buffer.is_null() || size < required {
+        if !used.is_null() {
+            // SAFETY: checked non-null.
+            unsafe { used.write(required) };
+        }
+        return xasync::E_NOT_SUFFICIENT_BUFFER;
+    }
     put_string(text, size, buffer, used)
 }
 /// Granted; deny reason 0 (none).
@@ -270,21 +309,6 @@ extern "system" fn token_result(
     xasync::XAsyncGetResult(block, (&raw const TOKEN).cast(), size, buffer, used)
 }
 
-/// The user never changes and no device is ever associated, so these
-/// callbacks are never called.
-extern "system" fn register(
-    _: This,
-    _queue: *const c_void,
-    _context: *mut c_void,
-    _callback: *const c_void,
-    out: *mut u64,
-) -> HRESULT {
-    put(out, token())
-}
-extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
-    true
-}
-
 /// The one user owns every input device (see [`devices`]).
 extern "system" fn find_for_device(_: This, device: *const c_void, out: *mut Handle) -> HRESULT {
     if devices::associated(device) {
@@ -293,8 +317,8 @@ extern "system" fn find_for_device(_: This, device: *const c_void, out: *mut Han
     USER_NOT_FOUND
 }
 
-// Unset slots (no title seen calls them): maximum users, gamer pictures,
-// the UTF-16 token calls, issue resolution.
+// Unset slots (no title seen calls them): gamer pictures, the UTF-16 token
+// calls, issue resolution.
 static VTABLE: Methods<35> = Methods([
     missing::<0> as *const (),             // 0x00 QueryInterface
     add_ref as *const (),                  // 0x08 AddRef
@@ -302,7 +326,7 @@ static VTABLE: Methods<35> = Methods([
     duplicate as *const (),                // 0x18
     close as *const (),                    // 0x20
     compare as *const (),                  // 0x28
-    missing::<6> as *const (),             // 0x30 maximum users
+    max_users as *const (),                // 0x30 maximum users
     add_async as *const (),                // 0x38
     add_result as *const (),               // 0x40
     get_local_id as *const (),             // 0x48
@@ -329,8 +353,8 @@ static VTABLE: Methods<35> = Methods([
     missing::<30> as *const (),            // 0xf0 result
     missing::<31> as *const (),            // 0xf8 the same, UTF-16: begin
     missing::<32> as *const (),            // 0x100 result
-    register as *const (),                 // 0x108 change event
-    unregister as *const (),               // 0x110
+    events::register_change_event as *const (), // 0x108 change event
+    events::unregister_change_event as *const (), // 0x110
 ]);
 
 static GAMERTAG_VTABLE: Methods<4> = Methods([
@@ -344,7 +368,82 @@ static DEVICE_VTABLE: Methods<6> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    find_for_device as *const (), // 0x18
-    register as *const (),        // 0x20 device association changed
-    unregister as *const (),      // 0x28
+    find_for_device as *const (),                   // 0x18
+    events::register_device_association as *const (), // 0x20 device association changed
+    events::unregister_device_association as *const (), // 0x28
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_runtime_serves_exactly_one_user() {
+        let mut max = 0u32;
+        assert_eq!(max_users(&raw const OBJECT, &mut max), S_OK);
+        assert_eq!(max, 1);
+    }
+
+    #[test]
+    fn a_silent_add_cannot_allow_guests() {
+        // The GDK documents the combination as invalid; it is rejected
+        // before the block is touched.
+        assert_eq!(
+            add_async(&raw const OBJECT, 0x3, std::ptr::null_mut()),
+            xasync::E_INVALIDARG
+        );
+    }
+
+    #[test]
+    fn the_gamertag_getter_rejects_an_unknown_component() {
+        let name = profile::active().gamertag.clone();
+        let mut buffer = [0u8; 32];
+        let mut used = 0;
+        assert_eq!(
+            get_gamertag(
+                &raw const OBJECT,
+                user(),
+                4,
+                buffer.len(),
+                buffer.as_mut_ptr(),
+                &mut used
+            ),
+            xasync::E_INVALIDARG
+        );
+        // The documented components are Classic 0 through UniqueModern 3.
+        for component in 0..=3 {
+            assert_eq!(
+                get_gamertag(
+                    &raw const OBJECT,
+                    user(),
+                    component,
+                    buffer.len(),
+                    buffer.as_mut_ptr(),
+                    &mut used
+                ),
+                S_OK,
+                "{component}"
+            );
+            let expected = if component == 2 { "" } else { name.as_str() };
+            assert_eq!(&buffer[..used - 1], expected.as_bytes(), "{component}");
+            assert_eq!(buffer[used - 1], 0, "{component}");
+        }
+    }
+
+    #[test]
+    fn a_small_gamertag_buffer_reports_the_required_length() {
+        let mut used = 0;
+        assert_eq!(
+            get_gamertag(
+                &raw const OBJECT,
+                user(),
+                0,
+                0,
+                std::ptr::null_mut(),
+                &mut used
+            ),
+            xasync::E_NOT_SUFFICIENT_BUFFER
+        );
+        assert_eq!(used, profile::active().gamertag.len() + 1);
+    }
+}

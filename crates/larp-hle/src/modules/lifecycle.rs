@@ -320,8 +320,9 @@ pub fn wait_for_previous() {
 fn end() {
     // Release stiff DualSense triggers and stop pad rumble before ending.
     super::gameinput::shutdown();
-    // Compiled host pipelines kept for the next run.
+    // Compiled host pipelines and translated shaders kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    larp_gpu::flush_shader_cache_on_exit();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
