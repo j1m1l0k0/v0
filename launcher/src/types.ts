@@ -16,7 +16,7 @@ export type Language =
   | 'ja'
   | 'ko'
 export type Tab = 'Play' | 'Settings' | 'Saves' | 'Mods' | 'System' | 'Logs'
-export type ProcessKind = 'play' | 'shaders' | 'profile'
+export type ProcessKind = 'play' | 'shaders'
 export type SettingsTab = 'graphics' | 'upscaling' | 'quality' | 'effects' | 'keybinds' | 'controller' | 'game' | 'folders' | 'advanced' | 'experimental'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
@@ -94,7 +94,6 @@ export interface LinuxOptions {
 export interface PlatformFacts {
   updateMode: 'automatic' | 'manual'
   archive: string
-  profile: boolean
   agility: boolean
   shortcut: boolean
   requiredChecks: string[]
@@ -114,8 +113,34 @@ export interface PlatformFacts {
   messages: [string, string][]
 }
 
+export type XboxMode = 'local' | 'microsoft'
+export type XboxSession = 'signedOut' | 'signingIn' | 'signedInOffline' | 'signedInOnline'
+
+/** The `xbox` config group. Persisted by the launcher and propagated as LARP_XBOX_*. */
+export interface XboxConfig {
+  mode: XboxMode
+  gamertag: string
+  xuid: string
+  profileId: string
+  clientId: string
+}
+
+/** Live account state from the backend. Never carries tokens. */
+export interface XboxStatus {
+  mode: XboxMode
+  gamertag: string
+  xuid: string
+  profileId: string
+  session: XboxSession
+  online: boolean
+  userCode?: string
+  verificationUri?: string
+  error?: string
+}
+
 export interface Config {
   linux?: LinuxOptions
+  xbox?: XboxConfig
   rememberWindowState: boolean
   paths: Paths
   launch: LaunchOptions

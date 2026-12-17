@@ -30,7 +30,7 @@ fn staging_refreshes_its_own_files_but_preserves_custom_packs() {
 
 #[test]
 fn cargo_binary_finds_compiled_replacements_without_an_override() {
-    let exe = Path::new(env!("CARGO_BIN_EXE_vodka"));
+    let exe = Path::new(env!("CARGO_BIN_EXE_shader_compiler"));
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let result = Command::new(exe)
         .env_remove("LARP_SHADER_REPLACE")
@@ -78,7 +78,7 @@ fn incomplete_promoted_replacement_falls_back_to_translation() {
     // The loader reads its folder once per process. Exercise the same compiled
     // shader with an old updater's file set, then each partial and complete set.
     let check = |complete: bool| {
-        let result = Command::new(env!("CARGO_BIN_EXE_vodka"))
+        let result = Command::new(env!("CARGO_BIN_EXE_shader_compiler"))
             .env("LARP_SHADER_REPLACE", &dir)
             .env("LARP_LOG", "info")
             .env("NO_COLOR", "1")

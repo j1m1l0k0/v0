@@ -8,7 +8,7 @@ use crate::{
     process::command,
 };
 use anyhow::{Context, Result, bail};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 // ---------------------------------------------------------------------------
 // Small Windows readers, through the tools every Windows has (reg, tasklist).
 // ---------------------------------------------------------------------------
@@ -204,31 +204,6 @@ pub(crate) fn check_driver(facts: &Facts) -> Option<Check> {
     })
 }
 
-pub(crate) fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
-    if facts.vendor != 0x10de {
-        return None;
-    }
-    crate::instance::probe(exe.parent()?, || {
-        let code = command(exe)
-            .current_dir(root)
-            .arg("nvprofile")
-            .status()
-            .ok()?
-            .code();
-        Some(nvprofile_check(code))
-    })
-}
-
-pub(crate) fn nvprofile_check(code: Option<i32>) -> Check {
-    let title = "NVIDIA shader cache profile";
-    match code {
-        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets)."),
-        Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.")
-            .fix("Apply NVIDIA profile", true, false),
-        _ => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
-    }
-}
-
 // Registry value names are full executable paths. Let Windows match them
 // case-insensitively without a round trip through the console code page.
 #[cfg(windows)]
@@ -329,7 +304,7 @@ pub(crate) fn check_gpu_preference(facts: &Facts, exe: &Path) -> Option<Check> {
 }
 
 pub(crate) fn gpu_pref_check(value: Option<&str>) -> Check {
-    let title = "GPU used by vodka.exe";
+    let title = "GPU used by shader_compiler.exe";
     let Some(value) = value else {
         return Check::new("gpupref", title, Status::Info, "Could not be checked.");
     };
@@ -509,12 +484,10 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile(&facts));
     if let Ok(exe) = setup_runner(&config.paths.larp_exe) {
-        if let Some(reason) = crate::cpu::incompatibility(exe) {
+        if let Some(reason) = crate::cpu::incompatibility(&exe) {
             checks.push(cpu_check(reason));
-        } else {
-            checks.extend(check_nvprofile(&facts, exe, root));
         }
-        checks.extend(check_gpu_preference(&facts, exe));
+        checks.extend(check_gpu_preference(&facts, &exe));
     }
     checks.extend(check_hags(&facts));
     checks.push(check_game_files(&config.paths.game_dir));
@@ -526,21 +499,19 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     checks
 }
 
-pub(crate) enum SetupFix<'a> {
+pub(crate) enum SetupFix {
     Pagefile,
     Hags,
-    NvProfile(&'a Path),
-    GpuPref(&'a Path),
+    GpuPref(PathBuf),
     Shaders,
     Runtime,
 }
 
 // An explicit fix can arrive independently of the last automatic check.
-pub(crate) fn setup_fix<'a>(id: &str, exe: &'a Path) -> Result<SetupFix<'a>> {
+pub(crate) fn setup_fix(id: &str, exe: &Path) -> Result<SetupFix> {
     match id {
         "pagefile" => Ok(SetupFix::Pagefile),
         "hags" => Ok(SetupFix::Hags),
-        "nvprofile" => Ok(SetupFix::NvProfile(setup_runner(exe)?)),
         "gpupref" => Ok(SetupFix::GpuPref(setup_runner(exe)?)),
         "shaders" => Ok(SetupFix::Shaders),
         "runtime" => Ok(SetupFix::Runtime),
@@ -573,25 +544,9 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                     .into(),
             )
         }
-        SetupFix::NvProfile(exe) => {
-            anyhow::ensure!(
-                !crate::hardware::intel(),
-                "The NVIDIA driver profile is unavailable on Intel GPUs."
-            );
-            if let Some(reason) = crate::cpu::incompatibility(exe) {
-                bail!(reason);
-            }
-            if crate::process::run_nvprofile_elevated(exe, root) {
-                Ok("NVIDIA shader cache profile applied.".into())
-            } else {
-                bail!(
-                    "The NVIDIA profile was not applied (administrator approval canceled or failed)."
-                )
-            }
-        }
         SetupFix::GpuPref(exe) => {
-            set_gpu_pref_high(exe).context("Windows refused the GPU preference.")?;
-            Ok("vodka.exe now runs on the High performance GPU.".into())
+            set_gpu_pref_high(&exe).context("Windows refused the GPU preference.")?;
+            Ok("shader_compiler.exe now runs on the High performance GPU.".into())
         }
         SetupFix::Shaders => crate::pcsetup::shaders::clean_shaders(config, root),
         SetupFix::Runtime => {

@@ -1087,7 +1087,7 @@ pub(crate) static GATE: Gate = Gate::new();
 
 pub fn memory_patcher(o: Options) {
     let start = std::time::Instant::now();
-    // VODKA: built into vodka.exe, whose own image is large enough to look like a candidate; skip it.
+    // VODKA: built into shader_compiler.exe, whose own image is large enough to look like a candidate; skip it.
     let own = unsafe { crate::sys::GetModuleHandleW(std::ptr::null()) } as usize;
     let (mut hud_mem, mut hud_tried): (Option<(usize, usize)>, bool) = (None, false); // (image base, stub page)
     let (mut pages_mem, mut pages_tried): (Option<(usize, usize)>, bool) = (None, false); // (image base, page array)

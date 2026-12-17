@@ -8,7 +8,7 @@ fn truekeys_requires_both_loaders_and_the_ini() {
     let original = game.join("amd_fidelityfx_loader_xbox_original.dll");
     let loader = game.join("amd_fidelityfx_loader_xbox.dll");
     let check = |dir: &Path, expected: bool| {
-        let mut child = command("vodka.exe");
+        let mut child = command("shader_compiler.exe");
         assert_eq!(
             apply_truekeys_compat(&mut child, Kind::Play, dir, None),
             expected
@@ -59,7 +59,7 @@ fn truekeys_preserves_user_overrides_and_skips_non_play_commands() {
         (Kind::Profile, None),
         (Kind::Shaders, None),
     ] {
-        let mut child = command("vodka.exe");
+        let mut child = command("shader_compiler.exe");
         assert!(!apply_truekeys_compat(
             &mut child,
             kind,
@@ -71,34 +71,87 @@ fn truekeys_preserves_user_overrides_and_skips_non_play_commands() {
 }
 
 #[test]
-fn title_executable_is_never_the_runner_for_play_or_preparation() {
+fn title_selection_keeps_play_on_the_title_and_preparation_on_the_runtime() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let mut cfg = shader_config(root);
     let folder = cfg.paths.game_dir.clone();
-    for name in ["vodka.exe", "larp.exe", "my-runtime.exe"] {
-        let runner = folder.join(name);
-        fs::write(&runner, b"runner").unwrap();
-        assert_eq!(runtime_dir(&runner).unwrap(), folder);
-    }
+    let runtime = folder.join("shader_compiler.exe");
+    fs::write(&runtime, b"runner").unwrap();
 
     let title = folder.join(GAME_EXE.to_ascii_uppercase());
     fs::write(&title, b"title").unwrap();
     cfg.paths.larp_exe = title.clone();
     assert!(!config::migrate_core_exe(&mut cfg.paths, Some(&folder)));
     assert_eq!(cfg.paths.larp_exe, title);
-    let message = "Check the VODKA core in Settings → Folders.";
-    // The title is not the runner: with vodka.exe beside it, a title
-    // selection uses that runtime instead.
     assert_eq!(runtime_dir(&title).unwrap(), folder);
-    for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
-        let err = prepare_command(&cfg, root, kind).unwrap_err();
-        assert_eq!(err.to_string(), message);
+
+    // Play starts the title itself, even when the title is the selected core.
+    let play = prepare_command(&cfg, root, Kind::Play).unwrap();
+    assert_eq!(play.get_program(), folder.join(GAME_EXE).as_os_str());
+
+    // Preparation executes the runtime beside the title, never the title.
+    for kind in [Kind::Shaders, Kind::Profile] {
+        let cmd = prepare_command(&cfg, root, kind).unwrap();
+        assert_eq!(cmd.get_program(), runtime.as_os_str());
+        assert_eq!(cmd.get_current_dir(), Some(root));
     }
-    // Without vodka.exe beside it, the title is refused with the same advice.
-    fs::remove_file(folder.join("vodka.exe")).unwrap();
-    let err = runtime_dir(&title).unwrap_err().to_string();
-    assert!(err.contains(message), "{err}");
+
+    // Without any runtime the CLI actions fail with a clear message.
+    fs::remove_file(&runtime).unwrap();
+    for kind in [Kind::Shaders, Kind::Profile] {
+        let err = prepare_command(&cfg, root, kind).unwrap_err().to_string();
+        assert!(err.contains("shader_compiler.exe"), "{err}");
+        assert!(err.contains("launcher folder"), "{err}");
+    }
+}
+
+#[test]
+fn play_targets_the_title_when_the_runtime_lives_beside_the_launcher() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("launcher");
+    let game = temp.path().join("game");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&game).unwrap();
+    fs::create_dir(root.join("shader-replace")).unwrap();
+    fs::write(game.join(GAME_EXE), b"exe").unwrap();
+    let title = game.join(GAME_EXE);
+    fs::write(root.join("shader_compiler.exe"), b"runner").unwrap();
+    let cfg = Config {
+        paths: config::Paths {
+            game_dir: game.clone(),
+            larp_exe: title.clone(),
+            data_dir: temp.path().join("data"),
+            cache_dir: temp.path().join("cache"),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // The runtime is beside the launcher, not the title.
+    assert_eq!(runtime_dir_from(&title, Some(&root)).unwrap(), root);
+    // Play still starts the title itself.
+    let play = prepare_command(&cfg, &root, Kind::Play).unwrap();
+    assert_eq!(play.get_program(), game.join(GAME_EXE).as_os_str());
+    assert_eq!(play.get_current_dir(), Some(game.as_path()));
+}
+
+#[test]
+fn runtime_root_comes_from_the_runtime_not_the_title_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let game = temp.path().join("game");
+    let launcher = temp.path().join("launcher");
+    fs::create_dir_all(&game).unwrap();
+    fs::create_dir_all(&launcher).unwrap();
+    let title = game.join(GAME_EXE);
+    fs::write(&title, b"title").unwrap();
+    fs::write(launcher.join("shader_compiler.exe"), b"runner").unwrap();
+    // With no runtime beside the title, the launcher's copy is used and the
+    // root is its folder, not the title's.
+    assert_eq!(runtime_dir_from(&title, Some(&launcher)).unwrap(), launcher);
+    // The legacy name is used when it is the only one.
+    fs::remove_file(launcher.join("shader_compiler.exe")).unwrap();
+    fs::write(launcher.join("vodka.exe"), b"legacy").unwrap();
+    assert_eq!(runtime_dir_from(&title, Some(&launcher)).unwrap(), launcher);
 }
 
 #[test]
@@ -111,7 +164,7 @@ fn play_without_the_title_fails_with_the_gamedir_message() {
     let cfg = Config {
         paths: config::Paths {
             game_dir: game,
-            larp_exe: root.join("vodka.exe"),
+            larp_exe: root.join("shader_compiler.exe"),
             data_dir: root.join("data"),
             cache_dir: root.join("cache"),
             ..Default::default()
@@ -201,7 +254,7 @@ fn play_and_prepare_check_the_same_shader_subdirectory_before_launch() {
     let cfg = Config {
         paths: config::Paths {
             game_dir: game,
-            larp_exe: root.join("vodka.exe"),
+            larp_exe: root.join("shader_compiler.exe"),
             data_dir: root.join("data"),
             cache_dir: cache.clone(),
             ..Default::default()
@@ -236,7 +289,7 @@ fn shader_config(root: &Path) -> Config {
     Config {
         paths: config::Paths {
             game_dir: game,
-            larp_exe: root.join("vodka.exe"),
+            larp_exe: root.join("shader_compiler.exe"),
             data_dir: root.join("custom profile"),
             cache_dir: root.join("cache"),
             ..Default::default()
@@ -386,7 +439,7 @@ fn play_falls_back_only_for_missing_saved_bindings() {
     let mut config = Config {
         paths: config::Paths {
             game_dir: game.clone(),
-            larp_exe: root.join("vodka.exe"),
+            larp_exe: root.join("shader_compiler.exe"),
             data_dir: root.join("data"),
             cache_dir: root.join("cache"),
             bindings: root.join("moved").join("bindings.ini"),
@@ -427,7 +480,7 @@ fn play_and_the_keybinds_tab_use_the_same_default_bindings_file() {
     let config = Config {
         paths: config::Paths {
             game_dir: game.clone(),
-            larp_exe: root.join("vodka.exe"),
+            larp_exe: root.join("shader_compiler.exe"),
             data_dir: root.join("data"),
             cache_dir: root.join("cache"),
             ..Default::default()
@@ -482,7 +535,7 @@ fn play_sets_dlss_int8_environment_only_when_enabled() {
     let mut config = Config {
         paths: config::Paths {
             game_dir: game,
-            larp_exe: root.join("vodka.exe"),
+            larp_exe: root.join("shader_compiler.exe"),
             data_dir: temp.path().join("data"),
             cache_dir: temp.path().join("cache"),
             ..Default::default()
@@ -639,7 +692,7 @@ fn every_key_prepare_command_sets_is_managed() {
     let mut config = Config {
         paths: config::Paths {
             game_dir: game,
-            larp_exe: root.join("vodka.exe"),
+            larp_exe: root.join("shader_compiler.exe"),
             data_dir: temp.path().join("data"),
             cache_dir: temp.path().join("cache"),
             ..Default::default()
@@ -704,7 +757,7 @@ fn optional_overrides_preserve_auto_and_route_playstation_independently_of_effec
     let mut config = Config {
         paths: config::Paths {
             game_dir: game,
-            larp_exe: root.join("vodka.exe"),
+            larp_exe: root.join("shader_compiler.exe"),
             data_dir: temp.path().join("data"),
             cache_dir: temp.path().join("cache"),
             ..Default::default()
@@ -794,7 +847,7 @@ fn unreadable_mfg_settings_are_left_alone() {
     let config = Config {
         paths: config::Paths {
             game_dir: game,
-            larp_exe: root.join("vodka.exe"),
+            larp_exe: root.join("shader_compiler.exe"),
             data_dir: temp.path().join("data"),
             cache_dir: temp.path().join("cache"),
             ..Default::default()

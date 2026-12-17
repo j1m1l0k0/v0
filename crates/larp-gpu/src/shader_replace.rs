@@ -4,7 +4,7 @@
 //! The folder ([`folder`]) is `LARP_SHADER_REPLACE=<folder>` when that is
 //! set, else the first that exists of `shader-replace` in the executable's
 //! folder (a distribution's layout) and `..\..\shader-replace` from it (the
-//! build tree: the executable is `target\<target>\<profile>\vodka.exe`,
+//! build tree: the executable is `target\<target>\<profile>\shader_compiler.exe`,
 //! and the build compiles the replacements into `target\shader-replace`).
 //! `larp run` and `translate` stop at their start, with the folders
 //! they looked for, when none is found or it cannot be read ([`open`]):

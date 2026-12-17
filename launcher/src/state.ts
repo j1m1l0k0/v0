@@ -22,6 +22,7 @@ import {
   type UpdateInfo,
   type UpdateProgress,
   type Values,
+  type XboxStatus,
 } from './types'
 
 type CacheEdit = { value: string; saved?: Promise<boolean> }
@@ -120,6 +121,12 @@ class LauncherState {
   savesExtra: string | null = null
   saveSourcesRequest = 0
   saveSourcesNotice: LauncherState['notice']
+  xboxStatus: XboxStatus | undefined
+  xboxLoading = false
+  xboxBusy = false
+  xboxError: string | undefined
+  xboxPoll: number | undefined
+  xboxRequest = 0
 }
 
 const state = new LauncherState()

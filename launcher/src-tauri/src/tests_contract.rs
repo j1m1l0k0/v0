@@ -91,6 +91,9 @@ fn empty_config_has_the_windows_wire_defaults() {
             "dsInput": "auto", "dsTriggers": true, "dsTriggerStrength": "strong",
             "dsLightbar": "dynamic", "dsHaptics": true, "dstorageCacheGb": null,
             "useMfgUnlocker": true, "mfgUnlocker": ""
+        },
+        "xbox": {
+            "mode": "local", "gamertag": "", "xuid": "", "profileId": "", "clientId": ""
         }
     }"#,
     )
@@ -126,21 +129,21 @@ fn initial_paths_distinguish_working_directory_portable_and_base() {
             assert!(!use_legacy_directory(&install, false));
             fs::create_dir(install.join("cache")).unwrap();
             fs::create_dir(install.join("data")).unwrap();
-            fs::write(install.join("vodka.exe"), "").unwrap();
+            fs::write(install.join("shader_compiler.exe"), "").unwrap();
             fs::write(install.join(GAME_EXE), "").unwrap();
             assert_eq!(initial().game_dir, install);
             assert_eq!(initial().data_dir, install.join("data"));
 
             fs::write(game.join(GAME_EXE), "").unwrap();
             fs::write(game.join("bindings.ini"), "").unwrap();
-            fs::write(game.join("vodka.exe"), "").unwrap();
+            fs::write(game.join("shader_compiler.exe"), "").unwrap();
             fs::create_dir(game.join("data")).unwrap();
             fs::create_dir(game.join("cache")).unwrap();
             assert_eq!(
                 initial(),
                 Paths {
                     game_dir: game.clone(),
-                    larp_exe: install.join("vodka.exe"),
+                    larp_exe: install.join("shader_compiler.exe"),
                     bindings: game.join("bindings.ini"),
                     data_dir: game.join("data"),
                     cache_dir: game.join("cache"),

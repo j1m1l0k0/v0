@@ -53,6 +53,12 @@ impl Redactor {
         if let Some(parent) = paths.larp_exe.parent() {
             roots.push((parent.to_owned(), "<RUNTIME>"));
         }
+        if let Some(parent) = crate::config::runtime_exe(&paths.larp_exe)
+            .and_then(|exe| exe.parent().map(Path::to_owned))
+            .filter(|parent| Some(parent.as_path()) != paths.larp_exe.parent())
+        {
+            roots.push((parent, "<RUNTIME>"));
+        }
         let mut names: Vec<_> = ["USERNAME", "USER", "COMPUTERNAME", "HOSTNAME", "USERDOMAIN"]
             .into_iter()
             .filter_map(|key| std::env::var(key).ok())

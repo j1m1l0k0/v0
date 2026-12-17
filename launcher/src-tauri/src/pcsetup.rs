@@ -368,14 +368,14 @@ pub(crate) fn check_game_executable(exe: &Path) -> Check {
 
 // Setup can fall back to the launcher directory for unrelated checks. Having
 // a root directory therefore says nothing about whether the runner is valid.
+// A title selection is valid when its runtime CLI resolves.
 #[cfg(windows)]
-pub(crate) fn setup_runner(exe: &Path) -> Result<&Path> {
-    crate::config::validate_path("larpExe", exe)?;
-    Ok(exe)
+pub(crate) fn setup_runner(exe: &Path) -> Result<std::path::PathBuf> {
+    crate::config::checked_runtime_exe(exe)
 }
 
-/// The split runtime's DLLs: beside `vodka.exe` (the release archive puts
-/// them there) and, to start the title without VODKA, beside the title's
+/// The split runtime's DLLs: beside `shader_compiler.exe` (the release archive
+/// puts them there) and, to start the title without VODKA, beside the title's
 /// executable too (`docs/hack_dlls.md`).
 pub(crate) fn check_runtime(root: &Path, game_dir: &Path) -> Check {
     let title = "Runtime DLLs";
@@ -386,7 +386,7 @@ pub(crate) fn check_runtime(root: &Path, game_dir: &Path) -> Check {
             title,
             Status::Warn,
             format!(
-                "Missing next to vodka.exe: {}. Extract the full vodka-win64.zip archive (not just the executables).",
+                "Missing next to shader_compiler.exe: {}. Extract the full vodka-win64.zip archive (not just the executables).",
                 missing.join(", ")
             ),
         );
@@ -433,25 +433,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn setup_runner_rejects_invalid_checks_and_fixes() {
+    fn setup_runner_accepts_the_title_with_a_runtime_and_rejects_invalid_checks_and_fixes() {
         let temp = tempfile::tempdir().unwrap();
         let title = temp.path().join(crate::config::GAME_EXE);
         let launcher = temp.path().join("VODKA-Launcher.exe");
         let missing = temp.path().join("missing.exe");
+        let runtime = temp.path().join(crate::config::RUNTIME_EXE);
         fs::write(&title, b"fixture").unwrap();
         fs::write(&launcher, b"fixture").unwrap();
+        fs::write(&runtime, b"fixture").unwrap();
 
         for exe in [
-            title.as_path(),
             launcher.as_path(),
             missing.as_path(),
             Path::new("relative.exe"),
         ] {
             assert!(setup_runner(exe).is_err(), "{}", exe.display());
-            for id in ["nvprofile", "gpupref"] {
-                assert!(setup_fix(id, exe).is_err(), "{id}: {}", exe.display());
-            }
+            assert!(setup_fix("gpupref", exe).is_err(), "{}", exe.display());
         }
+        // The title is a valid core: setup uses the runtime beside it.
+        assert_eq!(setup_runner(&title).unwrap(), runtime);
+        assert!(matches!(
+            setup_fix("gpupref", &title),
+            Ok(SetupFix::GpuPref(p)) if p == runtime
+        ));
         assert!(matches!(
             setup_fix("pagefile", &title),
             Ok(SetupFix::Pagefile)
@@ -470,9 +475,8 @@ mod tests {
         let runner = temp.path().join("portable.EXE");
         fs::write(&runner, b"fixture").unwrap();
         let exe = runner.as_path();
-        assert_eq!(setup_runner(exe).unwrap(), exe);
-        assert!(matches!(setup_fix("nvprofile", exe), Ok(SetupFix::NvProfile(p)) if p == exe));
-        assert!(matches!(setup_fix("gpupref", exe), Ok(SetupFix::GpuPref(p)) if p == exe));
+        assert_eq!(setup_runner(exe).unwrap().as_path(), exe);
+        assert!(matches!(setup_fix("gpupref", exe), Ok(SetupFix::GpuPref(p)) if p.as_path() == exe));
     }
 
     #[test]
@@ -592,7 +596,6 @@ mod tests {
         assert_eq!(check.status, Status::Ok);
         assert!(check.fix.is_none());
         assert!(check_driver(&facts).is_none());
-        assert!(check_nvprofile(&facts, Path::new("vodka.exe"), Path::new("")).is_none());
     }
 
     #[test]
@@ -833,7 +836,7 @@ mod shared_tests {
         for dll in crate::runtime_files::DLLS {
             fs::write(root.path().join(dll), dll).unwrap();
         }
-        // In place next to vodka.exe, but not next to the title yet.
+        // In place next to shader_compiler.exe, but not next to the title yet.
         let check = check_runtime(root.path(), game.path());
         assert_eq!(check.status, Status::Warn);
         assert_eq!(check.fix, Some("Copy next to the game"));

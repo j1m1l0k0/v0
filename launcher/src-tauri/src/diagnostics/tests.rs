@@ -117,7 +117,7 @@ fn report_uses_validated_settings_and_verified_release_stamp_without_running_it(
     paths.data_dir = base.join("data");
     paths.cache_dir = base.join("cache");
     paths.game_dir = base.join("game");
-    paths.larp_exe = base.join("vodka.exe");
+    paths.larp_exe = base.join("shader_compiler.exe");
     config.launch.mfg_unlocker = base.join("private-dll-name.dll");
     let settings = settings::path(&paths.data_dir);
     fs::create_dir_all(settings.parent().unwrap()).unwrap();
@@ -167,6 +167,31 @@ fn report_uses_validated_settings_and_verified_release_stamp_without_running_it(
     assert_eq!(runtime_version(Some("id"), "id", "1.2.3"), "1.2.3");
     assert_eq!(runtime_version(Some("id"), "other", "1.2.3"), UNKNOWN);
     assert_eq!(runtime_version(Some("dev"), "dev", "1.2.3"), UNKNOWN);
+}
+
+#[test]
+fn release_stamp_and_root_come_from_the_runtime_not_the_title() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let game = base.join("game");
+    fs::create_dir_all(&game).unwrap();
+    let title = game.join(crate::config::GAME_EXE);
+    fs::write(&title, b"MZ...VODKA-BUILD-ID:111111111111-20260101000000;").unwrap();
+    let runtime = game.join(crate::config::RUNTIME_EXE);
+    fs::write(
+        &runtime,
+        b"MZ...VODKA-BUILD-ID:222222222222-20260202000000;",
+    )
+    .unwrap();
+    let mut config = Config::default();
+    config.paths.larp_exe = title;
+    let text = report(&config, base, &History::default(), 0, &hardware_fixture());
+    assert!(text.contains("222222222222-20260202000000"), "{text}");
+    assert!(!text.contains("111111111111-20260101000000"), "{text}");
+    assert!(
+        !text.contains("Runtime verification:\nunavailable"),
+        "{text}"
+    );
 }
 
 #[test]

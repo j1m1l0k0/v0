@@ -180,7 +180,11 @@ fn pipeline_keys() {
         [section(SAMPLERS, "type Words =", "\n#[cfg(test)]")],
         "f99588b336a0e6b8f8b66db2048ef456994e962af844fb600fd60c07dd059fa1",
     );
-    // Identical keys still miss if the host bucket or payload format moves.
+    // Identical keys still miss if the blob payload format moves. The
+    // entries folder now holds a VODKAPAK (`cache.pak`) beside the loose
+    // files of the earlier layout, which are still read (07e4726), so the
+    // directory half of this snapshot follows that deliberate change; the
+    // legacy read path itself is covered by the blobs tests.
     pin(
         "pipeline blob directory and payload",
         [
@@ -191,7 +195,7 @@ fn pipeline_keys() {
             ),
             section(BLOBS, "const TAG:", "fn hex_pair("),
         ],
-        "5fd62137430a8b0d9804e5d61106493350da9db0e39b9e329d18a59fd6d8c074",
+        "7e3b06f0bc18eaa3147c7a62130e35a16ebe0e38722ef0eded9269ca26f6c83f",
     );
 }
 

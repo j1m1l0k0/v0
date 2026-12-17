@@ -62,9 +62,9 @@ export function backendText(source: string): string {
   const gpu = /^(\d+) adapter\(s\): (.+)\. Guest selection unverified\.$/.exec(source)
   if (gpu) return t('{0} adapter(s): {1}. Guest selection unverified.', gpu[1], gpu[2])
   // The expected directory can contain parentheses and is only shown here.
-  const missingShaders = /^Missing 'shader-replace' folder next to vodka\.exe \((.+)\)\. Extract the full vodka-win64\.zip archive \(including the shader-replace folder\) into one folder, not just the \.exe files\.$/.exec(source)
+  const missingShaders = /^Missing 'shader-replace' folder next to shader_compiler\.exe \((.+)\)\. Extract the full vodka-win64\.zip archive \(including the shader-replace folder\) into one folder, not just the \.exe files\.$/.exec(source)
   if (missingShaders) {
-    return t('Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.') + ' (' + missingShaders[1] + ')'
+    return t('Missing shader-replace folder next to shader_compiler.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.') + ' (' + missingShaders[1] + ')'
   }
   const singleKey = /^([A-Za-z0-9_]+) accepts only one key\. Remove extra bindings before saving\.$/.exec(source)
   if (singleKey) return t('{0}: {1}', singleKey[1], t('Keep only one key for this action.'))

@@ -21,7 +21,6 @@ fn windows_check_ids_and_fix_metadata() {
         check_preset(&facts, "series-x", "default").unwrap(),
         pagefile_check(&facts, Some(String::new())),
         cpu_check("Unsupported CPU".into()),
-        nvprofile_check(Some(2)),
         gpu_pref_check(Some("GpuPreference=1;")),
         hags_check(Some(1)),
         check_game_files(root),
@@ -41,7 +40,6 @@ fn windows_check_ids_and_fix_metadata() {
             ("preset", Warn, Some("Apply recommended"), false, false),
             ("pagefile", Bad, Some("Set to System Managed"), true, true),
             ("cpu", Bad, None, false, false),
-            ("nvprofile", Warn, Some("Apply NVIDIA profile"), true, false),
             (
                 "gpupref",
                 Warn,
@@ -64,16 +62,12 @@ fn windows_check_ids_and_fix_metadata() {
 fn unknown_or_satisfied_probes_do_not_offer_system_changes() {
     let facts = Facts::default();
     let empty = Path::new("");
-    assert!(check_nvprofile(&facts, empty, empty).is_none());
     assert!(check_driver(&facts).is_none());
     assert!(check_gpu_preference(&facts, empty).is_none());
     assert!(check_hags(&facts).is_none());
     assert!(check_preset(&facts, "series-s", "default").is_none());
     assert!(check_overlays(&[]).is_none());
     for (check, expected) in [
-        (nvprofile_check(Some(0)), Status::Ok),
-        (nvprofile_check(Some(3)), Status::Info),
-        (nvprofile_check(None), Status::Info),
         (hags_check(Some(2)), Status::Ok),
         (hags_check(None), Status::Info),
         (gpu_pref_check(Some("GpuPreference=2;")), Status::Ok),
@@ -86,14 +80,14 @@ fn unknown_or_satisfied_probes_do_not_offer_system_changes() {
 }
 
 #[test]
-fn only_system_fix_ids_are_authorized_and_only_two_require_a_runner() {
+fn only_system_fix_ids_are_authorized_and_only_gpu_pref_requires_a_runner() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let exe = root.join("custom.exe");
     fs::write(&exe, "").unwrap();
     assert!(matches!(setup_fix("gpupref", &exe), Ok(SetupFix::GpuPref(p)) if p == exe));
-    assert!(matches!(setup_fix("nvprofile", &exe), Ok(SetupFix::NvProfile(p)) if p == exe));
     for id in [
+        "nvprofile",
         "driver",
         "preset",
         "cpu",
@@ -121,7 +115,6 @@ fn only_system_fix_ids_are_authorized_and_only_two_require_a_runner() {
             fs::write(&invalid, "").unwrap();
         }
         assert!(setup_fix("gpupref", &invalid).is_err());
-        assert!(setup_fix("nvprofile", &invalid).is_err());
         assert!(matches!(
             setup_fix("pagefile", &invalid),
             Ok(SetupFix::Pagefile)

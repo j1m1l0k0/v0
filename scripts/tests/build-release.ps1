@@ -75,7 +75,7 @@ try {
     Set-FixtureFile "target/$odName" ('2' * 32)
     Set-FixtureFile 'target/shader-replace/nvidia-od/bbbbbbbbbbbbbbbb.compute.dxil' 'unrelated'
     $id = 'VODKA-BUILD-ID:aaaaaaaaaaaa-20260101000000;'
-    Set-FixtureFile 'target/x86_64-pc-windows-msvc/release/vodka.exe' $id
+    Set-FixtureFile 'target/x86_64-pc-windows-msvc/release/shader_compiler.exe' $id
     Set-FixtureFile 'target/launcher/release/larp-launcher.exe' $id
     $runtimeDlls = @(
         'vodka_core.dll', 'd3d12_xs.dll', 'xg_xs.dll', 'xapu.dll', 'AcpHal.dll',

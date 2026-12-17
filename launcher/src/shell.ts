@@ -12,6 +12,7 @@ import { logsPage, renderLogActions, runLogAction } from './pages/logs'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
 import { playHeading, playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
 import { refreshSaveSources, runSaveAction, savesPage } from './pages/saves'
+import { runXboxAction } from './pages/settings/account'
 import {
   applyBestPreset,
   drawSettingsTabContent,
@@ -166,7 +167,7 @@ function updateChrome(): void {
 
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
     const kind = btn.dataset.process as ProcessKind
-    const valid = pathsReady(kind, state.pathStates) && (kind === 'profile' || !requiredSetupFailure())
+    const valid = pathsReady(kind, state.pathStates) && !requiredSetupFailure()
     btn.disabled = isBusyProcess() || state.runtimeBusy || !!state.setupBusy || state.updateInstalling || !valid
     if (kind === 'shaders') {
       btn.title = valid ? t("Translate and cache the game's shaders ahead of play") : t('Finish setup on the Play page first')
@@ -341,8 +342,7 @@ function renderPane(): void {
 
 async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void> {
   if (isBusyProcess() || state.setupBusy || state.runtimeBusy || state.modsBusy || state.updateInstalling) return
-  if (state.boot?.platform?.importPath || (kind !== 'profile' && requiredSetupFailure())) return
-  if (kind === 'profile' && state.boot?.platform?.profile === false) return
+  if (state.boot?.platform?.importPath || requiredSetupFailure()) return
   if (!pathsReady(kind, state.pathStates)) return
   state.starting = true
   updateChrome()
@@ -351,17 +351,16 @@ async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void
     // Blur starts path validation before Play or Prepare gets the click.
     // That work can still be waiting to enter the config queue.
     const revision = state.updateRevision
-    const needsCache = kind !== 'profile'
-    if (needsCache && state.cacheEdit && !state.cacheEdit.saved) void changePath('cacheDir', state.cacheEdit.value.trim())
-    const edit = needsCache ? state.cacheEdit : undefined
+    if (state.cacheEdit && !state.cacheEdit.saved) void changePath('cacheDir', state.cacheEdit.value.trim())
+    const edit = state.cacheEdit
     if (edit && !await edit.saved) {
       if (state.cacheEdit === edit) state.cacheEdit = undefined
       return
     }
     await flushPendingWrites()
-    if (needsCache && edit !== state.cacheEdit) return
+    if (edit !== state.cacheEdit) return
     if (revision !== state.updateRevision || state.updateInstalling || !pathsReady(kind, state.pathStates)) return
-    if (kind !== 'profile' && requiredSetupFailure()) return
+    if (requiredSetupFailure()) return
     // A rejected blur can finish before this click. Preserve its error and the
     // previous run's counters until launch passes validation. The first active
     // status resets the counters for the new child.
@@ -627,6 +626,16 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'saves-browse':
     case 'saves-import':
       await runSaveAction(name, triggerBtn)
+      break
+    case 'xbox-save':
+    case 'xbox-delete':
+    case 'xbox-sign-in':
+    case 'xbox-cancel':
+    case 'xbox-sign-out':
+    case 'xbox-refresh':
+    case 'xbox-copy-code':
+    case 'xbox-copy-uri':
+      await runXboxAction(name, triggerBtn)
       break
     case 'previous-versions':
       await showPreviousVersions()

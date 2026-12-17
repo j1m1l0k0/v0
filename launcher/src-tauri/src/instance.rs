@@ -53,25 +53,16 @@ pub fn lock_runner(app: &AppHandle, root: &Path, launcher: &Path) -> Result<Inst
     lock_install_pair(root, launcher)?.for_runner(&app.state::<Owner>().dir)
 }
 
-// A background driver check is optional. It must never queue behind a game
-// or an update, or run the executable while another user is replacing it.
-#[cfg(any(windows, test))]
-pub fn probe<T>(root: &Path, check: impl FnOnce() -> Option<T>) -> Option<T> {
-    let _guard = lock_install(root).ok()?;
-    check()
-}
-
 pub fn lock_setup(id: &str, root: &Path, config: &crate::Config) -> Result<Option<Installation>> {
-    if !matches!(id, "nvprofile" | "gpupref" | "shaders") {
+    if !matches!(id, "gpupref" | "shaders") {
         return Ok(None);
     }
     // An update can temporarily remove the executable. In that case the
     // ordinary runtime lookup falls back to the settings folder.
-    let exe = &config.paths.larp_exe;
-    let selected = exe
-        .parent()
+    let selected = crate::config::runtime_exe(&config.paths.larp_exe)
+        .and_then(|exe| exe.parent().map(Path::to_owned))
         .filter(|p| p.is_absolute() && p.join(lease::LOCK).is_file())
-        .unwrap_or(root);
+        .unwrap_or_else(|| root.to_owned());
     let shaders = &config.paths.shader_replace;
     // An explicit override may point at another installation's bundled pack.
     let target = shaders.parent().filter(|p| {
@@ -82,7 +73,7 @@ pub fn lock_setup(id: &str, root: &Path, config: &crate::Config) -> Result<Optio
                 .file_name()
                 .is_some_and(|s| s.eq_ignore_ascii_case("shader-replace"))
     });
-    lease::lock_roots(selected, target.unwrap_or(root)).map(Some)
+    lease::lock_roots(&selected, target.unwrap_or(root)).map(Some)
 }
 
 fn lock_file(path: &Path) -> Result<File> {
@@ -254,26 +245,6 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
 
-    #[test]
-    fn automatic_probe_skips_busy_install_and_holds_lock_for_the_whole_command() {
-        let install = tempfile::tempdir().unwrap();
-        let root = install.path();
-        let updating = lock_install(root).unwrap();
-        assert_eq!(
-            probe(root, || panic!("ran probe during replacement")),
-            None::<()>
-        );
-        drop(updating);
-        assert_eq!(
-            probe(root, || {
-                assert!(lock_install(root).is_err());
-                Some(2)
-            }),
-            Some(2)
-        );
-        assert!(lock_install(root).is_ok());
-    }
-
     #[cfg(windows)]
     #[test]
     fn explicit_fixes_refuse_replacement_even_with_a_missing_runner_or_external_pack() {
@@ -283,14 +254,14 @@ mod tests {
         let mut config = crate::Config::default();
         // The updater has already moved the old executable aside. A missing
         // fixture also makes it impossible for this test to invoke elevation.
-        config.paths.larp_exe = root.join("vodka.exe");
+        config.paths.larp_exe = root.join("shader_compiler.exe");
         let pack = other.path().join("shader-replace");
         fs::create_dir(&pack).unwrap();
         let marker = pack.join(".shader-pack-version");
         fs::write(&marker, b"keep").unwrap();
         config.paths.shader_replace = pack;
         let updating = lock_install(root).unwrap();
-        for id in ["nvprofile", "gpupref", "shaders"] {
+        for id in ["gpupref", "shaders"] {
             let error = crate::pcsetup::apply(id, &config, other.path()).unwrap_err();
             assert!(error.to_string().contains("already in use"), "{error:#}");
         }

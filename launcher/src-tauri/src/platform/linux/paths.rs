@@ -240,7 +240,7 @@ impl Install {
             );
         }
         ensure!(
-            dev || root.join("vodka.exe").is_file(),
+            dev || crate::config::runtime_exe_in(root).is_some(),
             "Extract the complete Linux package beside the launcher"
         );
         let mut install = Self {
@@ -264,7 +264,9 @@ impl Install {
         ensure!(
             paths.next().is_none()
                 && install.core.canonicalize()? == install.core
-                && (dev || install.core == root.join("vodka.exe")),
+                && (dev
+                    || install.core == root.join(crate::config::RUNTIME_EXE)
+                    || install.core == root.join(crate::config::LEGACY_RUNTIME_EXE)),
             "The runtime is outside this installation"
         );
         if !dev && pack.as_os_str().is_empty() && env.value("LARP_SHADER_REPLACE").is_none() {
@@ -383,6 +385,17 @@ pub(crate) fn check_path(key: &str, path: &Path) -> Result<()> {
 /// A still-present external selection requires explicit user resolution.
 pub(crate) fn migrate_core(paths: &mut crate::config::Paths, _: Option<&Path>) -> bool {
     if paths.larp_exe.is_file() {
+        // Follow the current runtime name when an update installed it beside
+        // a saved legacy vodka.exe, without rewriting settings at startup.
+        if paths
+            .larp_exe
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(crate::config::LEGACY_RUNTIME_EXE))
+            && let Some(parent) = paths.larp_exe.parent()
+            && parent.join(crate::config::RUNTIME_EXE).is_file()
+        {
+            paths.larp_exe = parent.join(crate::config::RUNTIME_EXE);
+        }
         return false;
     }
     if let Ok(install) = Install::resolve(&Environment::capture(), &paths.shader_replace) {

@@ -258,7 +258,7 @@ pub(crate) fn install_compiler(consent: bool) -> Result<String> {
 }
 
 impl LaunchContext {
-    pub(crate) fn child(&self, _: &Config, _: &Path, kind: Kind) -> Command {
+    pub(crate) fn child(&self, _: &Config, _: &Path, kind: Kind, _: &Path) -> Command {
         self.command(kind)
     }
     pub(crate) fn play(&self, cmd: &mut Command, _: &Config) {

@@ -113,6 +113,12 @@ impl Runner {
         changes: Values,
     ) -> Result<()> {
         let operation = self.reserve(kind)?;
+        // The launcher no longer applies the NVIDIA driver profile. Keep the
+        // kind for settings compatibility but never run the CLI for it.
+        ensure!(
+            kind != Kind::Profile,
+            "NVIDIA driver profiles are no longer applied by the launcher"
+        );
         config.validate()?;
         crate::platform::ready(base)?;
         let mut config = config;
@@ -121,7 +127,7 @@ impl Runner {
         let launcher = crate::shortcut::launcher_path(&app)?;
         let installation = crate::instance::lock_runner(&app, &root, &launcher)?;
         let vendor = crate::hardware::detect().vendor_id;
-        let nvidia = configure_for_vendor(&mut config, kind, vendor)?;
+        configure_for_vendor(&mut config, kind, vendor)?;
         self.check_cancelled()?;
         let first = planned(&ctx, &config, &root, kind, false)?;
         self.check_cancelled()?;
@@ -153,12 +159,17 @@ impl Runner {
         let runner = self.clone();
         output.message(format!("Starting {}", kind.label()));
         thread::spawn(move || {
-            output.note(format!(
-                "{} • {}",
-                kind.label(),
-                config.paths.larp_exe.display()
-            ));
-            let result = runner.run(&ctx, first, &config, &root, nvidia, &mut output);
+            let core = &config.paths.larp_exe;
+            match config::runtime_exe(core).filter(|runtime| runtime != core) {
+                Some(runtime) => output.note(format!(
+                    "{} • {} (runtime {})",
+                    kind.label(),
+                    core.display(),
+                    runtime.display()
+                )),
+                None => output.note(format!("{} • {}", kind.label(), core.display())),
+            }
+            let result = runner.run(&ctx, first, &config, &root, &mut output);
             if kind == Kind::Play
                 && config.launch.auto_minimize
                 && let Some(window) = output.app.get_webview_window("main")
@@ -219,26 +230,19 @@ impl Runner {
                         "Shader preparation incomplete".into()
                     }
                     Ok(report) if report.exit.success() => format!("{} finished", kind.label()),
-                    Ok(report) if kind == Kind::Profile && report.exit.code() == Some(3) => {
-                        "NVIDIA shader profile needs no changes".into()
-                    }
                     Ok(report) => {
                         output.status.failed = true;
-                        if kind == Kind::Profile && report.exit.code() == Some(2) {
-                            "NVIDIA shader profile requires administrator rights".into()
+                        let (message, startup_error, crash) =
+                            diagnose_exit(kind, &report, &root, &config.paths.data_dir, vendor);
+                        output.status.startup_error = startup_error;
+                        output.status.crash = crash;
+                        if let Some(hint) =
+                            report.diagnostics.archive_hint(kind, report.exit.code())
+                        {
+                            output.note(message);
+                            hint.to_owned()
                         } else {
-                            let (message, startup_error, crash) =
-                                diagnose_exit(kind, &report, &root, &config.paths.data_dir, vendor);
-                            output.status.startup_error = startup_error;
-                            output.status.crash = crash;
-                            if let Some(hint) =
-                                report.diagnostics.archive_hint(kind, report.exit.code())
-                            {
-                                output.note(message);
-                                hint.to_owned()
-                            } else {
-                                message
-                            }
+                            message
                         }
                     }
                     Err(error) => {
@@ -261,7 +265,6 @@ impl Runner {
         mut first: Command,
         config: &Config,
         root: &Path,
-        nvidia: bool,
         output: &mut Output,
     ) -> Result<RunReport> {
         let kind = output.status.kind;
@@ -289,15 +292,12 @@ impl Runner {
                 let missing = crate::runtime_files::missing(root);
                 if !missing.is_empty() {
                     output.note(format!(
-                        "Warning: missing runtime DLLs next to vodka.exe ({}). The title is started directly and cannot load without them. Extract the full vodka-win64.zip archive.",
+                        "Warning: missing runtime DLLs next to shader_compiler.exe ({}). The title is started directly and cannot load without them. Extract the full vodka-win64.zip archive.",
                         missing.join(", ")
                     ));
                 }
                 if let Some(note) = crate::runtime_files::update_for_launch(root, &config.paths.game_dir) {
                     output.note(note);
-                }
-                if nvidia {
-                    ensure_nvprofile(&config.paths.larp_exe, root, output);
                 }
             }
             Kind::Shaders => {
@@ -311,16 +311,6 @@ impl Runner {
             output,
             kind == Kind::Play && config.launch.auto_minimize,
         )?;
-        if kind == Kind::Profile
-            && report.exit.code() == Some(2)
-            && !self.active.lock().unwrap().cancelled
-        {
-            output.message("Applying NVIDIA shader profile (UAC prompt)…");
-            if run_nvprofile_elevated(&config.paths.larp_exe, root) {
-                let recheck = planned(ctx, config, root, kind, false)?;
-                return self.execute(recheck, output, false);
-            }
-        }
         if self.should_translate(kind, &report, &config.launch.prepare_mode)? {
             output.status.done = None;
             output.status.total = None;
@@ -387,8 +377,6 @@ impl Runner {
             {
                 let _ = window.minimize();
             }
-        } else if output.status.kind == Kind::Profile {
-            output.message("Applying NVIDIA shader profile");
         } else if !output.status.message.starts_with("Translating") {
             output.message("Preparing shaders");
         }

@@ -26,6 +26,7 @@ import {
   updateShaderDrawer,
 } from './pages/play'
 import { refreshSaveSources } from './pages/saves'
+import { updateXboxField } from './pages/settings/account'
 import {
   selectSettingsSection,
   drawSettingsTabContent,
@@ -88,6 +89,7 @@ import {
   type RuntimeProgress,
   type SettingsTab,
   type UpdateProgress,
+  type XboxConfig,
 } from './types'
 import { navigationIndex } from './ui'
 import { invoke } from '@tauri-apps/api/core'
@@ -229,6 +231,8 @@ function wireEvents(): void {
         saveTitleSetting(key, target.checked ? 'on' : off)
         refreshSettingsViewPreservingFocus()
       }
+    } else if (target.dataset.xboxField) {
+      updateXboxField(target.dataset.xboxField as keyof XboxConfig, target.value)
     } else if (target.dataset.setting) {
       saveTitleSetting(target.dataset.setting, target.value)
       refreshSettingsViewPreservingFocus()

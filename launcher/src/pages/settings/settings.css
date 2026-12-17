@@ -155,3 +155,45 @@ html[dir="rtl"] #pane .settings-tools .search-wrap kbd { direction: inherit; }
   .settings-layout { grid-template-columns: 110px minmax(0, 1fr); gap: 8px; }
   .settings-sections button { padding-inline: 5px; }
 }
+
+/* Account / Xbox profile */
+.xbox-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--raise);
+}
+.xbox-card-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.xbox-card-head strong { font-size: 13px; }
+.xbox-session { font-size: 12px; font-weight: 650; color: var(--fg-muted); }
+.xbox-online {
+  margin-inline-start: auto;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--fg-muted);
+}
+.xbox-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px 16px; margin: 0; }
+.xbox-facts div { min-width: 0; }
+.xbox-facts dt { font-size: 11px; font-weight: 650; color: var(--fg-muted); }
+.xbox-facts dd { margin: 0; font-size: 12.5px; overflow-wrap: anywhere; }
+.xbox-device {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--page);
+}
+.xbox-device-title, .xbox-hint { margin: 0; font-size: 12.5px; color: var(--fg-muted); }
+.xbox-code-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.xbox-user-code { font-size: 16px; font-weight: 750; letter-spacing: .12em; }
+.xbox-verify-uri { font-size: 12px; overflow-wrap: anywhere; }
+.xbox-progress { max-width: 280px; }
+.xbox-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.xbox-error { margin: 0; color: var(--danger); font-size: 12.5px; }

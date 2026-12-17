@@ -1,5 +1,5 @@
 //! Standalone Xbox Scarlett title bootstrap when `game_scarlett_master.exe`
-//! is launched directly by Windows without `vodka.exe`.
+//! is launched directly by Windows without `shader_compiler.exe`.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -87,7 +87,7 @@ pub fn bootstrap_if_title(paths: &ModulePaths, ini: &VodkaIni) -> Result<()> {
         ),
     }
 
-    // Optional Ultrawide and ASI/DLL mods, matching `vodka.exe run --execute`.
+    // Optional Ultrawide and ASI/DLL mods, matching `shader_compiler.exe run --execute`.
     larp::mods::start_ultrawide(Some(&paths.exe_dir));
     larp::mods::load_mods();
 

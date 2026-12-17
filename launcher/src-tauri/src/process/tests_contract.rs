@@ -8,10 +8,10 @@ fn fixture(root: &Path) -> Config {
     fs::create_dir_all(&game).unwrap();
     fs::create_dir_all(root.join("shader-replace")).unwrap();
     fs::write(game.join(GAME_EXE), "").unwrap();
-    fs::write(root.join("vodka.exe"), "").unwrap();
+    fs::write(root.join("shader_compiler.exe"), "").unwrap();
     Config {
         paths: config::Paths {
-            larp_exe: root.join("vodka.exe"),
+            larp_exe: root.join("shader_compiler.exe"),
             game_dir: game,
             cache_dir: root.join("warm cache"),
             data_dir: root.join("profile"),
@@ -68,6 +68,10 @@ fn play() -> Env {
         ("LARP_MNK_BINDINGS", "@/game $ 雪/bindings.ini"),
         ("LARP_OVERLAY_THEME", "ember"),
         ("LARP_PERF_OVERLAY", "0"),
+        ("LARP_XBOX_AUTH_MODE", "local"),
+        ("LARP_XBOX_GAMERTAG", ""),
+        ("LARP_XBOX_PROFILE_ID", ""),
+        ("LARP_XBOX_XUID", ""),
     ]);
     env
 }
@@ -213,7 +217,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
     ]);
     assert_command(
         &action(&config, root, Kind::Shaders, false),
-        &root.join("vodka.exe"),
+        &root.join("shader_compiler.exe"),
         root,
         root,
         &[
@@ -251,6 +255,10 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         ("LARP_SUBRENDER_WORKERS", "5"),
         ("LARP_VSYNC", "1"),
         ("LARP_WEATHER_FIX", "1"),
+        ("LARP_XBOX_AUTH_MODE", "local"),
+        ("LARP_XBOX_GAMERTAG", ""),
+        ("LARP_XBOX_PROFILE_ID", ""),
+        ("LARP_XBOX_XUID", ""),
     ]);
     assert_command(
         &action(&config, root, Kind::Play, false),
@@ -298,7 +306,7 @@ fn prepare_and_legacy_translate_argv_and_environment() {
         config.launch.prepare_mode = mode.into();
         assert_command(
             &action(&config, root, Kind::Shaders, translate),
-            &root.join("vodka.exe"),
+            &root.join("shader_compiler.exe"),
             root,
             root,
             args,
@@ -311,7 +319,7 @@ fn prepare_and_legacy_translate_argv_and_environment() {
     append_action_args(&mut warp, &config, Kind::Shaders, false);
     assert_command(
         &warp,
-        &root.join("vodka.exe"),
+        &root.join("shader_compiler.exe"),
         root,
         root,
         &[
@@ -425,7 +433,7 @@ fn launch_and_setup_resolve_the_same_shader_pack() {
 }
 
 #[test]
-fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
+fn vendor_guards_disable_nvidia_settings_and_the_profile_kind_runs_no_cli_action() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let mut config = fixture(root);
@@ -435,7 +443,6 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
     config.launch.dlss_preset = "K".into();
     config.launch.dlss_int8 = "m-int8".into();
     for vendor in [None, Some(0x1002), Some(0x8086)] {
-        assert!(configure_for_vendor(&mut config.clone(), Kind::Profile, vendor).is_err());
         for kind in [Kind::Play, Kind::Shaders] {
             let mut effective = config.clone();
             assert!(!configure_for_vendor(&mut effective, kind, vendor).unwrap());
@@ -454,41 +461,31 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
         Some(custom_mfg)
     );
     config.launch.mfg_unlocker.clear();
-    for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
+    for kind in [Kind::Play, Kind::Shaders] {
         let mut effective = config.clone();
         assert!(configure_for_vendor(&mut effective, kind, Some(0x10de)).unwrap());
         assert_eq!(effective, config);
     }
+    // The driver profile is no longer run by the launcher: the kind keeps its
+    // wire value but builds no `nvprofile` command and no game environment.
     config.paths.game_dir.clear();
+    let profile = action(&config, root, Kind::Profile, false);
     assert_command(
-        &action(&config, root, Kind::Profile, false),
-        &root.join("vodka.exe"),
+        &profile,
+        &root.join("shader_compiler.exe"),
         root,
         root,
-        &["nvprofile"],
+        &[],
         Env::from([("LARP_LOG", "info"), ("NO_COLOR", "1")]),
     );
+    assert!(!profile.get_args().any(|arg| arg == "nvprofile"));
     assert!(!config.paths.cache_dir.exists());
-    let exe = &config.paths.larp_exe;
-    for name in [None, Some("GeForce RTX"), Some("AMD Radeon")] {
-        assert!(nvprofile_probe(name, exe, root).is_none());
-    }
-    let probe = nvprofile_probe(Some("nViDiA GeForce"), exe, root).unwrap();
-    assert_command(
-        &probe,
-        &root.join("vodka.exe"),
-        root,
-        root,
-        &["nvprofile"],
-        Env::new(),
-    );
-    assert_eq!(probe.get_envs().count(), 0);
-    assert!(nvprofile_probe(Some("NVIDIA"), &root.join("missing.exe"), root).is_none());
 }
 
 // Independent snapshot, including launch settings supplied by the shared title schema.
 const MANAGED: &str = "
-    LOG GAME_DIR CONSOLE CARD_BUDGET_MB STREAM_BUDGET_MB CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
+    LOG GAME_DIR CONSOLE CARD_BUDGET_MB STREAM_BUDGET_MB CACHE_DIR SHADER_REPLACE DATA_DIR
+    XBOX_AUTH_MODE XBOX_GAMERTAG XBOX_XUID XBOX_PROFILE_ID DLSS_PATH FSR_PATH XESS_PATH
     STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
     DLSS_INT8 DLSS_INT8_DIR OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE
@@ -534,12 +531,6 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                 (Kind::Shaders, "balanced", false, shared()),
                 (Kind::Shaders, "full", true, basic()),
                 (Kind::Shaders, "fast", true, basic()),
-                (
-                    Kind::Profile,
-                    "full",
-                    false,
-                    Env::from([("LARP_LOG", "info"), ("NO_COLOR", "1")]),
-                ),
             ] {
                 config.launch.prepare_mode = mode.into();
                 let mut expected: BTreeMap<_, _> = MANAGED
@@ -553,7 +544,7 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                 let mut child = prepare_command(&config, root, kind).unwrap();
                 append_action_args(&mut child, &config, kind, translate);
                 // Missing entries inherit, explicit None removes. Comparing both
-                // catches accidental clearing of diagnostics even on Profile.
+                // catches accidental clearing of diagnostics.
                 let actual: BTreeMap<_, _> = child
                     .get_envs()
                     .map(|(key, value)| {

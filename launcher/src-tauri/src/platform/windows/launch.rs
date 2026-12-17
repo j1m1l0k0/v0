@@ -20,13 +20,13 @@ impl LaunchContext {
     pub(crate) fn new(_: &mut Config, _: Kind) -> Result<Self> {
         Ok(Self)
     }
-    pub(crate) fn child(&self, c: &Config, root: &Path, kind: Kind) -> Command {
+    pub(crate) fn child(&self, c: &Config, root: &Path, kind: Kind, runtime: &Path) -> Command {
         // Play starts the title itself; the runtime DLLs it loads are synced
         // into the title's folder before the launch. Everything else keeps
-        // using vodka.exe as the runner.
+        // using the resolved runtime executable as the runner.
         let (program, working_dir) = match kind {
             Kind::Play => (c.paths.game_dir.join(GAME_EXE), c.paths.game_dir.as_path()),
-            _ => (c.paths.larp_exe.clone(), root),
+            _ => (runtime.to_owned(), root),
         };
         let mut cmd = command(program);
         cmd.current_dir(working_dir);
@@ -108,7 +108,7 @@ mod tests {
         Config {
             paths: Paths {
                 game_dir: game.to_owned(),
-                larp_exe: root.join("vodka.exe"),
+                larp_exe: root.join("shader_compiler.exe"),
                 ..Default::default()
             },
             ..Default::default()
@@ -124,15 +124,15 @@ mod tests {
         let c = config(&root, &game);
         let ctx = LaunchContext;
 
-        let mut play = ctx.child(&c, &root, Kind::Play);
+        let mut play = ctx.child(&c, &root, Kind::Play, &c.paths.larp_exe);
         ctx.play(&mut play, &c);
         assert_eq!(play.get_program(), game.join(GAME_EXE).as_os_str());
         assert_eq!(play.get_current_dir(), Some(game.as_path()));
         assert_eq!(play.get_args().count(), 0);
 
         for kind in [Kind::Shaders, Kind::Profile] {
-            let cmd = ctx.child(&c, &root, kind);
-            assert_eq!(cmd.get_program(), root.join("vodka.exe").as_os_str());
+            let cmd = ctx.child(&c, &root, kind, &c.paths.larp_exe);
+            assert_eq!(cmd.get_program(), root.join("shader_compiler.exe").as_os_str());
             assert_eq!(cmd.get_current_dir(), Some(root.as_path()));
         }
     }

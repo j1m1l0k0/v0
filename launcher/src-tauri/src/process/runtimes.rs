@@ -1,10 +1,19 @@
 use super::*;
 
 pub fn runtime_dir(exe: &Path) -> Result<PathBuf> {
-    config::validate_path("larpExe", exe)?;
-    Ok(exe
+    let runtime = config::checked_runtime_exe(exe)?;
+    Ok(runtime
         .parent()
-        .context("The LARP executable needs a parent directory")?
+        .context("The VODKA runtime needs a parent directory")?
+        .to_owned())
+}
+
+#[cfg(test)]
+pub(super) fn runtime_dir_from(exe: &Path, launcher_dir: Option<&Path>) -> Result<PathBuf> {
+    let runtime = config::checked_runtime_exe_from(exe, launcher_dir)?;
+    Ok(runtime
+        .parent()
+        .context("The VODKA runtime needs a parent directory")?
         .to_owned())
 }
 

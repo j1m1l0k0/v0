@@ -95,9 +95,9 @@ pub struct Runner {
     pub(crate) history: Arc<Mutex<crate::diagnostics::History>>,
 }
 
-pub(crate) use crate::platform::{command, ensure_nvprofile, run_nvprofile_elevated};
+pub(crate) use crate::platform::command;
 #[cfg(all(test, windows))]
-use crate::platform::{nvprofile_probe, ps_single_quote};
+use crate::platform::ps_single_quote;
 
 #[cfg(all(test, windows))]
 mod tests_contract;

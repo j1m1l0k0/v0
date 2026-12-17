@@ -3,12 +3,94 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::{self, DEFAULT, SETTINGS};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
+
+/// The runtime executable the launcher drives. Releases ship it beside the
+/// launcher; [`LEGACY_RUNTIME_EXE`] is its former name, still accepted so
+/// existing installs keep working.
+pub const RUNTIME_EXE: &str = "shader_compiler.exe";
+pub const LEGACY_RUNTIME_EXE: &str = "vodka.exe";
+
+/// Whether `name` is the runtime executable under either name. Windows
+/// resolves file names case-insensitively, so this does too.
+pub fn is_runtime_exe(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        [RUNTIME_EXE, LEGACY_RUNTIME_EXE]
+            .iter()
+            .any(|exe| name.eq_ignore_ascii_case(exe))
+    })
+}
+
+/// The runtime executable in `dir`: the current name first, then the legacy
+/// one. Upgrades therefore prefer `shader_compiler.exe` while an old install
+/// that only has `vodka.exe` still resolves.
+pub fn runtime_exe_in(dir: &Path) -> Option<PathBuf> {
+    [RUNTIME_EXE, LEGACY_RUNTIME_EXE]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Whether `path` names the title executable.
+pub fn is_title_exe(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(GAME_EXE))
+}
+
+fn launcher_dir() -> Option<PathBuf> {
+    env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_owned))
+}
+
+/// The runtime executable that actually runs for `core`. A title selection
+/// resolves to `shader_compiler.exe` (or the legacy `vodka.exe`) beside it,
+/// then beside the running launcher. Any other selection is returned
+/// unchanged, so the CLI and custom runner names keep working.
+pub fn runtime_exe(core: &Path) -> Option<PathBuf> {
+    runtime_exe_from(core, launcher_dir().as_deref())
+}
+
+pub(crate) fn runtime_exe_from(core: &Path, launcher_dir: Option<&Path>) -> Option<PathBuf> {
+    if !is_title_exe(core) {
+        return Some(core.to_owned());
+    }
+    runtime_exe_in(core.parent().unwrap_or(Path::new("")))
+        .or_else(|| launcher_dir.and_then(runtime_exe_in))
+}
+
+/// [`runtime_exe`] verified as an absolute, existing `.exe` that is not the
+/// launcher. A title selection without a reachable runtime fails with an
+/// explanation instead of running the title with CLI arguments.
+pub fn checked_runtime_exe(core: &Path) -> Result<PathBuf> {
+    checked_runtime_exe_from(core, launcher_dir().as_deref())
+}
+
+pub(crate) fn checked_runtime_exe_from(
+    core: &Path,
+    launcher_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    let runtime = runtime_exe_from(core, launcher_dir).with_context(|| {
+        format!(
+            "{RUNTIME_EXE} was not found beside {GAME_EXE} or in the launcher folder. Check the VODKA core in Settings → Folders."
+        )
+    })?;
+    ensure!(
+        absolute(&runtime)?.is_file()
+            && runtime
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
+        "Check the VODKA core in Settings → Folders."
+    );
+    validate_runner_target(&runtime)?;
+    Ok(runtime)
+}
+
 pub const THEME_TOKENS: &[&str] = &[
     "bg",
     "bg-elevated",
@@ -35,7 +117,7 @@ pub struct Paths {
     pub cache_dir: PathBuf,
     pub bindings: PathBuf,
     pub shader_replace: PathBuf,
-    /// Extra mods folder (`LARP_MODS_DIR`), searched before `mods` beside vodka.exe.
+    /// Extra mods folder (`LARP_MODS_DIR`), searched before `mods` beside shader_compiler.exe.
     pub mods_dir: PathBuf,
 }
 
@@ -173,6 +255,60 @@ impl LaunchOptions {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum XboxMode {
+    #[default]
+    Local,
+    Microsoft,
+}
+
+impl XboxMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Microsoft => "microsoft",
+        }
+    }
+}
+
+/// The local Xbox identity. Tokens are never stored here: the optional
+/// Microsoft session lives in the Windows Credential Manager.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Xbox {
+    pub mode: XboxMode,
+    /// Empty selects the default profile ("Player").
+    pub gamertag: String,
+    /// Empty derives the XUID from the gamertag in the runtime.
+    pub xuid: String,
+    /// Empty derives it from the XUID (or the gamertag).
+    pub profile_id: String,
+    /// The user's own Microsoft OAuth application id. Never a secret.
+    pub client_id: String,
+}
+
+impl Xbox {
+    /// Trims the values the runtime also trims, without changing their meaning.
+    pub fn normalized(mut self) -> Self {
+        self.gamertag = self.gamertag.trim().to_owned();
+        self.xuid = self.xuid.trim().to_owned();
+        self.profile_id = self.profile_id.trim().to_owned();
+        self.client_id = self.client_id.trim().to_owned();
+        self
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        crate::xbox::effective_profile(self)?;
+        let client_id = self.client_id.trim();
+        ensure!(
+            !client_id.chars().any(|c| c.is_control() || c.is_whitespace()),
+            "The Microsoft client ID cannot contain spaces or control characters"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Theme {
@@ -210,6 +346,7 @@ pub struct Config {
     pub(crate) linux: crate::platform::Options,
     pub paths: Paths,
     pub launch: LaunchOptions,
+    pub xbox: Xbox,
     pub theme: Theme,
     #[serde(default = "default_language")]
     pub language: String,
@@ -224,6 +361,7 @@ impl Default for Config {
             linux: Default::default(),
             paths: Paths::default(),
             launch: LaunchOptions::default(),
+            xbox: Xbox::default(),
             theme: Theme::default(),
             language: default_language(),
             remember_window_state: true,
@@ -262,15 +400,6 @@ impl Config {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = crate::platform::migrate_core(&mut config.paths, beside.as_deref());
-                // Older builds could store the title executable as the core.
-                // Repair it so every in-memory user gets the vodka.exe runtime.
-                #[cfg(windows)]
-                if let Ok(core) = resolve_core_exe(&config.paths.larp_exe)
-                    && core != config.paths.larp_exe
-                {
-                    config.paths.larp_exe = core;
-                    dirty = true;
-                }
                 let workers = config.launch.subrender_workers;
                 if workers != 0 && !(5..=8).contains(&workers) {
                     config.launch.subrender_workers = workers.clamp(5, 8);
@@ -305,20 +434,10 @@ impl Config {
         #[cfg(target_os = "linux")]
         let saved = &crate::platform::for_storage(self);
         #[cfg(windows)]
-        let saved = &self.with_resolved_core();
+        let saved = self;
         let mut bytes = serde_json::to_vec_pretty(saved)?;
         bytes.push(b'\n');
         settings::atomic_write(&base.join("launcher-config.json"), &bytes)
-    }
-
-    /// Store the runner, never the title executable, as `larp_exe`.
-    #[cfg(windows)]
-    fn with_resolved_core(&self) -> Self {
-        let mut config = self.clone();
-        if let Ok(core) = resolve_core_exe(&config.paths.larp_exe) {
-            config.paths.larp_exe = core;
-        }
-        config
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -406,6 +525,7 @@ impl Config {
             ),
             "Unknown theme"
         );
+        self.xbox.validate()?;
         for (key, value) in &self.theme.colors {
             let digits = value.strip_prefix('#').unwrap_or("");
             ensure!(
@@ -454,42 +574,10 @@ pub fn data_dir(path: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// The title executable is not the runner: every internal use of
-/// `paths.larp_exe` expects the `vodka.exe` runtime (shader preparation,
-/// nvprofile, build id, instance locks). A title selection resolves to the
-/// `vodka.exe` beside it, or the launcher's own copy, instead of being stored
-/// as the core.
-pub fn resolve_core_exe(path: &Path) -> Result<PathBuf> {
-    let launcher = env::current_exe().ok();
-    resolve_core_exe_from(path, launcher.as_deref().and_then(Path::parent))
-}
-
-fn resolve_core_exe_from(path: &Path, launcher_dir: Option<&Path>) -> Result<PathBuf> {
-    let is_title = path
-        .file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case(GAME_EXE));
-    if !is_title {
-        return Ok(path.to_owned());
-    }
-    let sibling = path.with_file_name("vodka.exe");
-    if sibling.is_file() {
-        return Ok(sibling);
-    }
-    // The launcher deploys its runtime DLLs from its own folder at Play, so
-    // vodka.exe may be installed beside the launcher instead of the title.
-    let beside_launcher = launcher_dir
-        .map(|dir| dir.join("vodka.exe"))
-        .filter(|candidate| candidate.is_file());
-    if let Some(core) = beside_launcher {
-        return Ok(core);
-    }
-    bail!(
-        "vodka.exe must be in the same folder as {GAME_EXE} or in the launcher's folder. Check the VODKA core in Settings → Folders."
-    );
-}
-
 /// A custom runner may have any name, including in the title directory.
 /// Check both the saved name and the file it points at before launching (#1456).
+/// The title executable is a valid core selection; only the launcher itself is
+/// rejected.
 pub fn validate_runner_target(path: &Path) -> Result<()> {
     let resolved = path.canonicalize().ok();
     check_runner_names(path, resolved.as_deref())
@@ -500,10 +588,6 @@ fn check_runner_names(path: &Path, resolved: Option<&Path>) -> Result<()> {
         "That is the launcher itself. Check the VODKA core in Settings → Folders.";
     for candidate in std::iter::once(path).chain(resolved) {
         if let Some(name) = candidate.file_name() {
-            ensure!(
-                !name.eq_ignore_ascii_case(GAME_EXE),
-                "Check the VODKA core in Settings → Folders."
-            );
             ensure!(
                 !name.eq_ignore_ascii_case("vodka-launcher.exe")
                     && !name.eq_ignore_ascii_case("larp-launcher.exe"),
@@ -528,17 +612,9 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
             );
         }
         "larpExe" => {
-            // Accept the title executable by using the vodka.exe beside it;
-            // a title without vodka.exe reports which file is missing.
-            let core = resolve_core_exe(path)?;
-            ensure!(
-                absolute(&core)?.is_file()
-                    && core
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-                "Check the VODKA core in Settings → Folders."
-            );
-            validate_runner_target(&core)?;
+            // The selection may be the title executable: it is valid when the
+            // runtime CLI can be resolved beside it or beside the launcher.
+            checked_runtime_exe(path)?;
         }
         "dataDir" => {
             data_dir(path)?;
@@ -576,6 +652,18 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
 
 #[cfg(any(windows,test))]
 pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
+    // An update installs shader_compiler.exe beside a saved legacy vodka.exe.
+    // Follow the current name so the launcher runs the new runtime.
+    if paths
+        .larp_exe
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case(LEGACY_RUNTIME_EXE))
+        && let Some(parent) = paths.larp_exe.parent()
+        && parent.join(RUNTIME_EXE).is_file()
+    {
+        paths.larp_exe = parent.join(RUNTIME_EXE);
+        return true;
+    }
     let is_legacy_name = paths
         .larp_exe
         .file_name()
@@ -583,21 +671,17 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
         .is_some_and(|n| n.eq_ignore_ascii_case("larp.exe"));
     if is_legacy_name
         && let Some(parent) = paths.larp_exe.parent()
+        && let Some(sibling) = runtime_exe_in(parent)
     {
-        let sibling = parent.join("vodka.exe");
-        if sibling.is_file() {
-            paths.larp_exe = sibling;
-            return true;
-        }
+        paths.larp_exe = sibling;
+        return true;
     }
     if (paths.larp_exe.as_os_str().is_empty() || !paths.larp_exe.is_file())
         && let Some(dir) = beside
+        && let Some(beside_runtime) = runtime_exe_in(dir)
     {
-        let beside_vodka = dir.join("vodka.exe");
-        if beside_vodka.is_file() {
-            paths.larp_exe = beside_vodka;
-            return true;
-        }
+        paths.larp_exe = beside_runtime;
+        return true;
     }
     false
 }
@@ -611,26 +695,43 @@ mod tests {
         let alias = Path::new("custom-runner.exe");
         let game = Path::new(GAME_EXE);
         let launcher = Path::new("VODKA-Launcher.exe");
-        assert!(check_runner_names(alias, Some(game)).is_err());
-        assert!(check_runner_names(game, Some(alias)).is_err());
+        // The title is a valid core selection; the launcher never is.
+        assert!(check_runner_names(alias, Some(game)).is_ok());
+        assert!(check_runner_names(game, Some(alias)).is_ok());
         assert!(check_runner_names(alias, Some(launcher)).is_err());
         assert!(check_runner_names(launcher, None).is_err());
-        assert!(check_runner_names(alias, Some(Path::new("vodka.exe"))).is_ok());
+        for runtime in ["shader_compiler.exe", "vodka.exe"] {
+            assert!(check_runner_names(alias, Some(Path::new(runtime))).is_ok());
+        }
     }
 
     #[test]
-    fn title_selection_resolves_to_the_vodka_runtime_beside_it() {
+    fn title_selection_resolves_to_the_runtime_beside_it() {
         let dir = tempfile::tempdir().unwrap();
         let title = dir.path().join(GAME_EXE);
-        let vodka = dir.path().join("vodka.exe");
         fs::write(&title, b"title").unwrap();
-        fs::write(&vodka, b"runner").unwrap();
-        assert_eq!(resolve_core_exe(&title).unwrap(), vodka);
-        validate_path("larpExe", &title).unwrap();
+        for runtime in ["shader_compiler.exe", "vodka.exe"] {
+            let exe = dir.path().join(runtime);
+            fs::write(&exe, b"runner").unwrap();
+            assert_eq!(runtime_exe_from(&title, None), Some(exe.clone()));
+            validate_path("larpExe", &title).unwrap();
+            fs::remove_file(&exe).unwrap();
+        }
     }
 
     #[test]
-    fn title_selection_falls_back_to_the_launchers_vodka() {
+    fn the_current_runtime_name_wins_over_the_legacy_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let title = dir.path().join(GAME_EXE);
+        fs::write(&title, b"title").unwrap();
+        fs::write(dir.path().join("vodka.exe"), b"legacy").unwrap();
+        let current = dir.path().join("shader_compiler.exe");
+        fs::write(&current, b"current").unwrap();
+        assert_eq!(runtime_exe_from(&title, None), Some(current));
+    }
+
+    #[test]
+    fn title_selection_falls_back_to_the_launchers_runtime() {
         let title_dir = tempfile::tempdir().unwrap();
         let launcher_dir = tempfile::tempdir().unwrap();
         let title = title_dir.path().join(GAME_EXE);
@@ -638,39 +739,49 @@ mod tests {
         fs::write(&title, b"title").unwrap();
         fs::write(&launcher_vodka, b"runner").unwrap();
         assert_eq!(
-            resolve_core_exe_from(&title, Some(launcher_dir.path())).unwrap(),
-            launcher_vodka
+            runtime_exe_from(&title, Some(launcher_dir.path())),
+            Some(launcher_vodka)
+        );
+        // The current name wins over the legacy one in the launcher folder.
+        let launcher_current = launcher_dir.path().join("shader_compiler.exe");
+        fs::write(&launcher_current, b"runner").unwrap();
+        assert_eq!(
+            runtime_exe_from(&title, Some(launcher_dir.path())),
+            Some(launcher_current)
         );
         // A runtime beside the title still wins over the launcher's copy.
         let sibling = title_dir.path().join("vodka.exe");
         fs::write(&sibling, b"sibling").unwrap();
         assert_eq!(
-            resolve_core_exe_from(&title, Some(launcher_dir.path())).unwrap(),
-            sibling
+            runtime_exe_from(&title, Some(launcher_dir.path())),
+            Some(sibling)
         );
     }
 
     #[test]
-    fn title_without_any_vodka_points_at_both_locations() {
+    fn title_without_any_runtime_points_at_both_locations() {
         let title_dir = tempfile::tempdir().unwrap();
         let launcher_dir = tempfile::tempdir().unwrap();
         let title = title_dir.path().join(GAME_EXE);
         fs::write(&title, b"title").unwrap();
-        let error = resolve_core_exe_from(&title, Some(launcher_dir.path()))
+        let error = checked_runtime_exe_from(&title, Some(launcher_dir.path()))
             .unwrap_err()
             .to_string();
-        assert!(error.contains("same folder"), "{error}");
-        assert!(error.contains("launcher's folder"), "{error}");
+        assert!(error.contains(GAME_EXE), "{error}");
+        assert!(error.contains("launcher folder"), "{error}");
+        assert!(error.contains("shader_compiler.exe"), "{error}");
     }
 
     #[test]
-    fn title_without_vodka_reports_the_missing_runtime() {
+    fn title_without_runtime_reports_the_missing_runtime() {
         let dir = tempfile::tempdir().unwrap();
         let title = dir.path().join(GAME_EXE);
         fs::write(&title, b"title").unwrap();
-        let error = validate_path("larpExe", &title).unwrap_err().to_string();
-        assert_eq!(error, resolve_core_exe(&title).unwrap_err().to_string());
-        assert!(error.contains("vodka.exe"), "{error}");
+        let error = checked_runtime_exe_from(&title, Some(dir.path()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("shader_compiler.exe"), "{error}");
+        assert!(error.contains("launcher folder"), "{error}");
     }
 
     #[test]
@@ -679,7 +790,7 @@ mod tests {
         for name in ["vodka-launcher.exe", "larp-launcher.exe"] {
             let launcher = dir.path().join(name);
             fs::write(&launcher, b"launcher").unwrap();
-            assert!(resolve_core_exe(&launcher).is_ok(), "{name} is not a title");
+            assert_eq!(runtime_exe_from(&launcher, None), Some(launcher.clone()));
             let error = validate_path("larpExe", &launcher).unwrap_err().to_string();
             assert!(error.contains("launcher itself"), "{name}: {error}");
         }
@@ -687,17 +798,18 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn saved_and_loaded_configs_keep_the_runner_instead_of_the_title() {
+    fn saved_and_loaded_configs_keep_the_title_selection() {
         let dir = tempfile::tempdir().unwrap();
         let title = dir.path().join(GAME_EXE);
-        let vodka = dir.path().join("vodka.exe");
+        let runtime = dir.path().join("shader_compiler.exe");
         fs::write(&title, b"title").unwrap();
-        fs::write(&vodka, b"runner").unwrap();
+        fs::write(&runtime, b"runner").unwrap();
         let mut config = Config::default();
         config.paths.larp_exe = title.clone();
         config.save(dir.path()).unwrap();
         let loaded = Config::load(dir.path()).unwrap();
-        assert_eq!(loaded.paths.larp_exe, vodka);
+        assert_eq!(loaded.paths.larp_exe, title);
+        assert_eq!(runtime_exe(&loaded.paths.larp_exe), Some(runtime));
     }
 
     #[test]
@@ -727,6 +839,68 @@ mod tests {
             assert!(saved["launch"].get("dsPreferNative").is_none());
             assert_eq!(serde_json::from_value::<Config>(saved).unwrap(), config);
         }
+    }
+
+    #[test]
+    fn xbox_settings_default_for_old_configs_and_round_trip() {
+        let config: Config = serde_json::from_str(r#"{"launch": {"console": "series-x"}}"#).unwrap();
+        assert_eq!(config.xbox, Xbox::default());
+        assert_eq!(config.xbox.mode, XboxMode::Local);
+
+        let mut config = Config::default();
+        config.xbox = Xbox {
+            mode: XboxMode::Microsoft,
+            gamertag: "SaveTester".into(),
+            xuid: "0x1234".into(),
+            profile_id: "local-a".into(),
+            client_id: "00000000-0000-0000-0000-000000000000".into(),
+        };
+        config.validate().unwrap();
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["xbox"]["mode"], "microsoft");
+        assert_eq!(saved["xbox"]["gamertag"], "SaveTester");
+        assert_eq!(saved["xbox"]["xuid"], "0x1234");
+        assert_eq!(saved["xbox"]["profileId"], "local-a");
+        assert_eq!(
+            saved["xbox"]["clientId"],
+            "00000000-0000-0000-0000-000000000000"
+        );
+        assert_eq!(serde_json::from_value::<Config>(saved).unwrap(), config);
+    }
+
+    #[test]
+    fn xbox_profiles_are_validated_like_the_runtime() {
+        let mut config = Config::default();
+        let longest = "A".repeat(15);
+        for (gamertag, xuid) in [
+            ("", ""),
+            ("Player", ""),
+            ("Player", "0x0009000000000001"),
+            ("Save Tester", "4660"),
+            (longest.as_str(), ""),
+        ] {
+            config.xbox.gamertag = gamertag.into();
+            config.xbox.xuid = xuid.into();
+            config.validate().unwrap();
+        }
+        let too_long = "A".repeat(16);
+        for (gamertag, xuid) in [
+            (too_long.as_str(), ""),
+            ("1Player", ""),
+            ("Play_er", ""),
+            ("Two  Spaces", ""),
+            ("Player", "0"),
+            ("Player", "0x0"),
+            ("Player", "nope"),
+        ] {
+            config.xbox.gamertag = gamertag.into();
+            config.xbox.xuid = xuid.into();
+            assert!(config.validate().is_err(), "{gamertag:?} {xuid:?}");
+        }
+        config.xbox.gamertag = "Player".into();
+        config.xbox.xuid.clear();
+        config.xbox.client_id = "has space".into();
+        assert!(config.validate().is_err());
     }
 
     #[test]
@@ -816,18 +990,41 @@ mod tests {
     }
 
     #[test]
-    fn migrates_legacy_larp_exe_to_vodka_exe() {
+    fn migrates_legacy_larp_exe_to_the_runtime_preferring_the_current_name() {
         let dir = tempfile::tempdir().unwrap();
         let legacy = dir.path().join("larp.exe");
         let vodka = dir.path().join("vodka.exe");
         fs::write(&legacy, b"old").unwrap();
-        fs::write(&vodka, b"new").unwrap();
+        fs::write(&vodka, b"legacy").unwrap();
         let mut paths = Paths {
-            larp_exe: legacy,
+            larp_exe: legacy.clone(),
             ..Paths::default()
         };
         assert!(migrate_core_exe(&mut paths, None));
         assert_eq!(paths.larp_exe, vodka);
+
+        let current = dir.path().join("shader_compiler.exe");
+        fs::write(&current, b"current").unwrap();
+        paths.larp_exe = legacy;
+        assert!(migrate_core_exe(&mut paths, None));
+        assert_eq!(paths.larp_exe, current);
+    }
+
+    #[test]
+    fn migrates_a_saved_legacy_runtime_to_the_current_name_when_both_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("vodka.exe");
+        let current = dir.path().join("shader_compiler.exe");
+        fs::write(&legacy, b"legacy").unwrap();
+        let mut paths = Paths {
+            larp_exe: legacy,
+            ..Paths::default()
+        };
+        assert!(!migrate_core_exe(&mut paths, None));
+        fs::write(&current, b"current").unwrap();
+        assert!(migrate_core_exe(&mut paths, None));
+        assert_eq!(paths.larp_exe, current);
+        assert!(!migrate_core_exe(&mut paths, None));
     }
 
     #[test]

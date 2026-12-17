@@ -151,22 +151,22 @@ fn check_dir(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn runner(config: &Config) -> Result<&Path> {
-    let exe = &config.paths.larp_exe;
-    let dir = exe.parent().context("Choose the VODKA core in Settings → Folders first.")?;
+fn runner(config: &Config) -> Result<PathBuf> {
+    let exe = crate::config::checked_runtime_exe(&config.paths.larp_exe)?;
+    let dir = exe
+        .parent()
+        .context("Choose the VODKA core in Settings → Folders first")?
+        .to_owned();
     ensure!(
-        check_dir(dir)?
+        check_dir(&dir)?
             && exe
                 .file_name()
                 .and_then(|s| s.to_str())
                 .is_some_and(safe_name)
-            && exe
-                .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
-            && metadata(exe)?.is_some_and(|m| m.is_file()),
+            && metadata(&exe)?.is_some_and(|m| m.is_file()),
         "Select an existing runner executable"
     );
-    crate::config::validate_runner_target(exe)?;
+    crate::config::validate_runner_target(&exe)?;
     Ok(dir)
 }
 
@@ -214,8 +214,10 @@ pub fn validate_extra_dir(config: &Config, path: &Path) -> Result<PathBuf> {
     ensure!(check_dir(path)?, "Choose an existing mods folder");
     let resolved = path.canonicalize()?;
     let paths = &config.paths;
-    let runner_dir = paths.larp_exe.parent().filter(|p| p.is_absolute());
-    let is_default = runner_dir.is_some_and(|dir| {
+    let runner_dir = crate::config::runtime_exe(&paths.larp_exe)
+        .and_then(|exe| exe.parent().map(Path::to_owned))
+        .filter(|p| p.is_absolute());
+    let is_default = runner_dir.as_deref().is_some_and(|dir| {
         let default = dir.join("mods");
         check_dir(&default).is_ok_and(|exists| exists)
             && default.canonicalize().is_ok_and(|p| p == resolved)
@@ -257,7 +259,7 @@ pub fn validate_extra_dir(config: &Config, path: &Path) -> Result<PathBuf> {
         "Choose a dedicated mods folder outside runtime, data and system folders"
     );
     ensure!(
-        (is_default || (!inside(&paths.game_dir) && !runner_dir.is_some_and(inside)))
+        (is_default || (!inside(&paths.game_dir) && !runner_dir.as_deref().is_some_and(inside)))
             && !paths.game_dir.canonicalize().is_ok_and(|p| p == resolved),
         "Choose a separate mods folder outside the runner and game directories"
     );
@@ -553,7 +555,7 @@ fn proxy(dir: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn vise_root(config: &Config) -> Result<Option<&Path>> {
+fn vise_root(config: &Config) -> Result<Option<PathBuf>> {
     let dir = runner(config)?;
     Ok(metadata(&dir.join("vise_core.dll"))?
         .filter(|m| m.is_file())
@@ -631,8 +633,8 @@ fn vise(config: &Config, warnings: &mut Vec<String>) -> Result<Option<Vise>> {
     let Some(dir) = vise_root(config)? else {
         return Ok(None);
     };
-    let settings = vise_config(dir)?;
-    let (enabled, can_toggle) = match proxy(dir) {
+    let settings = vise_config(&dir)?;
+    let (enabled, can_toggle) = match proxy(&dir) {
         Ok(path) => (path == dir.join(PROXY), true),
         Err(e) => {
             warnings.push(format!("VISE: {e:#}"));
@@ -650,7 +652,7 @@ fn vise(config: &Config, warnings: &mut Vec<String>) -> Result<Option<Vise>> {
         }
     };
     Ok(Some(Vise {
-        dir: dir.to_owned(),
+        dir,
         enabled,
         can_toggle,
         watch: settings.watch,
@@ -705,7 +707,7 @@ pub fn open_target(config: &Config, kind: &str) -> Result<PathBuf> {
         "default" => runner(config)?.join("mods"),
         "extra" => return extra_dir(config)?.context("No extra mods folder selected"),
         "plugins" | "scripts" => {
-            let settings = vise_config(vise_root(config)?.context("VISE is not installed")?)?;
+            let settings = vise_config(&vise_root(config)?.context("VISE is not installed")?)?;
             if kind == "plugins" {
                 settings.plugins
             } else {
@@ -813,7 +815,7 @@ pub fn set_enabled(config: &Config, path: &Path, enabled: bool) -> Result<PathBu
 
 pub fn set_vise_enabled(config: &Config, enabled: bool) -> Result<()> {
     let dir = vise_root(config)?.context("VISE is not installed")?;
-    let source = proxy(dir)?;
+    let source = proxy(&dir)?;
     let target = dir.join(if enabled { PROXY } else { PROXY_OFF });
     ensure!(
         (source == dir.join(PROXY)) != enabled,
@@ -823,7 +825,7 @@ pub fn set_vise_enabled(config: &Config, enabled: bool) -> Result<()> {
 }
 
 pub fn set_vise_item_enabled(config: &Config, kind: &str, name: &str, enabled: bool) -> Result<()> {
-    let settings = vise_config(vise_root(config)?.context("VISE is not installed")?)?;
+    let settings = vise_config(&vise_root(config)?.context("VISE is not installed")?)?;
     let (folder, ext) = match kind {
         "plugin" => (settings.plugins, "asi"),
         "script" => (settings.scripts, "luau"),
@@ -867,7 +869,7 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("runner");
             let mut config = Config::default();
-            config.paths.larp_exe = root.join("vodka.exe");
+            config.paths.larp_exe = root.join("shader_compiler.exe");
             config.paths.mods_dir = temp.path().join("user mods");
             config.paths.game_dir = temp.path().join("game");
             for dir in [&root, &config.paths.mods_dir, &config.paths.game_dir] {
@@ -894,13 +896,17 @@ mod tests {
     }
 
     #[test]
-    fn selecting_the_title_as_runner_cannot_create_its_mods_folder() -> Result<()> {
+    fn selecting_the_title_as_runner_uses_the_runtime_folder() -> Result<()> {
         let mut f = Fixture::new();
-        let game = &f.config.paths.game_dir;
+        let game = f.config.paths.game_dir.clone();
         f.config.paths.larp_exe = game.join(crate::config::GAME_EXE);
         fs::write(&f.config.paths.larp_exe, [])?;
-        assert!(open_target(&f.config, "default").is_err());
-        assert!(!game.join("mods").exists());
+        fs::write(game.join(crate::config::RUNTIME_EXE), [])?;
+        assert_eq!(open_target(&f.config, "default")?, game.join("mods"));
+        // A title without a runtime is not a runner.
+        fs::remove_file(game.join(crate::config::RUNTIME_EXE))?;
+        assert!(runner(&f.config).is_err());
+        // A custom runner name beside the title still resolves to itself.
         f.config.paths.larp_exe = game.join("portable.exe");
         fs::write(&f.config.paths.larp_exe, [])?;
         assert_eq!(open_target(&f.config, "default")?, game.join("mods"));

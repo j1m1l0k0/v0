@@ -30,7 +30,7 @@ Seven independent compatibility shims: one DLL per original imported module.
 One shared ABI contract: a dedicated crate defining the cross-DLL interfaces.
 Exact PE export compatibility: preserve the original export names, ordinals, calling conventions and applicable forwarding semantics expected by the target executable.
 
-The architecture must preserve existing vodka.exe launcher functionality and must not introduce regressions into existing workspace applications.
+The architecture must preserve existing shader_compiler.exe launcher functionality and must not introduce regressions into existing workspace applications.
 
 This is a binary compatibility engineering task, not an opportunity to redesign or rewrite unrelated subsystems.
 
@@ -110,7 +110,7 @@ All subsequent calls must reuse the same runtime instance.
 
 2.4. Standalone Launch Compatibility
 
-The DLL architecture must work when the executable is launched without vodka.exe.
+The DLL architecture must work when the executable is launched without shader_compiler.exe.
 
 Configuration discovery must support:
 

@@ -4,7 +4,7 @@ mod redact;
 mod tests;
 
 use crate::{
-    Config, Launcher, Reply, hardware,
+    Config, Launcher, Reply, config, hardware,
     process::{self, Kind, Line, crash::Crash},
     runtimes, settings, updater,
 };
@@ -200,9 +200,13 @@ fn report(
     hw: &hardware::Hardware,
 ) -> String {
     let scrub = Redactor::new(&config.paths, base);
-    let exe = &config.paths.larp_exe;
-    let root = process::runtime_dir(exe).ok();
-    let build = root.as_ref().and_then(|_| updater::installed_build_id(exe));
+    let core = &config.paths.larp_exe;
+    let root = process::runtime_dir(core).ok();
+    // The release stamp belongs to the runtime CLI, never the title.
+    let build = root
+        .as_ref()
+        .and_then(|_| config::runtime_exe(core))
+        .and_then(|exe| updater::installed_build_id(&exe));
     let launcher_build = env!("VODKA_BUILD_ID");
     let version = updater::CURRENT_VERSION;
     let runtime = runtime_version(build.as_deref(), launcher_build, version);

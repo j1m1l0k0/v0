@@ -70,6 +70,10 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_CACHE_DIR",
     "LARP_SHADER_REPLACE",
     "LARP_DATA_DIR",
+    "LARP_XBOX_AUTH_MODE",
+    "LARP_XBOX_GAMERTAG",
+    "LARP_XBOX_XUID",
+    "LARP_XBOX_PROFILE_ID",
     "LARP_DLSS_PATH",
     "LARP_FSR_PATH",
     "LARP_XESS_PATH",
@@ -138,11 +142,11 @@ pub(crate) fn dry_check(mut config: Config) -> Result<String> {
     config.validate()?;
     let ctx = LaunchContext::new(&mut config, Kind::Play)?;
     configure_for_vendor(&mut config, Kind::Play, crate::hardware::detect().vendor_id)?;
-    let root = config.paths.larp_exe.parent().unwrap();
+    let root = runtime_dir(&config.paths.larp_exe)?;
     let child = build(
         &ctx,
         &config,
-        root,
+        &root,
         Kind::Play,
         ctx.inherited("LARP_WARP"),
         false,
@@ -159,11 +163,24 @@ pub(super) fn build(
     write: bool,
 ) -> Result<Command> {
     let paths = &config.paths;
-    config::validate_runner_target(&paths.larp_exe)?;
-    if let Some(reason) = crate::cpu::incompatibility(&paths.larp_exe) {
+    // The saved core may be the title executable. Play starts the title
+    // itself; every other action executes the runtime CLI that resolves for
+    // the selection, never the title with CLI arguments.
+    let runtime = config::runtime_exe(&paths.larp_exe);
+    let program = match kind {
+        Kind::Play => paths.larp_exe.as_path(),
+        _ => runtime.as_deref().with_context(|| {
+            format!(
+                "{} was not found beside the title or in the launcher folder. Check the VODKA core in Settings → Folders.",
+                config::RUNTIME_EXE
+            )
+        })?,
+    };
+    config::validate_runner_target(program)?;
+    if let Some(reason) = crate::cpu::incompatibility(program) {
         anyhow::bail!(reason);
     }
-    let mut child = ctx.child(config, root, kind);
+    let mut child = ctx.child(config, root, kind, program);
     child
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -197,7 +214,7 @@ pub(super) fn build(
         );
         #[cfg(windows)]
         anyhow::bail!(
-            "Missing 'shader-replace' folder next to vodka.exe ({}). Extract the full vodka-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
+            "Missing 'shader-replace' folder next to shader_compiler.exe ({}). Extract the full vodka-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
             root.join("shader-replace").display()
         );
     };
@@ -477,6 +494,13 @@ pub(super) fn build(
     if kind == Kind::Shaders {
         return Ok(child);
     }
+    // The Xbox identity is configuration, never a token: the optional online
+    // session stays in the launcher's credential store.
+    child
+        .env("LARP_XBOX_AUTH_MODE", config.xbox.mode.as_str())
+        .env("LARP_XBOX_GAMERTAG", config.xbox.gamertag.trim())
+        .env("LARP_XBOX_XUID", config.xbox.xuid.trim())
+        .env("LARP_XBOX_PROFILE_ID", config.xbox.profile_id.trim());
     if kind == Kind::Play && !crate::platform::WRAPPED {
         // Play starts the title directly on Windows. The console model and
         // the memory budgets go through the environment vodka_core reads

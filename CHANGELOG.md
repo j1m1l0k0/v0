@@ -17,12 +17,14 @@
 ### Build & toolchain
 - **Windows GNU (`x86_64-pc-windows-gnu`) parity:** Add `agility.def` import-library generation in `apps/larp/build.rs` and MinGW compiler flag compatibility in `crates/larp-opus/build.rs` so full `--release --locked` Fat-LTO builds succeed on WinLibs MinGW-w64 UCRT as well as MSVC.
 
-## 0.7.75 - DLL runtime split, game-level data/cache, VFS integrity
+## 0.7.75 - DLL runtime split, direct title start, VFS storage, `shader_compiler.exe`
 
-**Upgrading from v0.7.5?** Keep your existing shader cache. The on-disk cache formats are unchanged: existing `.cache` files are imported into the pack without being modified or deleted.
+**Upgrading from v0.7.5?** Keep your existing shader cache. The on-disk cache formats are unchanged: existing `.cache` files and loose pipeline files are imported into the pack without being modified or deleted.
 
 ### Runtime split into DLLs
-- **`vodka_core.dll` plus nine shims** (`d3d12_xs`, `xg_xs`, `xapu`, `AcpHal`, `chad`, `xmem`, `GameInput`, `XCRDAPI`, `xgameruntime`): the title can now be started directly, without going through `vodka.exe`. `vodka.exe` remains the CLI and the launcher's runner (`inspect`, `prepare-shaders`, `config`, `run`).
+- **`vodka_core.dll` plus nine shims** (`d3d12_xs`, `xg_xs`, `xapu`, `AcpHal`, `chad`, `xmem`, `GameInput`, `XCRDAPI`, `xgameruntime`): the title can now be started directly, without going through the runtime CLI. The command-line runtime is now **`shader_compiler.exe`** (formerly `vodka.exe`, which existing installs may still carry) and keeps `inspect`, `prepare-shaders`, `config` and `run` (Linux/Proton).
+- **Play starts `game_scarlett_master.exe` directly:** the launcher no longer runs the CLI to start the game; the console model and memory budgets travel as `LARP_*` variables overlaid on `vodka.ini` in memory (never rewritten). The NVIDIA driver-profile action left the launcher, so the CLI is used only to prepare shaders.
+- **Account section and Xbox identity:** one local profile selected by the launcher (`LARP_XBOX_GAMERTAG`, `LARP_XBOX_XUID`, `LARP_XBOX_PROFILE_ID`), a session state machine, input devices associated with the user, and saves scoped by the active XUID. Optional Microsoft sign-in uses the device-code/PKCE flow with tokens kept in the Windows Credential Manager - never in the environment, logs or frontend.
 - **Game-level data and cache:** `data` and `cache` are anchored at the game executable's folder, created on demand with a fallback when read-only; `LARP_DATA_DIR`/`LARP_CACHE_DIR` and `vodka.ini` keep precedence.
 - **Launcher runtime deployment:** the launcher installs, syncs and repairs the runtime DLLs from release packages on Play and in PC Setup, and the updater accepts them in the release allowlist.
 

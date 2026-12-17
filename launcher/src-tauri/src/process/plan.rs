@@ -22,9 +22,8 @@ pub(super) fn append_action_args(
             crate::platform::prepare(child, config, translate);
             child.args(prepare_args(&config.launch.prepare_mode));
         }
-        Kind::Profile => {
-            child.arg("nvprofile");
-        }
+        // Driver profiles are no longer run from the launcher.
+        Kind::Profile => {}
     }
 }
 
@@ -41,14 +40,10 @@ pub(super) fn unsupported_preparation(lower: &str) -> bool {
 // change this launch, preserving the saved choices for that PC.
 pub(super) fn configure_for_vendor(
     config: &mut Config,
-    kind: Kind,
+    _kind: Kind,
     vendor_id: Option<u32>,
 ) -> Result<bool> {
     let nvidia = vendor_id == Some(0x10de);
-    ensure!(
-        kind != Kind::Profile || nvidia,
-        "NVIDIA profile requires an NVIDIA GPU."
-    );
     if !nvidia {
         config.launch.disable_mfg_unlocker();
         config.launch.dlss_int8 = "off".into();

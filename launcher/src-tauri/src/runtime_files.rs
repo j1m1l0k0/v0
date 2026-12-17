@@ -1,5 +1,5 @@
 //! The split runtime's DLLs (`docs/hack_dlls.md`): the core and the console
-//! shims a release ships beside `vodka.exe`, and the copies the title loads
+//! shims a release ships beside `shader_compiler.exe`, and the copies the title loads
 //! from its own folder when it starts without VODKA.
 //!
 //! The names are the crates' library outputs, so they are the `[lib]` names

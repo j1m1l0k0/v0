@@ -1,10 +1,17 @@
-//! XUser: one offline local user, signed in, never a guest, with every
-//! privilege. Served as the user provider's objects from `QueryApiImpl`;
-//! adding a user completes through `xasync` like any other async call. No
-//! input device is associated with the user (there are none, `gameinput`).
+//! XUser: one local user, signed in, never a guest, with every privilege.
+//! Served as the user provider's objects from `QueryApiImpl`; adding a user
+//! completes through `xasync` like any other async call.
+//!
+//! The identity comes from [`profile`] (a local profile selected by the
+//! launcher), the reported state from [`session`], and input devices are
+//! associated with the user as the GDK documents ([`devices`]).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
+
+pub mod profile;
+mod devices;
+mod session;
 
 use super::xasync::{self, AsyncBlock, ProviderData};
 use super::xgameruntime::{
@@ -54,9 +61,10 @@ pub const DEVICE_IID: Guid = Guid::new(
 /// The documented "no such user" error.
 pub const USER_NOT_FOUND: HRESULT = 0x8924_5104_u32 as i32;
 
-pub const XUID: u64 = 0x0009_0000_0000_0001;
-pub const LOCAL_ID: u64 = 1;
-const GAMERTAG: &str = "Player";
+/// The XUID of the active profile: the identity user handles and saves carry.
+pub fn active_xuid() -> u64 {
+    profile::active_xuid()
+}
 
 /// The only user; a handle is its address, duplicating and closing are free.
 pub struct User;
@@ -130,6 +138,8 @@ extern "system" fn add_async(_: This, options: u32, block: *mut AsyncBlock) -> H
         ui = options & 0x4 != 0,
         "XUserAddAsync: the offline local user"
     );
+    // Adding a user makes it the process's signed-in identity again.
+    session::sign_in_local();
     xasync::XAsyncBegin(
         block,
         std::ptr::null_mut(),
@@ -148,24 +158,24 @@ extern "system" fn add_result(_: This, block: *mut AsyncBlock, out: *mut Handle)
     )
 }
 extern "system" fn get_local_id(_: This, _: Handle, out: *mut u64) -> HRESULT {
-    put(out, LOCAL_ID)
+    put(out, profile::active().local_id)
 }
 extern "system" fn find_by_local_id(_: This, id: u64, out: *mut Handle) -> HRESULT {
-    found(id == LOCAL_ID, out)
+    found(id == profile::active().local_id, out)
 }
 extern "system" fn get_id(_: This, _: Handle, out: *mut u64) -> HRESULT {
-    put(out, XUID)
+    put(out, active_xuid())
 }
 extern "system" fn find_by_id(_: This, id: u64, out: *mut Handle) -> HRESULT {
-    found(id == XUID, out)
+    found(id == active_xuid(), out)
 }
 extern "system" fn get_is_guest(_: This, _: Handle, out: *mut bool) -> HRESULT {
     put(out, false)
 }
-/// 0: signed in.
+/// The documented `XUserState` of the session.
 extern "system" fn get_state(_: This, _: Handle, out: *mut u32) -> HRESULT {
     called("get_state");
-    put(out, 0)
+    put(out, session::current().xuser_state())
 }
 /// The user's gamertag as the component asked for (`XUserGamertagComponent`):
 /// it has no suffix, so the modern suffix is empty and every other component
@@ -181,7 +191,7 @@ extern "system" fn get_gamertag(
     const MODERN_SUFFIX: u32 = 2;
     let text = match component {
         MODERN_SUFFIX => "",
-        _ => GAMERTAG,
+        _ => profile::active().gamertag.as_str(),
     };
     put_string(text, size, buffer, used)
 }
@@ -275,18 +285,12 @@ extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
     true
 }
 
-/// No input device belongs to a user.
+/// The one user owns every input device (see [`devices`]).
 extern "system" fn find_for_device(_: This, device: *const c_void, out: *mut Handle) -> HRESULT {
-    // The account selector may look the user up by its input device: log
-    // both so a "no account" decision can be traced to this call.
-    let result = USER_NOT_FOUND;
-    tracing::debug!(
-        device = format_args!("{device:p}"),
-        hr = format_args!("{result:#010x}"),
-        "XUserFindForDevice: no device is associated with the local user"
-    );
-    let _ = out;
-    result
+    if devices::associated(device) {
+        return put(out, user());
+    }
+    USER_NOT_FOUND
 }
 
 // Unset slots (no title seen calls them): maximum users, gamer pictures,

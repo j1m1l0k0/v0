@@ -2154,7 +2154,7 @@ fn create_host_d3d12_device(adapter: &IDXGIAdapter1) -> windows::core::Result<ID
 
     static DEVICE_FACTORY: OnceLock<Option<ID3D12DeviceFactory>> = OnceLock::new();
 
-    // When the main executable itself exports `D3D12SDKVersion` (`vodka.exe`),
+    // When the main executable itself exports `D3D12SDKVersion` (`shader_compiler.exe`),
     // Windows's `d3d12.dll` already routes `D3D12CreateDevice` to `.\D3D12\`.
     // In standalone shim mode (`game_scarlett_master.exe`), bootstrap Agility
     // SDK 620 programmatically via `ID3D12SDKConfiguration1::CreateDeviceFactory`

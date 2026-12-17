@@ -43,8 +43,10 @@ pub fn initial(base: &Path) -> Config {
         .filter(|dir| !dir.as_os_str().is_empty())
         .flat_map(|dir| {
             [
-                dir.join("vodka.exe"),
-                dir.join("bin").join("vodka.exe"),
+                dir.join(crate::config::RUNTIME_EXE),
+                dir.join("bin").join(crate::config::RUNTIME_EXE),
+                dir.join(crate::config::LEGACY_RUNTIME_EXE),
+                dir.join("bin").join(crate::config::LEGACY_RUNTIME_EXE),
                 dir.join("larp.exe"),
                 dir.join("bin").join("larp.exe"),
             ]

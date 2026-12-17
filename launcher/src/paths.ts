@@ -177,8 +177,8 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
       await saveConfig(label, { key, value, gameFile })
       if (key === 'gameDir') invalidateBindings()
       else {
-        // The backend resolves the core (a title selection becomes vodka.exe),
-        // so show the stored path instead of the picked one without a restart.
+        // The backend keeps the selected core (a title is valid), so re-read
+        // what was stored instead of assuming the picked path was rewritten.
         const fresh = await invoke<Bootstrap>('bootstrap').catch(() => null)
         if (fresh && revision === state.updateRevision) {
           state.config.paths.larpExe = fresh.config.paths.larpExe

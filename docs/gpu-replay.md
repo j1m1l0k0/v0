@@ -14,7 +14,7 @@ cargo test --locked -p larp-gpu --features replay --lib sharpen::replay
 python -B -m unittest discover -s scripts/tests -p test_replay_stats.py
 ```
 
-Use a private scratch directory with free space for two uncompressed images, about 32 MiB together at 1080p. Keep captures, generated shaders and local paths out of source control and issue attachments. Use an isolated test data directory and cache for live captures. Confirm them with `vodka.exe config` before launching. Run the feature build from its own staging directory with the same adapter and settings as the workload of interest.
+Use a private scratch directory with free space for two uncompressed images, about 32 MiB together at 1080p. Keep captures, generated shaders and local paths out of source control and issue attachments. Use an isolated test data directory and cache for live captures. Confirm them with `shader_compiler.exe config` before launching. Run the feature build from its own staging directory with the same adapter and settings as the workload of interest.
 
 ```powershell
 $work = Join-Path $env:TEMP 'vodka-replay'

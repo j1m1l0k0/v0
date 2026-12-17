@@ -19,6 +19,7 @@ mod settings;
 mod shortcut;
 mod updater;
 mod window_state;
+mod xbox;
 
 #[cfg(test)]
 mod tests_contract;
@@ -43,6 +44,7 @@ struct Launcher {
     settings_io: Arc<Mutex<bool>>,
     session: Arc<Mutex<quick_play::Session>>,
     runner: process::Runner,
+    xbox: xbox::Service,
 }
 
 impl Launcher {
@@ -54,6 +56,7 @@ impl Launcher {
             settings_io: Arc::default(),
             session: Arc::default(),
             runner: process::Runner::default(),
+            xbox: xbox::Service::default(),
         }
     }
 }
@@ -260,7 +263,7 @@ fn updater_success_rejects_late_operations_and_cannot_be_thawed_by_a_retry() {
     let change = change_mod(&state, || -> Result<()> { panic!("changed mods") });
     assert_eq!(change.unwrap_err(), frozen);
     assert_eq!(guarded_pc_checks(&state, || ()).unwrap_err(), frozen);
-    let install = runtime_operation(&state, &state.base.join("vodka.exe"), |_| panic!("installed"));
+    let install = runtime_operation(&state, &state.base.join("shader_compiler.exe"), |_| panic!("installed"));
     assert_eq!(install.err().unwrap().to_string(), frozen);
     assert!(*state.settings_io.try_lock().unwrap());
     assert!(state.operations.try_lock().is_ok());
@@ -270,7 +273,7 @@ fn updater_success_rejects_late_operations_and_cannot_be_thawed_by_a_retry() {
 fn updater_runtime_install_keeps_operations_exclusive_and_settings_available() {
     let temp = tempfile::tempdir().unwrap();
     let state = Launcher::new(temp.path().to_owned());
-    let exe = state.base.join("vodka.exe");
+    let exe = state.base.join("shader_compiler.exe");
     fs::write(&exe, b"fixture").unwrap();
     runtime_operation(&state, &exe, |_| {
         assert!(!*state.settings_io.try_lock().unwrap());
@@ -299,6 +302,93 @@ fn save_config(
     reply(platform::ready(&state.base).and_then(|_| config.save(&state.base)))?;
     memory.set_enabled(config.remember_window_state);
     Ok(())
+}
+
+fn current_xbox(state: &Launcher) -> std::result::Result<config::Xbox, xbox::XboxStatus> {
+    Config::load(&state.base)
+        .map(|config| config.xbox)
+        .map_err(|error| xbox::XboxStatus::failed(format!("{error:#}")))
+}
+
+#[tauri::command]
+fn xbox_status(state: State<'_, Launcher>) -> xbox::XboxStatus {
+    match current_xbox(&state) {
+        Ok(xbox) => state.xbox.status(&xbox),
+        Err(status) => status,
+    }
+}
+
+#[tauri::command]
+fn xbox_save_profile(state: State<'_, Launcher>, profile: config::Xbox) -> xbox::XboxStatus {
+    let profile = profile.normalized();
+    if let Err(error) = profile.validate() {
+        return state.xbox.failure(&profile, format!("{error:#}"));
+    }
+    let _lock = match settings_write(&state.settings_io) {
+        Ok(lock) => lock,
+        Err(error) => return state.xbox.failure(&profile, error),
+    };
+    let saved = Config::load(&state.base).and_then(|mut config| {
+        config.xbox = profile.clone();
+        config.save(&state.base)
+    });
+    match saved {
+        Ok(()) => state.xbox.status(&profile),
+        Err(error) => state.xbox.failure(&profile, format!("{error:#}")),
+    }
+}
+
+#[tauri::command]
+fn xbox_delete_profile(state: State<'_, Launcher>, profile_id: String) -> xbox::XboxStatus {
+    let _lock = match settings_write(&state.settings_io) {
+        Ok(lock) => lock,
+        Err(error) => return xbox::XboxStatus::failed(error),
+    };
+    let result = (|| -> Result<xbox::XboxStatus> {
+        let profile_id = profile_id.trim();
+        ensure!(!profile_id.is_empty(), "Choose a profile to delete");
+        let mut config = Config::load(&state.base)?;
+        state.xbox.delete_credentials(&config.xbox.client_id, profile_id)?;
+        let active = config.xbox.profile_id.trim() == profile_id
+            || (config.xbox.profile_id.trim().is_empty()
+                && xbox::EffectiveProfile::from_config(&config.xbox)
+                    .is_ok_and(|profile| profile.profile_id == profile_id));
+        if active {
+            config.xbox.gamertag.clear();
+            config.xbox.xuid.clear();
+            config.xbox.profile_id.clear();
+            config.save(&state.base)?;
+        }
+        Ok(state.xbox.status(&config.xbox))
+    })();
+    result.unwrap_or_else(|error| xbox::XboxStatus::failed(format!("{error:#}")))
+}
+
+#[tauri::command]
+async fn xbox_sign_in(app: AppHandle) -> xbox::XboxStatus {
+    let state = app.state::<Launcher>().inner().clone();
+    async_runtime::spawn_blocking(move || match current_xbox(&state) {
+        Ok(xbox) => state.xbox.sign_in(&xbox),
+        Err(status) => status,
+    })
+    .await
+    .unwrap_or_else(|error| xbox::XboxStatus::failed(error.to_string()))
+}
+
+#[tauri::command]
+fn xbox_cancel_sign_in(state: State<'_, Launcher>) -> xbox::XboxStatus {
+    match current_xbox(&state) {
+        Ok(xbox) => state.xbox.cancel_sign_in(&xbox),
+        Err(status) => status,
+    }
+}
+
+#[tauri::command]
+fn xbox_sign_out(state: State<'_, Launcher>) -> xbox::XboxStatus {
+    match current_xbox(&state) {
+        Ok(xbox) => state.xbox.sign_out(&xbox),
+        Err(status) => status,
+    }
 }
 
 #[tauri::command]
@@ -518,14 +608,14 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
 ];
 
-/// The folder `vodka.exe` runs from (its runtimes, the MFG ini), or the
-/// launcher's own folder when vodka.exe is not chosen yet.
+/// The folder the runtime executable runs from (its runtimes, the MFG ini),
+/// or the launcher's own folder when the runtime is not chosen yet.
 fn runtime_root(state: &Launcher, config: &Config) -> PathBuf {
     process::runtime_dir(&config.paths.larp_exe).unwrap_or_else(|_| state.base.clone())
 }
 
-// The NVIDIA check runs the nvprofile command, which can save driver settings.
-// This automatic startup task must not reserve Play's operation lock.
+// Automatic hardware and file checks run at startup. They must not reserve
+// Play's operation lock.
 fn guarded_pc_checks<T>(state: &Launcher, check: impl FnOnce() -> T) -> Reply<T> {
     let _checks = state.pc_checks.lock().unwrap();
     drop(settings_write(&state.settings_io)?);
@@ -714,6 +804,12 @@ fn main() {
             check_path,
             first_run::inspect_game_dir,
             save_config,
+            xbox_status,
+            xbox_save_profile,
+            xbox_delete_profile,
+            xbox_sign_in,
+            xbox_cancel_sign_in,
+            xbox_sign_out,
             shortcut::create_desktop_shortcut,
             shortcut::remove_desktop_shortcut,
             load_settings,

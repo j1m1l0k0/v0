@@ -20,7 +20,7 @@ SHADERS = (
     "shader-replace/0123456789abcdef.pixel.interface",
 )
 FILES = (
-    "LICENSE", "CHANGELOG.md", "README.md", "vodka.exe",
+    "LICENSE", "CHANGELOG.md", "README.md", "shader_compiler.exe",
     "vodka_core.dll", "d3d12_xs.dll", "xg_xs.dll", "xapu.dll", "AcpHal.dll",
     "chad.dll", "xmem.dll", "GameInput.dll", "XCRDAPI.dll", "xgameruntime.dll",
     "licenses/D3D12MA-LICENSE.txt", "licenses/D3D12MA-NOTICES.txt",
@@ -64,7 +64,7 @@ class PackageTests(unittest.TestCase):
         commit = "a" * 40
         build = commit[:12] + "-20260101000000"
         marker = f"VODKA-BUILD-ID:{build};".encode()
-        (self.portable / "vodka.exe").write_bytes(marker)
+        (self.portable / "shader_compiler.exe").write_bytes(marker)
         header = b"\x7fELF\x02\x01\x01".ljust(16, b"\0") + b"\x03\x00\x3e\x00"
         source = f"VODKA-SOURCE:{commit}:1.2.3;".encode()
         path.write_bytes(header.ljust(64, b"\0") + marker + b"\r\n\0" + source)
@@ -100,7 +100,7 @@ class PackageTests(unittest.TestCase):
         path.write_bytes(blob)
         self.package(args=[*args[:-1], "0" * 64], success=False)
         self.package("--commit", "a" * 12 + "b" * 28, success=False)
-        (self.portable / "vodka.exe").write_bytes(b"stale")
+        (self.portable / "shader_compiler.exe").write_bytes(b"stale")
         self.package(success=False)
         path.unlink()
         self.package(success=False)
@@ -171,7 +171,7 @@ class PackageTests(unittest.TestCase):
 
     def test_incomplete_input_preserves_previous_release(self):
         self.output.write_bytes(b"previous")
-        for path in (self.portable / SHADERS[1], self.portable / "vodka.exe", self.portable / "vodka_core.dll", self.launcher):
+        for path in (self.portable / SHADERS[1], self.portable / "shader_compiler.exe", self.portable / "vodka_core.dll", self.launcher):
             with self.subTest(path=path):
                 data = path.read_bytes()
                 path.unlink()

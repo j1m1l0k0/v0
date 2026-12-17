@@ -313,11 +313,3 @@ test('a cache error that arrives before the launch click stays visible and the n
   }
 })
 
-test('Apply NV Profile needs only the executable even after a rejected cache edit', async () => {
-  const s = fixture()
-  s.press('bad')
-  s.checks[0].reject('invalid path')
-  await tick()
-  await s.launchProcess('profile')
-  assert.equal(s.started.length, 1)
-})

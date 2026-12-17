@@ -11,6 +11,7 @@ import type { LaunchOptions, SettingsTab } from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
 import { persistBindings } from './keybinds'
+import { autoLoadXboxStatus } from './settings/account'
 import { renderSection } from './settings/rows'
 import { settingsSections } from './settings/sections'
 import { filterRow, highlighted, searchTerms } from './settings/search'
@@ -167,7 +168,7 @@ export function syncSettingsCounts(): void {
 function decorateRow(row: HTMLElement, key: string): void {
   const label = row.querySelector<HTMLElement>('.setting-label')!
   const cell = row.querySelector<HTMLElement>('.setting-control-cell')
-  if (!cell || ['palette', 'version', 'desktopShortcut', 'importSaves', 'driverProfile'].includes(key)) return
+  if (!cell || ['palette', 'version', 'desktopShortcut', 'importSaves', 'xboxMode', 'xboxGamertag', 'xboxXuid', 'xboxClientId'].includes(key)) return
   const existing = cell.querySelector<HTMLButtonElement>('.revert-btn')
   if (existing) {
     // A disabled dependency can still have an explicit preference to clear.
@@ -241,6 +242,7 @@ function drawSettingsTabContent(): void {
   }
   syncSettingsCounts()
   updateSyncPill()
+  if (state.settingsTab === 'game') autoLoadXboxStatus()
   if (host.querySelector('[data-process], [data-runtime], [data-action="install-dlss-fg"]')) views.updateChrome()
 }
 

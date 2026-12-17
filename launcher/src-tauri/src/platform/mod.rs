@@ -39,7 +39,6 @@ pub(crate) fn runtime_allowed(id: &str) -> bool {
 pub(crate) struct Capabilities {
     update_mode: &'static str,
     archive: &'static str,
-    profile: bool,
     agility: bool,
     shortcut: bool,
     required_checks: Vec<&'static str>,
@@ -59,15 +58,15 @@ pub(crate) struct Capabilities {
     messages: Vec<(&'static str, String)>,
 }
 pub(crate) fn capabilities(base: &Path, c: &Config) -> Capabilities {
-    let root = c.paths.larp_exe.parent().map(Path::to_owned);
+    let root = crate::config::runtime_exe(&c.paths.larp_exe)
+        .and_then(|exe| exe.parent().map(Path::to_owned));
     let facts = Capabilities {
         update_mode: "automatic",
         archive: "vodka-win64.zip",
-        profile: true,
         agility: true,
         shortcut: true,
         required_checks: vec!["cpu", "gamefiles", "shaders"],
-        actions: vec!["play", "shaders", "profile", "update"],
+        actions: vec!["play", "shaders", "update"],
         runtime_dir: root.clone(),
         core: c.paths.larp_exe.clone(),
         shader_dir: root.and_then(|r| crate::pcsetup::resolve_shader_replace_dir(c, &r)),

@@ -1,5 +1,5 @@
 //! Shared title-execution hooks, discrete-GPU translation detours, and
-//! allocator pressure integration used by both `vodka.exe` (`apps/larp`) and
+//! allocator pressure integration used by both `shader_compiler.exe` (`apps/larp`) and
 //! `vodka_core.dll` (`crates/vodka-core`).
 
 pub mod copyback;

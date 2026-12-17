@@ -41,7 +41,6 @@ function actionbar(): string {
 function statusText(): string {
   if (state.stopping) return t('Stopping…')
   if (state.process?.active) {
-    if (state.process.kind === 'profile') return t('NV Profile…')
     if (state.process.kind === 'shaders') return ''
     const start = state.telemetry.startedAt
     return t('Running · {0}', start ? formatDuration(Date.now() - start) : '00:00')

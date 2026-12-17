@@ -16,7 +16,7 @@ export function settingsSections(definitions: Iterable<Definition>, overrides: r
     keybinds: [...Object.keys(bindingDefaults), ...keybindGroups.flatMap(group => group.actions.map(action => action.key))],
     controller: dualsenseFields,
     game: ['language', 'uiScale', 'theme', 'palette', 'version', 'rememberWindowState', 'desktopShortcut', ...overrides.map(id => 'runner-' + id), ...gameTabLaunchFields],
-    folders: [...gameTabPathKeys, 'importSaves', 'driverProfile'],
+    folders: [...gameTabPathKeys, 'importSaves'],
     advanced: [...advancedEngineFields, ...advancedOverrideFields, 'shaderReplace'],
     experimental: [...definitions].filter(def => def.advanced).map(def => def.key),
   }

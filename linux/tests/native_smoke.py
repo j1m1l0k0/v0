@@ -83,7 +83,7 @@ def smoke(args, base):
             shutil.copyfile(ROOT / name, path)
         else:
             path.write_bytes(b"fixture")
-    (stage / "vodka.exe").write_bytes(f"VODKA-BUILD-ID:{args.build_id};".encode())
+    (stage / "shader_compiler.exe").write_bytes(f"VODKA-BUILD-ID:{args.build_id};".encode())
     (stage / "shader-replace").mkdir()
     (stage / "shader-replace/1234567890abcdef.pixel.dxil").write_bytes(b"fixture")
     output = base / "vodka-linux-x86_64.tar.gz"
@@ -116,7 +116,7 @@ def smoke(args, base):
     (tools / "proton").write_text("#!/bin/sh\nexit 99\n")
     (tools / "umu-run").write_text("""#!/bin/bash
 set -eu
-[[ $1 == *'\\vodka.exe' && $2 == run && $3 == *'\\fixture.exe' && $4 == --execute ]]
+[[ $1 == *'\\shader_compiler.exe' && $2 == run && $3 == *'\\fixture.exe' && $4 == --execute ]]
 [[ $LARP_LOG_FILE == *'\\vodka\\last-run.log' ]]
 touch "$HOME/ready"
 for _ in {1..200}; do

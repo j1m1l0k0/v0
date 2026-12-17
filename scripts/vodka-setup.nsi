@@ -3,7 +3,7 @@
 ;   /DVERSION=x.y.z /DPAYLOAD=<staged-vodka-win64-dir> /DICON=<icon.ico> /DOUTFILE=<VODKA-Setup.exe>
 ;
 ; Installs into %LOCALAPPDATA%\VODKA (no admin / UAC required) so VODKA's
-; built-in self-updater can update vodka-launcher.exe and vodka.exe in place.
+; built-in self-updater can update vodka-launcher.exe and shader_compiler.exe in place.
 
 Unicode True
 

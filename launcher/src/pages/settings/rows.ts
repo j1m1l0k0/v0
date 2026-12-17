@@ -7,12 +7,13 @@ import { LAUNCHER_LANGUAGES, t } from '../../i18n'
 import {
   PALETTE_PRESETS, detectActivePreset, getPreset, hasCustomTokenOverrides, resolveEffectiveTokens,
 } from '../../palette'
-import { isNvidiaGpu, renderFieldByKey, renderPathSettingRow, tx } from '../../render'
+import { renderFieldByKey, renderPathSettingRow, tx } from '../../render'
 import { renderUiScaleControl } from '../../scale'
 import { state } from '../../state'
 import { esc } from '../../ui'
 import { renderKeybindsTab } from '../keybinds'
 import { renderLauncherRows } from '../settings-launcher-rows'
+import { renderXboxSection } from './account'
 import { renderDlssRuntimeCallouts, renderUpscalingPreset } from './presets'
 import type { Section } from './sections'
 
@@ -95,6 +96,7 @@ function renderAppearanceSection(): string {
 function gameRows(): string {
   return `
     ${renderAppearanceSection()}
+    ${renderXboxSection()}
     <div class="flat-rows">
       <div class="setting-row" data-row-key="version">
         <div class="setting-info">
@@ -127,17 +129,6 @@ function folderRows(): string {
           </button>
         </div>
       </div>
-      ${state.boot?.platform?.profile !== false && isNvidiaGpu() ? `<div class="setting-row" data-row-key="driverProfile">
-        <div class="setting-info">
-          <div class="setting-label-row">
-            <span class="setting-label">${tx('NVIDIA Driver Shader Profile')}</span>
-          </div>
-          <p class="setting-desc">${tx('Changes NVIDIA driver settings. May ask for administrator approval.')}</p>
-        </div>
-        <div class="setting-control-cell">
-          <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>${tx('Apply NV Profile')}</span></button>
-        </div>
-      </div>` : ''}
     </div>`
 }
 

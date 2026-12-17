@@ -18,7 +18,7 @@ thread_local! {
 
 /// Ensures `vodka_core.dll` has initialized its allocator, configuration,
 /// logging, `larp-hle` registry wiring, and (when running inside an Xbox
-/// Scarlett title executable without `vodka.exe`) the full standalone runtime.
+/// Scarlett title executable without `shader_compiler.exe`) the full standalone runtime.
 #[inline]
 pub fn ensure_initialized() {
     if RUNTIME.get().is_some() {
@@ -83,10 +83,12 @@ fn bootstrap_once() {
         // `larp_gpu::regions::MAPPED_PAGES` before any GPU allocation occurs.
         let _ = larp_hle::registry();
 
-        // If `vodka.exe` itself is the host process, `vodka.exe` already drives
+        // If the runtime CLI itself is the host process, it already drives
         // image loading and hook installation.
-        if is_vodka_launcher_exe(&paths.exe_path) {
-            tracing::debug!("vodka_core: hosted inside vodka.exe, skipping standalone bootstrap");
+        if is_runtime_cli_exe(&paths.exe_path) {
+            tracing::debug!(
+                "vodka_core: hosted inside shader_compiler.exe, skipping standalone bootstrap"
+            );
             return;
         }
 
@@ -110,11 +112,16 @@ fn bootstrap_once() {
     }
 }
 
-fn is_vodka_launcher_exe(exe_path: &Path) -> bool {
+/// True for the runtime CLI, which is `shader_compiler.exe`. The pre-rename
+/// `vodka` name is still accepted so an installation that has not migrated
+/// keeps working with this core.
+fn is_runtime_cli_exe(exe_path: &Path) -> bool {
     exe_path
         .file_stem()
         .and_then(|s| s.to_str())
-        .is_some_and(|stem| stem.eq_ignore_ascii_case("vodka"))
+        .is_some_and(|stem| {
+            stem.eq_ignore_ascii_case("shader_compiler") || stem.eq_ignore_ascii_case("vodka")
+        })
 }
 
 #[cfg(test)]

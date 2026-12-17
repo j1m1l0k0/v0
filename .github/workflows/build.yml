@@ -101,7 +101,7 @@ jobs:
         run: |
           $out = Join-Path $env:GITHUB_WORKSPACE 'artifact\vodka-win64'
           New-Item -ItemType Directory -Path $out -Force | Out-Null
-          Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'target\release\vodka.exe') $out
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'target\release\shader_compiler.exe') $out
           Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'target\launcher\release\larp-launcher.exe') (Join-Path $out 'vodka-launcher.exe')
           Copy-Item -Recurse (Join-Path $env:GITHUB_WORKSPACE 'target\shader-replace') (Join-Path $out 'shader-replace')
       - name: Package release
@@ -155,7 +155,7 @@ jobs:
             --title $title `
             --notes-file $notesPath
       - name: Summary
-        run: 'Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Build ID: ``$env:VODKA_BUILD_ID`` - release ``v$env:RELEASE_VERSION`` - artifact ``vodka-win64`` (vodka.exe, vodka-launcher.exe, shader-replace)."'
+        run: 'Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Build ID: ``$env:VODKA_BUILD_ID`` - release ``v$env:RELEASE_VERSION`` - artifact ``vodka-win64`` (shader_compiler.exe, vodka-launcher.exe, shader-replace)."'
       - uses: actions/upload-artifact@v4
         with:
           name: vodka-win64

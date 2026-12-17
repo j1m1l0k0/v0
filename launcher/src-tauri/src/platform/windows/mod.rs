@@ -9,6 +9,7 @@ mod pagefile;
 mod paths;
 mod profile;
 pub(crate) use launch::*;
+#[cfg(all(test, windows))]
 pub(crate) use profile::*;
 mod hardware;
 pub(crate) use hardware::detect;

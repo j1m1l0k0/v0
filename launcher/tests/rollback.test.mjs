@@ -13,7 +13,7 @@ const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && nam
 assert.equal(handlers.length, names.length)
 const script = new Script(launcherScript("const laterKey = 'vodka.updateLater'\n" + handlers.map(node => node.getText()).join('\n')), { filename: 'launcher:updater' })
 const releases = [{ latestVersion: '0.6.2', assetSize: 123 }, { latestVersion: '0.5.5' }]
-const core = 'F:\\fixture\\vodka.exe'
+const core = 'F:\\fixture\\shader_compiler.exe'
 
 function fixture(renderMenu = false) {
   const requests = [], notices = []
@@ -193,7 +193,7 @@ test('user close stays available until files are being installed and returns on 
 
 test('a failed runner save cannot redirect a later update or unrelated write', async () => {
   const s = fixture()
-  const other = 'F:/other/vodka.exe'
+  const other = 'F:/other/shader_compiler.exe'
   const editing = s.changePath('larpExe', other)
   s.requests[0].resolve()
   await tick()
@@ -215,7 +215,7 @@ test('a failed runner save cannot redirect a later update or unrelated write', a
   await update
 })
 
-test('a saved core path is re-read so the field shows the resolved runner', async () => {
+test('a saved core path is re-read so the field shows the saved selection', async () => {
   const s = fixture()
   const input = { value: '', title: '' }
   s.el = id => id === 'path-larpExe' ? input : null
@@ -232,10 +232,10 @@ test('a saved core path is re-read so the field shows the resolved runner', asyn
   s.requests[1].resolve()
   await tick()
   assert.equal(s.requests[2].command, 'bootstrap')
-  s.requests[2].resolve({ config: { paths: { larpExe: 'F:/game/vodka.exe' } } })
+  s.requests[2].resolve({ config: { paths: { larpExe: 'F:/game/game_scarlett_master.exe' } } })
   assert.equal(await editing, true)
-  assert.equal(s.config.paths.larpExe, 'F:/game/vodka.exe')
-  assert.equal(input.value, 'F:/game/vodka.exe')
+  assert.equal(s.config.paths.larpExe, 'F:/game/game_scarlett_master.exe')
+  assert.equal(input.value, 'F:/game/game_scarlett_master.exe')
 })
 
 test('a rejected core path keeps the backend error and is not re-read', async () => {
@@ -243,10 +243,10 @@ test('a rejected core path keeps the backend error and is not re-read', async ()
   const input = { value: 'F:/game/game_scarlett_master.exe', title: '' }
   s.el = id => id === 'path-larpExe' ? input : null
   const editing = s.changePath('larpExe', 'F:/game/game_scarlett_master.exe')
-  s.requests[0].reject('vodka.exe must be in the same folder')
+  s.requests[0].reject('shader_compiler.exe must be in the same folder')
   assert.equal(await editing, false)
   assert.equal(s.requests.length, 1)
-  assert.equal(s.notices.at(-1), 'vodka.exe must be in the same folder')
+  assert.equal(s.notices.at(-1), 'shader_compiler.exe must be in the same folder')
   assert.equal(s.config.paths.larpExe, core)
 })
 
@@ -254,7 +254,7 @@ test('rollback drains nested writes and ignores late path validation and stale p
   const s = fixture(), picker = Promise.withResolvers(), pendingConfig = Promise.withResolvers()
   s.open = () => picker.promise
   const choosing = s.pickPath('larpExe')
-  const validating = s.changePath('larpExe', 'F:/other/vodka.exe')
+  const validating = s.changePath('larpExe', 'F:/other/shader_compiler.exe')
   assert.equal(s.requests[0].command, 'check_path')
   const bindings = Promise.withResolvers()
   s.bindingsQueue = bindings.promise.then(() => { s.configQueue = pendingConfig.promise })
@@ -267,14 +267,14 @@ test('rollback drains nested writes and ignores late path validation and stale p
   await tick()
   assert.equal(s.requests[1].command, 'install_update')
   assert.equal(s.requests[1].args.larpExe, core)
-  await s.changePath('larpExe', 'F:/changed/vodka.exe')
+  await s.changePath('larpExe', 'F:/changed/shader_compiler.exe')
   s.requests[0].resolve()
   await validating
   assert.equal(s.config.paths.larpExe, core)
   s.requests[1].reject('download failed')
   await install
   assert.ok(s.regions.every(region => !region.inert))
-  picker.resolve('F:/stale/vodka.exe')
+  picker.resolve('F:/stale/shader_compiler.exe')
   await choosing
   assert.equal(s.requests.length, 2)
   assert.equal(s.config.paths.larpExe, core)
