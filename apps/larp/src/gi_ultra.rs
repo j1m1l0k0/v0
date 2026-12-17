@@ -3,10 +3,10 @@
 //! Each frame reset computes reciprocals of the three range lengths.
 //! The unused Ultra preset ships with three zero denominators.
 
-pub(super) const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-pub(super) const TABLE: u32 = 0x06b4_d760;
+pub const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub const TABLE: u32 = 0x06b4_d760;
 const ROW: usize = 0x100;
-pub(super) const SIZE: usize = ROW * 4;
+pub const SIZE: usize = ROW * 4;
 const RANGES: [usize; 3] = [0x80, 0x90, 0xa0];
 const SHIPPED: [[f32; 4]; 4] = [
     [0.5, 1.0, 0.5, 0.5],
@@ -17,7 +17,7 @@ const SHIPPED: [[f32; 4]; 4] = [
 
 /// Validate all twelve entries before changing the prepared copy. Use the
 /// console's Medium ranges without touching Ultra's resolution or ray count.
-pub(super) fn repair(table: &mut [u8]) -> bool {
+pub fn repair(table: &mut [u8]) -> bool {
     if table.len() != SIZE {
         return false;
     }

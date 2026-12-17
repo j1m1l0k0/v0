@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "acphal"
+version = "0.1.0"
+dependencies = [
+ "vodka-abi",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -135,6 +142,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "chad"
+version = "0.1.0"
+dependencies = [
+ "vodka-abi",
+]
+
+[[package]]
 name = "clap"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -211,6 +225,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
+name = "d3d12_xs"
+version = "0.1.0"
+dependencies = [
+ "vodka-abi",
+]
+
+[[package]]
 name = "dashmap"
 version = "6.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -235,6 +256,13 @@ name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+
+[[package]]
+name = "gameinput"
+version = "0.1.0"
+dependencies = [
+ "vodka-abi",
+]
 
 [[package]]
 name = "generator"
@@ -298,6 +326,7 @@ dependencies = [
  "mimalloc",
  "tracing",
  "walkdir",
+ "windows-sys",
 ]
 
 [[package]]
@@ -866,6 +895,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
+name = "vodka-abi"
+version = "0.1.0"
+
+[[package]]
+name = "vodka-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "larp",
+ "larp-core",
+ "larp-game",
+ "larp-gpu",
+ "larp-hle",
+ "larp-loader",
+ "larp-pe",
+ "larp-tracy",
+ "mimalloc",
+ "tracing",
+ "vodka-abi",
+ "windows-sys",
+]
+
+[[package]]
 name = "walkdir"
 version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1067,6 +1120,41 @@ name = "windows_x86_64_msvc"
 version = "0.53.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
+
+[[package]]
+name = "xapu"
+version = "0.1.0"
+dependencies = [
+ "vodka-abi",
+]
+
+[[package]]
+name = "xcrdapi"
+version = "0.1.0"
+dependencies = [
+ "vodka-abi",
+]
+
+[[package]]
+name = "xg_xs"
+version = "0.1.0"
+dependencies = [
+ "vodka-abi",
+]
+
+[[package]]
+name = "xgameruntime"
+version = "0.1.0"
+dependencies = [
+ "vodka-abi",
+]
+
+[[package]]
+name = "xmem"
+version = "0.1.0"
+dependencies = [
+ "vodka-abi",
+]
 
 [[package]]
 name = "xxhash-rust"

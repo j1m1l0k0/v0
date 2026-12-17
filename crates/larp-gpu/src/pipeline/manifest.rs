@@ -755,10 +755,36 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
 }
 
 fn exe_hash() -> io::Result<[u8; 32]> {
-    let file = File::open(std::env::current_exe()?)?;
+    let target = core_runtime_path().unwrap_or(std::env::current_exe()?);
+    let file = File::open(target)?;
     let mut hash = blake3::Hasher::new();
     hash.update_reader(file)?;
     Ok(*hash.finalize().as_bytes())
+}
+
+#[cfg(windows)]
+fn core_runtime_path() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    const ROOM: usize = 32_768;
+    let wide: Vec<u16> = "vodka_core.dll".encode_utf16().chain(Some(0)).collect();
+    // SAFETY: NUL-terminated wide module name; takes no module reference.
+    let handle = unsafe { GetModuleHandleW(wide.as_ptr()) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut buf = vec![0u16; ROOM];
+    // SAFETY: valid `HMODULE` and writable UTF-16 buffer of `ROOM` elements.
+    let len = unsafe { GetModuleFileNameW(handle, buf.as_mut_ptr(), ROOM as u32) } as usize;
+    if len == 0 || len >= ROOM {
+        return None;
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])))
+}
+
+#[cfg(not(windows))]
+fn core_runtime_path() -> Option<PathBuf> {
+    None
 }
 
 /// The loaded module `name`: its path and the bytes of its file, or that it

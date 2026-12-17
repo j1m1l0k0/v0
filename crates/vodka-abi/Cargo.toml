@@ -1,0 +1,11 @@
+[package]
+name = "vodka-abi"
+description = "Stable Windows x64 C-ABI contract shared between vodka_core.dll and the GDK shim DLLs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

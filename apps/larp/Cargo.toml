@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+name = "larp"
+path = "src/lib.rs"
+
 [[bin]]
 name = "vodka"
 path = "src/main.rs"
@@ -29,6 +33,7 @@ walkdir.workspace = true
 larp-tracy.workspace = true
 larp-ultrawide.workspace = true
 tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Memory"] }
 
 [features]
 replay = ["larp-gpu/replay"]

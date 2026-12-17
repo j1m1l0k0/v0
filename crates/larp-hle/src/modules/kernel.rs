@@ -156,20 +156,13 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
         return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
     };
-    // Values below 0x10000 are ordinals; we export by name only. A miss
-    // fails as the host's does, with the last error set.
-    if (name as usize) < 0x1_0000 {
-        tracing::warn!(
-            module = m.name,
-            ordinal = name as usize,
-            "GetProcAddress: by ordinal, not supported"
-        );
-        host::set_last_error(ERROR_PROC_NOT_FOUND);
-        return std::ptr::null_mut();
-    }
-    // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
-    let name = unsafe { CStr::from_ptr(name.cast()) }.to_string_lossy();
-    match m.exports.iter().find(|e| e.name == name) {
+    let name: std::borrow::Cow<'_, str> = if (name as usize) < 0x1_0000 {
+        std::borrow::Cow::Owned(format!("#{}", name as usize))
+    } else {
+        // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
+        unsafe { CStr::from_ptr(name.cast()) }.to_string_lossy()
+    };
+    match m.exports.iter().find(|e| e.name == name.as_ref()) {
         Some(e) => e.address as *mut c_void,
         None => {
             tracing::warn!(module = m.name, %name, "GetProcAddress: not implemented");
@@ -195,6 +188,10 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
     let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
     let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
     let file = path.rsplit('\\').next()?;
+    // Real on-disk native shim DLLs expose their own PE export tables directly.
+    if !HostPolicy::default().allows(file) && runtime::native_shim_exists(file) {
+        return None;
+    }
     crate::registry::lookup(file, &symbol).map(|address| address as *mut c_void)
 }
 
@@ -392,6 +389,9 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
     }
     // DLLs the host has too are real host modules, whatever `--strict` says.
     let host_dll = HostPolicy::default().allows(&file);
+    if !host_dll && runtime::native_shim_exists(&file) {
+        return None;
+    }
     if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(&file)) {
         if load {
             tracing::debug!(dll = file, "pseudo module: loaded");
@@ -766,5 +766,17 @@ mod tests {
         assert_eq!(buf[5], 0);
         assert_eq!(write_locale_wide("fr-FR", buf.as_mut_ptr(), 5), 0);
         assert_eq!(write_locale_wide("fr-FR", std::ptr::null_mut(), 16), 0);
+    }
+
+    #[test]
+    fn get_proc_address_resolves_ordinal_export_on_hle_pseudo_handle() {
+        let handle = super::LoadLibraryA(c"GameInput.dll".as_ptr().cast());
+        assert!(!handle.is_null());
+        let resolved = super::GetProcAddress(handle, 1usize as *const u8);
+        assert_eq!(
+            resolved as usize,
+            crate::modules::gameinput::GameInputCreate as *const () as usize
+        );
+        assert!(super::GetProcAddress(handle, 2usize as *const u8).is_null());
     }
 }

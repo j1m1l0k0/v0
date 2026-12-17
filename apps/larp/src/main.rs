@@ -5,25 +5,18 @@
 
 mod agility;
 mod census;
-mod copyback;
-mod first_person_fov;
-mod heap_events;
-mod hooks;
 mod inspect;
-mod mips;
-mod mods;
-mod pieces;
-mod rain;
 mod run;
 mod shader;
-mod subrender;
 mod translate;
-mod weather;
 
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+use larp::{mods, tune_allocator};
+#[cfg(test)]
+use larp::{CollectAction, decide_allocator_collect};
 
 /// The process's allocator: mimalloc v3 (3.3.2), whose per-thread heaps
 /// keep the translation workers and the recording threads from queueing on
@@ -37,119 +30,6 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(feature = "diagnostics")]
 #[global_allocator]
 static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
-
-/// mimalloc commit tuning, from DarlingLucia `03ad2d8` (on the MiniXS
-/// v2.1 base): purge freed pages after 200 ms instead of v3's 1000 ms and
-/// commit page memory on demand, part of the lower commit charge of
-/// DarlingLucia's v2.1.1 low-spec preset. Enum ids of `mi_option_e` in the mimalloc v3 the
-/// `mimalloc` 0.1.52 / `libmimalloc-sys` 0.1.49 crates build (their default;
-/// no `v2` feature here), checked against `c_src/mimalloc/v3/include/mimalloc.h`:
-/// `mi_option_purge_delay` = 15, `mi_option_page_commit_on_demand` = 40.
-/// Recheck both when bumping `libmimalloc-sys` (v2 has no
-/// `page_commit_on_demand`; its option list ends at 38).
-#[cfg(windows)]
-const MI_OPTION_PURGE_DELAY: i32 = 15;
-#[cfg(windows)]
-const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
-
-#[cfg(windows)]
-unsafe extern "C" {
-    // Exported by the mimalloc library the `mimalloc` crate links (without
-    // its `extended` feature the binding is not re-exported).
-    fn mi_option_set_default(option: i32, value: std::ffi::c_long);
-    fn mi_collect(force: bool);
-}
-
-/// Sets mimalloc's defaults (DarlingLucia / MiniXS tuning above). Defaults
-/// only: a `MIMALLOC_PURGE_DELAY` / `MIMALLOC_PAGE_COMMIT_ON_DEMAND`
-/// environment variable marks its option initialised and still wins.
-#[cfg(windows)]
-fn tune_allocator() {
-    // SAFETY: writes mimalloc's option table for valid v3 option ids only.
-    unsafe {
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
-        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
-    }
-}
-
-/// Minimum interval between forced process-wide mimalloc arena purges while
-/// sustained at [`larp_gpu::ram_pressure::RamLevel::Critical`].
-const FORCE_COLLECT_COOLDOWN_MS: u64 = 5_000;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CollectAction {
-    None,
-    Soft,
-    Force,
-}
-
-fn decide_allocator_collect(
-    previous: larp_gpu::ram_pressure::RamLevel,
-    current: larp_gpu::ram_pressure::RamLevel,
-    last_force_ms: u64,
-    now_ms: u64,
-) -> (CollectAction, u64) {
-    use larp_gpu::ram_pressure::RamLevel;
-    match current {
-        RamLevel::Normal | RamLevel::Moderate => (CollectAction::None, last_force_ms),
-        RamLevel::High => {
-            if current > previous {
-                (CollectAction::Soft, last_force_ms)
-            } else {
-                (CollectAction::None, last_force_ms)
-            }
-        }
-        RamLevel::Critical => {
-            if current > previous
-                || last_force_ms == 0
-                || now_ms.saturating_sub(last_force_ms) >= FORCE_COLLECT_COOLDOWN_MS
-            {
-                (CollectAction::Force, now_ms)
-            } else {
-                (CollectAction::None, last_force_ms)
-            }
-        }
-    }
-}
-
-fn allocator_clock_ms() -> u64 {
-    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    // Offset by 1 so 0 strictly means "never forced".
-    (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64).saturating_add(1)
-}
-
-pub(crate) fn collect_allocator(force: bool) {
-    #[cfg(windows)]
-    // SAFETY: `mi_collect` is thread-safe and exported by the linked mimalloc v3 global allocator.
-    unsafe {
-        mi_collect(force);
-    }
-    #[cfg(not(windows))]
-    let _ = force;
-}
-
-pub(crate) fn on_ram_pressure_trim(level: larp_gpu::ram_pressure::RamLevel) {
-    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
-    static LAST_FORCE_MS: AtomicU64 = AtomicU64::new(0);
-    static LAST_LEVEL: AtomicU8 =
-        AtomicU8::new(larp_gpu::ram_pressure::RamLevel::Normal.as_u8());
-
-    let previous = larp_gpu::ram_pressure::RamLevel::from_u8(
-        LAST_LEVEL.swap(level.as_u8(), Relaxed),
-    );
-    let now_ms = allocator_clock_ms();
-    let last_force_ms = LAST_FORCE_MS.load(Relaxed);
-    let (action, next_force_ms) =
-        decide_allocator_collect(previous, level, last_force_ms, now_ms);
-    if next_force_ms != last_force_ms {
-        LAST_FORCE_MS.store(next_force_ms, Relaxed);
-    }
-    match action {
-        CollectAction::None => {}
-        CollectAction::Soft => collect_allocator(false),
-        CollectAction::Force => collect_allocator(true),
-    }
-}
 
 /// The build's identity (`build.rs` `build_id`), kept in the executable as
 /// `VODKA-BUILD-ID:<id>;` for the release script to check and logged at start.

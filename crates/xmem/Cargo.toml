@@ -1,0 +1,18 @@
+[package]
+name = "xmem"
+description = "Stateless Xbox Series X|S xmem.dll compatibility shim forwarding to vodka_core.dll."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "xmem"
+crate-type = ["cdylib"]
+
+[dependencies]
+vodka-abi.workspace = true
+
+[lints]
+workspace = true
