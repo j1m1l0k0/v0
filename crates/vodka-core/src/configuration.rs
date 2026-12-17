@@ -306,32 +306,17 @@ pub unsafe fn apply_unset_env_defaults(ini: &VodkaIni, exe_dir: &Path, core_dir:
     }
 }
 
-/// Resolves cache and data directories anchored to `exe_dir` (portable folders
-/// if `<exe_dir>/cache` or `<exe_dir>/data` exist outside the repo, otherwise
-/// `LARP_CACHE_DIR` / `LARP_DATA_DIR` / `%LOCALAPPDATA%\larp\{cache,data}`).
+/// Resolves cache and data directories anchored to `exe_dir`: the title's
+/// own `cache` and `data` folders (made when missing, so writes stay level
+/// with the game), otherwise `LARP_CACHE_DIR` / `LARP_DATA_DIR` /
+/// `%LOCALAPPDATA%\larp\{cache,data}`.
 pub fn resolve_core_dirs(exe_dir: &Path) -> anyhow::Result<larp_core::Config> {
-    let cache_dir = match std::env::var_os("LARP_CACHE_DIR") {
-        Some(v) => PathBuf::from(v),
-        None => {
-            let portable = exe_dir.join("cache");
-            if portable.is_dir() && larp_core::ensure_outside_repo(&portable).is_ok() {
-                portable
-            } else {
-                larp_core::Config::load()?.cache_dir
-            }
-        }
-    };
-    let data_dir = match std::env::var_os("LARP_DATA_DIR") {
-        Some(v) => PathBuf::from(v),
-        None => {
-            let portable = exe_dir.join("data");
-            if portable.is_dir() && larp_core::ensure_outside_repo(&portable).is_ok() {
-                portable
-            } else {
-                larp_core::Config::load()?.data_dir
-            }
-        }
-    };
+    let cache_dir = anchored_dir(exe_dir, "cache", std::env::var_os("LARP_CACHE_DIR"), || {
+        larp_core::Config::load().map(|config| config.cache_dir)
+    })?;
+    let data_dir = anchored_dir(exe_dir, "data", std::env::var_os("LARP_DATA_DIR"), || {
+        larp_core::Config::load().map(|config| config.data_dir)
+    })?;
     larp_core::ensure_outside_repo(&cache_dir)?;
     larp_core::ensure_outside_repo(&data_dir)?;
     Ok(larp_core::Config {
@@ -339,6 +324,25 @@ pub fn resolve_core_dirs(exe_dir: &Path) -> anyhow::Result<larp_core::Config> {
         cache_dir,
         data_dir,
     })
+}
+
+/// `<exe_dir>/<name>`, made if needed, unless the environment names one: the
+/// title's own folder holds its data and cache. A read-only install keeps
+/// the configured default instead.
+fn anchored_dir(
+    exe_dir: &Path,
+    name: &str,
+    from_env: Option<std::ffi::OsString>,
+    fallback: impl FnOnce() -> anyhow::Result<PathBuf>,
+) -> anyhow::Result<PathBuf> {
+    if let Some(value) = from_env {
+        return Ok(PathBuf::from(value));
+    }
+    let dir = exe_dir.join(name);
+    if std::fs::create_dir_all(&dir).is_ok() && larp_core::ensure_outside_repo(&dir).is_ok() {
+        return Ok(dir);
+    }
+    fallback()
 }
 
 fn anchor_path(base_dir: &Path, raw: &str) -> PathBuf {
@@ -465,5 +469,22 @@ mod tests {
             parsed.cache_dir.as_deref(),
             Some(Path::new(r"D:\Games#1\GTA6\cache"))
         );
+    }
+
+    #[test]
+    fn dirs_are_anchored_to_the_game_folder_before_the_defaults() {
+        let exe = std::env::temp_dir().join(format!("vodka-core-dirs-{}", std::process::id()));
+        std::fs::create_dir_all(&exe).unwrap();
+        let cache = anchored_dir(&exe, "cache", None, || Ok(PathBuf::from("default"))).unwrap();
+        assert_eq!(cache, exe.join("cache"));
+        assert!(cache.is_dir());
+        let data = anchored_dir(&exe, "data", None, || Ok(PathBuf::from("default"))).unwrap();
+        assert_eq!(data, exe.join("data"));
+        assert!(data.is_dir());
+        // The environment still wins over the game folder.
+        let chosen = anchored_dir(&exe, "data", Some("chosen".into()), || panic!("the environment wins"))
+            .unwrap();
+        assert_eq!(chosen, PathBuf::from("chosen"));
+        std::fs::remove_dir_all(&exe).unwrap();
     }
 }

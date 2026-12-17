@@ -59,12 +59,17 @@ pub fn initial(base: &Path) -> Config {
             PathBuf::new()
         }
     });
+    // Data and cache stay level with the title: the runtime writes them
+    // beside game_scarlett_master.exe, making the folders if they are not
+    // there yet. A portable install without a game folder keeps them beside
+    // the launcher (#709).
+    let game_subdir = |name: &str| game_dir.is_absolute().then(|| game_dir.join(name));
     let data_dir = from_env("LARP_DATA_DIR")
-        .or_else(|| existing_subdir(&game_dir, "data"))
+        .or_else(|| game_subdir("data"))
         .or_else(|| beside.and_then(|dir| existing_subdir(dir, "data")))
         .unwrap_or_else(|| base.join("data"));
-    // A portable install keeps its cache beside the launcher (#709).
     let cache_dir = from_env("LARP_CACHE_DIR")
+        .or_else(|| game_subdir("cache"))
         .or_else(|| beside.and_then(|dir| existing_subdir(dir, "cache")))
         .unwrap_or_else(|| base.join("cache"));
     Config {
