@@ -861,3 +861,43 @@ fn panics_are_not_reported_as_vram_problems() {
     assert!(text.contains("opt.rs:4211"));
     assert!(!text.contains("VRAM"));
 }
+
+#[test]
+fn intel_gpu_diagnostics_never_mention_mfg_unlocker() {
+    for tail in [
+        "larp: unhandled exception 0xc0000005 at igd12um64xeh.dll+0x13dadca (write 0xc0: nothing mapped there)",
+        "larp: unhandled exception 0xc0000005 at mfgunlocker.dll+0x1234",
+        "",
+    ] {
+        let access = diagnose_run_for_vendor(
+            Kind::Play,
+            Some(0xC000_0005_u32 as i32),
+            None,
+            tail,
+            Some(0x8086),
+        );
+        assert!(!access.contains("MFG-Unlocker"), "{access}");
+        assert!(!access.contains("MFG"), "{access}");
+    }
+    let igd_only = diagnose_run(
+        Kind::Play,
+        Some(0xC000_0005_u32 as i32),
+        None,
+        "larp: unhandled exception 0xc0000005 at igd12um64xeh.dll+0x13dadca",
+    );
+    assert!(!igd_only.contains("MFG-Unlocker"), "{igd_only}");
+
+    for cpp_tail in [
+        "",
+        "unhandled exception 0xe06d7363 at KERNELBASE.dll+0x10 (C++ sl.interposer thrown)",
+    ] {
+        let cpp = diagnose_run_for_vendor(
+            Kind::Play,
+            Some(0xE06D_7363_u32 as i32),
+            None,
+            cpp_tail,
+            Some(0x8086),
+        );
+        assert!(!cpp.contains("MFG-Unlocker"), "{cpp}");
+    }
+}

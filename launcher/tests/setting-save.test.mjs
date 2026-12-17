@@ -352,3 +352,62 @@ test('Frame Warp is an NVIDIA switch that can always be turned off', () => {
     }
   }
 })
+
+test('Intel GPUs completely clear, hide, and block MFG-Unlocker controls and paths', async () => {
+  const { launchFields } = await import('../src/controls.ts')
+  const fns = ['renderLaunchFieldRow', 'getFieldDimState', 'isLaunchModified', 'setLaunchOptionValue', 'changePath', 'pickPath', 'detectHardware']
+  const nodes = statements.filter(node => ts.isFunctionDeclaration(node) && fns.includes(node.name?.text))
+  let saves = 0
+  let opens = 0
+  const ctx = {
+    hardware: undefined,
+    hardwarePending: true,
+    tab: 'Settings',
+    updateInstalling: false,
+    config: { launch: { useMfgUnlocker: true, mfgUnlocker: 'C:/mfg/MFGUnlocker.dll' }, paths: {} },
+    boot: { defaultLaunch: { useMfgUnlocker: true, mfgUnlocker: '' }, platform: { pickers: [['larpExe', 'file']] } },
+    launchFields,
+    t: String,
+    tx: String,
+    esc: String,
+    icons: {},
+    isNvidiaGpu: () => false,
+    settingValue: () => 'default',
+    renderSwitch: () => '<input type="checkbox">',
+    refreshSettingsViewPreservingFocus() {},
+    drawSettingsTabContent() {},
+    updateChrome() {},
+    el() {},
+    saveConfig: async () => { saves++ },
+    savePath: async () => { saves++; return true },
+    open: async () => { opens++; return 'C:/other.dll' },
+    invoke: async command => {
+      assert.equal(command, 'hardware_info')
+      return intel
+    },
+  }
+  new Script(launcherScript(nodes.map(node => node.getText()).join('\n'))).runInNewContext(ctx)
+
+  // Before hardware probe finishes, non-NVIDIA dimming already disables the custom MFG DLL control too.
+  const pendingDllHtml = ctx.renderLaunchFieldRow(launchFields.find(f => f.key === 'mfgUnlocker'))
+  assert.match(pendingDllHtml, /id="path-mfgUnlocker"[^>]* disabled>/)
+  assert.match(pendingDllHtml, /id="browse-mfgUnlocker"[^>]* disabled>/)
+
+  // Once Intel GPU (0x8086) is detected, MFG-Unlocker state is cleared and controls are completely hidden & blocked.
+  await ctx.detectHardware()
+  assert.equal(ctx.config.launch.useMfgUnlocker, false)
+  assert.equal(ctx.config.launch.mfgUnlocker, '')
+  assert.equal(ctx.boot.defaultLaunch.useMfgUnlocker, false)
+  assert.equal(ctx.boot.defaultLaunch.mfgUnlocker, '')
+  assert.equal(ctx.renderLaunchFieldRow(launchFields.find(f => f.key === 'useMfgUnlocker')), '')
+  assert.equal(ctx.renderLaunchFieldRow(launchFields.find(f => f.key === 'mfgUnlocker')), '')
+
+  ctx.setLaunchOptionValue('useMfgUnlocker', true)
+  ctx.setLaunchOptionValue('mfgUnlocker', 'C:/mfg/MFGUnlocker.dll')
+  assert.equal(await ctx.changePath('mfgUnlocker', 'C:/mfg/MFGUnlocker.dll'), false)
+  assert.equal(await ctx.pickPath('mfgUnlocker'), undefined)
+  assert.equal(ctx.config.launch.useMfgUnlocker, false)
+  assert.equal(ctx.config.launch.mfgUnlocker, '')
+  assert.equal(saves, 0)
+  assert.equal(opens, 0)
+})

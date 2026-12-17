@@ -104,10 +104,15 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
     };
     let config_path = state.base.join("launcher-config.json");
     let first_run = first_run::no_config(&config_path);
-    let (config, notice) = match Config::load(&state.base) {
+    let (mut config, notice) = match Config::load(&state.base) {
         Ok(config) => (config, None),
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
+    let mut default_launch = LaunchOptions::default();
+    if hardware::intel() {
+        config.launch.disable_mfg_unlocker();
+        default_launch.disable_mfg_unlocker();
+    }
     Ok(Bootstrap {
         platform: platform::capabilities(&state.base, &config),
         first_run: first_run && notice.is_none(),
@@ -115,7 +120,7 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
         system_language: config::system_language(),
         config,
         config_path,
-        default_launch: LaunchOptions::default(),
+        default_launch,
         single_key_actions: bindings::SINGLE_KEY_ACTIONS,
         definitions: settings::definitions(),
         notice,
@@ -284,8 +289,11 @@ fn updater_runtime_install_keeps_operations_exclusive_and_settings_available() {
 fn save_config(
     state: State<'_, Launcher>,
     memory: State<'_, window_state::Memory>,
-    config: Config,
+    mut config: Config,
 ) -> Reply<()> {
+    if hardware::intel() {
+        config.launch.disable_mfg_unlocker();
+    }
     let _lock = settings_write(&state.settings_io)?;
     reply(platform::ready(&state.base).and_then(|_| config.save(&state.base)))?;
     memory.set_enabled(config.remember_window_state);
@@ -384,10 +392,13 @@ fn guarded_start(
     }
     // Only the owner may load (and potentially migrate) saved settings. Hold
     // the same guards for that read and the entire Play preflight.
-    let config = match config {
+    let mut config = match config {
         Some(config) => config,
         None => reply(Config::load(&state.base))?,
     };
+    if hardware::intel() {
+        config.launch.disable_mfg_unlocker();
+    }
     start(config)
 }
 

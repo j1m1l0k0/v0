@@ -52,6 +52,7 @@ struct Evidence<'a> {
     panic: bool,
     archive: bool,
     watchdog: bool,
+    intel: bool,
 }
 
 struct Rule(
@@ -90,7 +91,7 @@ const RULES: &[Rule] = &[
     Rule("archive", |e| e.archive, Likely, "The game repeatedly failed to read an archive.", &[VERIFY, "Check the storage drive for errors."]),
     Rule("watchdog", |e| e.watchdog, Likely, "The game may have timed out waiting for a frame or shader compilation.", &["Try Play again to reuse completed shaders.", "Close memory-intensive apps."]),
     Rule("amd-compiler", |e| e.code == ACCESS && e.module == Some("amdxc64.dll"), Likely, "The crash occurred in the AMD shader compiler.", &[UPDATE, PROFILE]),
-    Rule("frame-gen", |e| e.code == ACCESS && matches!(e.module, Some("nvwgf2umx.dll" | "sl.interposer.dll" | "mfgunlocker.dll")), Likely, "The crash occurred in a graphics driver or frame generation component.", &[FRAME_GEN, SYSTEM]),
+    Rule("frame-gen", |e| !e.intel && e.code == ACCESS && matches!(e.module, Some("nvwgf2umx.dll" | "sl.interposer.dll" | "mfgunlocker.dll")), Likely, "The crash occurred in a graphics driver or frame generation component.", &[FRAME_GEN, SYSTEM]),
     Rule("access", |e| e.code == ACCESS, Unknown, "The game tried to access invalid memory. The cause is unknown.", &[LOGS, SYSTEM]),
     Rule("instruction", |e| e.code == 0xc000_001d, Unknown, "The processor encountered an invalid instruction.", &[SYSTEM, "Include your CPU model in the report."]),
     Rule("breakpoint", |e| e.code == 0x8000_0003, Unknown, "The game stopped at a breakpoint or a failed internal check.", &[LOGS, VERIFY]),
@@ -140,6 +141,7 @@ pub(super) fn classify(
                     && name.ends_with(".dll")
                     && matches!(offset, 0x2215c35 | 0x23cf683)
             }),
+        intel: vendor == Some(0x8086),
     };
     let &Rule(id, _, confidence, likely_cause, steps) = RULES
         .iter()
@@ -306,5 +308,17 @@ mod tests {
         assert_eq!(unknown.exit_code, None);
         assert_eq!(unknown.confidence, Unknown);
         assert!(RULES.iter().all(|r| !r.4.is_empty()));
+
+        for fault in [
+            "larp: unhandled exception 0xc0000005 at igd12um64xeh.dll+0x13dadca",
+            "larp: unhandled exception 0xc0000005 at mfgunlocker.dll+0x100",
+        ] {
+            let intel_crash = card(ACCESS, &[fault], Some(0x8086));
+            assert_ne!(intel_crash.id, "frame-gen");
+            assert!(
+                !intel_crash.next_steps.join(" ").contains("MFG-Unlocker"),
+                "{intel_crash:?}"
+            );
+        }
     }
 }

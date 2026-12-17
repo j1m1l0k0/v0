@@ -365,9 +365,19 @@ pub fn status() -> Option<String> {
     }
 }
 
+/// MFG-Unlocker is permanently disabled whenever an Intel GPU (`0x8086`) is
+/// detected on the active host adapter.
+pub(crate) fn mfg_unlocker_disabled() -> bool {
+    crate::host::host_is_intel()
+}
+
 /// Sets Streamline up for `device`: right after the host device is made,
 /// before any swap chain.
 pub(crate) fn init(device: &ID3D12Device) {
+    if mfg_unlocker_disabled() {
+        tracing::info!("Streamline: skipped on Intel GPU (0x8086); MFG Unlocker is disabled");
+        return;
+    }
     load_mfg_unlocker();
     load_dlss_int8();
     let found = API.get_or_init(|| load(device));
@@ -386,8 +396,23 @@ pub(crate) fn init(device: &ID3D12Device) {
 /// startup calls this before creating an NVIDIA device. `init` also calls
 /// it before `slInit`.
 pub(crate) fn load_mfg_unlocker() {
+    if mfg_unlocker_disabled() {
+        MFG_UNLOCKER_LOADED.store(false, Relaxed);
+        if std::env::var_os("LARP_MFG_UNLOCKER").is_some_and(|p| !p.is_empty()) {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::info!(
+                    "MFG Unlocker: disabled on Intel GPU (0x8086); ignoring LARP_MFG_UNLOCKER"
+                );
+            });
+        }
+        return;
+    }
     static LOAD: std::sync::Once = std::sync::Once::new();
     LOAD.call_once(|| {
+        if mfg_unlocker_disabled() {
+            return;
+        }
         let Some(path) = std::env::var_os("LARP_MFG_UNLOCKER").filter(|p| !p.is_empty()) else { return };
         if dlss_int8_wanted() && dlss_int8_fg() {
             tracing::info!(
@@ -424,7 +449,8 @@ static MFG_UNLOCKER_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::A
 /// Streamline refuses is still stepped down ([`stepped_down_max`]).
 /// `LARP_MFG_STREAMLINE_MOST=1` holds to Streamline's most anyway (#198).
 pub(crate) fn mfg_unlocker_loaded() -> bool {
-    MFG_UNLOCKER_LOADED.load(Relaxed)
+    !mfg_unlocker_disabled()
+        && MFG_UNLOCKER_LOADED.load(Relaxed)
         && !matches!(std::env::var("LARP_MFG_STREAMLINE_MOST").as_deref().map(str::trim), Ok("1"))
 }
 
@@ -450,6 +476,9 @@ fn dlss_int8_modes(value: &str) -> Result<Option<(&'static str, &'static str)>, 
 /// the package does frame generation and the Unlocker is not loaded.
 /// `LARP_DLSS_INT8_FG=1`/`0` overrides that choice.
 fn dlss_int8_fg() -> bool {
+    if mfg_unlocker_disabled() {
+        return false;
+    }
     match std::env::var("LARP_DLSS_INT8_FG").as_deref().map(str::trim) {
         Ok("1") => true,
         Ok("0") => false,
@@ -1349,5 +1378,39 @@ mod tests {
     fn dlssg_rearm_fails_without_streamline() {
         assert!(super::api().is_none());
         assert_eq!(super::dlssg_rearm(2), None);
+    }
+
+    #[test]
+    fn intel_gpu_completely_disables_mfg_unlocker() {
+        let identity = larp_shader::GpuIdentity::new(
+            larp_shader::VENDOR_INTEL,
+            larp_shader::DEVICE_INTEL_ARC_A770,
+        );
+        let runtime = larp_shader::GraphicsRuntime::NativeWindowsD3d12;
+        let profile = larp_shader::HostGpuProfile {
+            identity,
+            runtime,
+            waves: larp_shader::WaveCapabilities::default(),
+            capabilities: larp_shader::GpuCapabilities::select(identity, runtime),
+        };
+        larp_shader::with_host_profile(profile, || {
+            assert!(crate::host::host_is_intel());
+            assert!(super::mfg_unlocker_disabled());
+            super::load_mfg_unlocker();
+            assert!(!super::mfg_unlocker_loaded());
+            assert!(!super::dlss_int8_fg());
+        });
+
+        let nvidia_id = larp_shader::GpuIdentity::new(larp_shader::VENDOR_NVIDIA, 0x2684);
+        let nvidia_profile = larp_shader::HostGpuProfile {
+            identity: nvidia_id,
+            runtime,
+            waves: larp_shader::WaveCapabilities::default(),
+            capabilities: larp_shader::GpuCapabilities::select(nvidia_id, runtime),
+        };
+        larp_shader::with_host_profile(nvidia_profile, || {
+            assert!(!crate::host::host_is_intel());
+            assert!(!super::mfg_unlocker_disabled());
+        });
     }
 }

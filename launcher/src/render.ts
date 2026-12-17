@@ -124,7 +124,7 @@ function selectedRuntimes() {
   return runtimePlan(state.packages, state.hardware, {
     upscaler: settingValue('upscaler'), generator: settingValue('frame_generator'),
     generation: settingValue('frame_generation'), rr: settingValue('ray_reconstruction'),
-    int8: state.config.launch.dlssInt8 !== 'off', unlocker: state.config.launch.useMfgUnlocker,
+    int8: state.config.launch.dlssInt8 !== 'off', unlocker: !isIntelGpu() && state.config.launch.useMfgUnlocker,
     frameWarp: settingValue('frame_warp'),
   }, state.boot?.platform?.agility)
 }
@@ -499,6 +499,9 @@ function launchChoiceLabel(label: string): string {
 }
 
 function renderLaunchFieldRow(field: LaunchFieldMeta): string {
+  if (state.hardware?.vendorId === 0x8086 && (field.key === 'useMfgUnlocker' || field.key === 'mfgUnlocker')) {
+    return ''
+  }
   const id = field.control === 'dll' ? 'path-mfgUnlocker' : 'option-' + field.key
   const val = state.config.launch[field.key]
   const modified = isLaunchModified(field.key)
@@ -522,7 +525,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
   if (field.control === 'dll') {
     const strVal = String(val ?? '')
     return `
-      <div class="setting-row is-path-row ${modified ? 'is-modified' : ''}" data-row-key="${esc(field.key)}">
+      <div class="setting-row is-path-row ${modified ? 'is-modified' : ''} ${dim.disabled ? 'is-dimmed' : ''}" data-row-key="${esc(field.key)}">
         <div class="setting-path-head">
           <div class="setting-info">
             <div class="setting-label-row">
@@ -533,13 +536,13 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
           </div>
           <button type="button" class="btn sm icon-only ghost revert-btn"
             data-revert-kind="option" data-revert-key="${esc(field.key)}"
-            title="${tx('Clear {0}', t(field.label))}" aria-label="${tx('Clear {0}', t(field.label))}">${icons.revert}</button>
+            title="${tx('Clear {0}', t(field.label))}" aria-label="${tx('Clear {0}', t(field.label))}"${dim.disabled ? ' disabled' : ''}>${icons.revert}</button>
         </div>
         <div class="path-input-group">
           <input class="input" id="${id}" data-path="mfgUnlocker" spellcheck="false"
-            value="${esc(strVal)}" placeholder="${tx('Auto · uses built-in mfg/MFGUnlocker.dll')}" title="${esc(strVal)}">
-          ${strVal ? `<button type="button" class="btn sm icon-only ghost" data-clear-path="mfgUnlocker" title="${tx('Clear override')}" aria-label="${tx('Clear override')}">${icons.close}</button>` : ''}
-          <button type="button" class="btn sm" id="browse-mfgUnlocker" data-pick="mfgUnlocker">${icons.folder}<span>${tx('Browse')}</span></button>
+            value="${esc(strVal)}" placeholder="${tx('Auto · uses built-in mfg/MFGUnlocker.dll')}" title="${esc(strVal)}"${dim.disabled ? ' disabled' : ''}>
+          ${strVal ? `<button type="button" class="btn sm icon-only ghost" data-clear-path="mfgUnlocker" title="${tx('Clear override')}" aria-label="${tx('Clear override')}"${dim.disabled ? ' disabled' : ''}>${icons.close}</button>` : ''}
+          <button type="button" class="btn sm" id="browse-mfgUnlocker" data-pick="mfgUnlocker"${dim.disabled ? ' disabled' : ''}>${icons.folder}<span>${tx('Browse')}</span></button>
         </div>
       </div>`
   }

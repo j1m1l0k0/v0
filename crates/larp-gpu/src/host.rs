@@ -2012,6 +2012,72 @@ fn hardware_adapter(desc: &DXGI_ADAPTER_DESC1) -> bool {
 
 type SelectedDevice = (ID3D12Device, IDXGIAdapter1, DXGI_ADAPTER_DESC1);
 
+fn probe_primary_adapter_is_intel() -> bool {
+    // SAFETY: each DXGI factory/adapter interface and D3D12 feature query uses live COM objects.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+            return false;
+        };
+        let preferred = factory.cast::<IDXGIFactory6>().ok();
+        let enumerate = |high: bool| {
+            (0..)
+                .map_while(|index| {
+                    if let Some(f) = preferred.as_ref().filter(|_| high) {
+                        f.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                            index,
+                            DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                        )
+                        .ok()
+                    } else {
+                        factory.EnumAdapters1(index).ok()
+                    }
+                })
+                .filter_map(|adapter| {
+                    let desc = adapter.GetDesc1().ok()?;
+                    hardware_adapter(&desc).then_some((adapter, desc))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut adapters = if preferred.is_some() { enumerate(true) } else { Vec::new() };
+        if adapters.is_empty() {
+            adapters = enumerate(false);
+            adapters.sort_by_key(|(_, desc)| std::cmp::Reverse(desc.DedicatedVideoMemory));
+        }
+        if adapters.is_empty() {
+            return false;
+        }
+        if adapters
+            .iter()
+            .all(|(_, desc)| desc.VendorId == larp_shader::VENDOR_INTEL)
+        {
+            return true;
+        }
+        for (adapter, desc) in &adapters {
+            if desc.VendorId != larp_shader::VENDOR_INTEL {
+                return false;
+            }
+            if let Ok((_device, integrated)) =
+                checked_device(adapter, desc.VendorId, HostUse::ShaderPreparation)
+                && !integrated
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// True when the active (or primary selected) host GPU is Intel (`0x8086`).
+/// NVIDIA-only interposers such as `MFG-Unlocker` must never be loaded or
+/// exposed when this returns `true`.
+pub fn host_is_intel() -> bool {
+    if let Some(identity) = larp_shader::host_identity() {
+        return identity.is_intel();
+    }
+    static PROBED_INTEL: OnceLock<bool> = OnceLock::new();
+    *PROBED_INTEL.get_or_init(probe_primary_adapter_is_intel)
+}
+
 /// Use the launcher's high-performance ordering. Older DXGI and some
 /// Wine versions only provide EnumAdapters1, in display order. Prefer
 /// dedicated memory there, and keep a usable UMA device as a fallback.
@@ -2091,7 +2157,7 @@ fn checked_device(
         // NVIDIA's interposers and profile must be ready before its device.
         static PREPARE: std::sync::Once = std::sync::Once::new();
         PREPARE.call_once(|| {
-            if usage == HostUse::Gameplay {
+            if usage == HostUse::Gameplay && !host_is_intel() {
                 crate::streamline::load_mfg_unlocker();
                 crate::streamline::load_dlss_int8();
             }

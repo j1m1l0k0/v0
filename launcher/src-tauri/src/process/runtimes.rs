@@ -25,7 +25,17 @@ pub(super) fn resolve_mfg_unlocker(
     launch: &config::LaunchOptions,
     streamline_present: bool,
 ) -> Result<Option<PathBuf>> {
-    if !launch.use_mfg_unlocker || !streamline_present {
+    resolve_mfg_unlocker_for_vendor(root, game_dir, launch, streamline_present, None)
+}
+
+pub(super) fn resolve_mfg_unlocker_for_vendor(
+    root: &Path,
+    game_dir: &Path,
+    launch: &config::LaunchOptions,
+    streamline_present: bool,
+    vendor_id: Option<u32>,
+) -> Result<Option<PathBuf>> {
+    if vendor_id == Some(0x8086) || !launch.use_mfg_unlocker || !streamline_present {
         return Ok(None);
     }
     if !launch.mfg_unlocker.as_os_str().is_empty() {

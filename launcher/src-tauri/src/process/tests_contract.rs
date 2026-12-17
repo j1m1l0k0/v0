@@ -422,6 +422,9 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let mut config = fixture(root);
+    let custom_mfg = root.join("custom-mfg.dll");
+    fs::write(&custom_mfg, b"dll").unwrap();
+    config.launch.mfg_unlocker = custom_mfg.clone();
     config.launch.dlss_preset = "K".into();
     config.launch.dlss_int8 = "m-int8".into();
     for vendor in [None, Some(0x1002), Some(0x8086)] {
@@ -430,10 +433,20 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
             let mut effective = config.clone();
             assert!(!configure_for_vendor(&mut effective, kind, vendor).unwrap());
             assert!(!effective.launch.use_mfg_unlocker);
+            assert!(effective.launch.mfg_unlocker.as_os_str().is_empty());
             assert_eq!(effective.launch.dlss_preset, "default");
             assert_eq!(effective.launch.dlss_int8, "off");
         }
     }
+    assert_eq!(
+        resolve_mfg_unlocker_for_vendor(root, root, &config.launch, true, Some(0x8086)).unwrap(),
+        None
+    );
+    assert_eq!(
+        resolve_mfg_unlocker_for_vendor(root, root, &config.launch, true, Some(0x10de)).unwrap(),
+        Some(custom_mfg)
+    );
+    config.launch.mfg_unlocker.clear();
     for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
         let mut effective = config.clone();
         assert!(configure_for_vendor(&mut effective, kind, Some(0x10de)).unwrap());

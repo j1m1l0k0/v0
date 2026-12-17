@@ -199,6 +199,18 @@ fn unlisted_resolution() -> Option<(u32, u32)> {
     (!larp_game::settings::title_lists(w, h)).then_some((w, h))
 }
 
+fn is_blocked_mfg_unlocker_mod(path: &Path, intel_gpu: bool) -> bool {
+    intel_gpu
+        && path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| {
+                stem.eq_ignore_ascii_case("mfgunlocker")
+                    || stem.eq_ignore_ascii_case("mfg-unlocker")
+                    || stem.eq_ignore_ascii_case("mfg_unlocker")
+            })
+}
+
 /// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), unless
 /// `LARP_NO_MODS=1`.
 pub fn load_mods() {
@@ -206,6 +218,7 @@ pub fn load_mods() {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return;
     }
+    let intel_gpu = larp_gpu::host_is_intel();
     let folders: Vec<Vec<PathBuf>> = mod_dirs()
         .iter()
         .filter_map(|dir| std::fs::read_dir(dir).ok())
@@ -213,7 +226,19 @@ pub fn load_mods() {
             entries
                 .flatten()
                 .map(|e| e.path())
-                .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
+                .filter(|p| {
+                    if !p.is_file() || !(has_ext(p, "dll") || has_ext(p, "asi")) {
+                        return false;
+                    }
+                    if is_blocked_mfg_unlocker_mod(p, intel_gpu) {
+                        tracing::info!(
+                            path = %p.display(),
+                            "mods: skipping MFG-Unlocker on Intel GPU (0x8086)"
+                        );
+                        return false;
+                    }
+                    true
+                })
                 .collect()
         })
         .collect();
@@ -281,5 +306,23 @@ mod tests {
             events,
             vec![ModEvent::Failed("m/ViceHook.dll".into(), 126), ModEvent::Loaded("m/x.asi".into())]
         );
+    }
+
+    #[test]
+    fn intel_gpu_blocks_mfg_unlocker_from_mods_folder() {
+        use super::is_blocked_mfg_unlocker_mod;
+        use std::path::Path;
+
+        for blocked in [
+            "mods/MFGUnlocker.dll",
+            "mods/mfgunlocker.asi",
+            "mods/MFG-Unlocker.dll",
+            "mods/mfg_unlocker.dll",
+        ] {
+            assert!(is_blocked_mfg_unlocker_mod(Path::new(blocked), true), "{blocked}");
+            assert!(!is_blocked_mfg_unlocker_mod(Path::new(blocked), false), "{blocked}");
+        }
+        assert!(!is_blocked_mfg_unlocker_mod(Path::new("mods/ViceHook.dll"), true));
+        assert!(!is_blocked_mfg_unlocker_mod(Path::new("mods/trainer.asi"), true));
     }
 }

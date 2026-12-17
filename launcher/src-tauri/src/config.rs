@@ -164,6 +164,15 @@ impl Default for LaunchOptions {
     }
 }
 
+impl LaunchOptions {
+    /// Completely clears `MFG-Unlocker` state on hardware where the feature is
+    /// forbidden (such as Intel GPUs, `0x8086`).
+    pub fn disable_mfg_unlocker(&mut self) {
+        self.use_mfg_unlocker = false;
+        self.mfg_unlocker.clear();
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Theme {

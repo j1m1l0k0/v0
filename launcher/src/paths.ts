@@ -79,6 +79,7 @@ async function refreshReady(): Promise<void> {
 
 function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Promise<boolean> {
   if (state.updateInstalling) return Promise.resolve(false)
+  if (key === 'mfgUnlocker' && state.hardware?.vendorId === 0x8086) return Promise.resolve(false)
   if (key !== 'cacheDir') return savePath(key, value)
   // The input's change event runs on blur, before Open receives its click.
   // Keep that edit's result even if validation finishes before the click.
@@ -206,6 +207,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
 
 async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<boolean | undefined> {
   if (state.updateInstalling || (key === 'larpExe' && state.boot?.platform && !state.boot.platform.pickers.some(([id]) => id === key))) return
+  if (key === 'mfgUnlocker' && state.hardware?.vendorId === 0x8086) return
   const revision = state.updateRevision
   const before = key === 'cacheDir' ? state.cacheEdit : undefined
   const field = pathFields.find(f => f.key === key)

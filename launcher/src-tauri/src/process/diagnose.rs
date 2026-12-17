@@ -78,7 +78,7 @@ pub(super) fn diagnose_exit(
     let code = guest_code(&tail).or_else(|| report.exit.code());
     let diagnostics = &report.diagnostics;
     // Keep the original diagnosis in launcher.log even when the UI offers recovery.
-    let message = diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail);
+    let message = diagnose_run_for_vendor(kind, code, diagnostics.panic.as_deref(), &tail, vendor);
     let startup = diagnostics.startup_error(kind, code, &tail);
     let crash = (kind == Kind::Play && !report.exit.success())
         .then(|| crash::classify(code, diagnostics, &tail, startup, vendor));
@@ -162,11 +162,28 @@ pub(super) fn removal_reason(header: &str) -> Option<&'static str> {
     }
 }
 
+fn intel_driver_module(module: &str) -> bool {
+    module.starts_with("igd12um")
+        || module.starts_with("igd10iumd")
+        || matches!(module, "igc64.dll" | "igdgmm64.dll" | "igdext64.dll")
+}
+
+#[cfg(test)]
 pub(super) fn diagnose_run(
     kind: Kind,
     code: Option<i32>,
     panic: Option<&str>,
     crash_tail: &str,
+) -> String {
+    diagnose_run_for_vendor(kind, code, panic, crash_tail, None)
+}
+
+pub(super) fn diagnose_run_for_vendor(
+    kind: Kind,
+    code: Option<i32>,
+    panic: Option<&str>,
+    crash_tail: &str,
+    vendor: Option<u32>,
 ) -> String {
     let Some(raw) = code else {
         return format!("{} ended unexpectedly", kind.label());
@@ -258,17 +275,24 @@ pub(super) fn diagnose_run(
             }.into()
         }
         0xC000_0005 => {
+            let intel = vendor == Some(0x8086) || intel_driver_module(module);
             if matches!(game_offset, Some(0x2215c35 | 0x23cf683)) {
                 "30-Second Hang Watchdog (0xC0000005): A game frame or shader/pipeline compile stalled for over 30s. Click Play again — compiled shaders are already saved. If it happens mid-game, close heavy background apps and check crashes.log.".into()
             } else if module == "amdxc64.dll" {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.".into()
-            } else if matches!(module, "nvwgf2umx.dll" | "sl.interposer.dll") || module.contains("mfgunlocker") {
+            } else if !intel && (matches!(module, "nvwgf2umx.dll" | "sl.interposer.dll") || module.contains("mfgunlocker")) {
                 "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
             } else if game_offset.is_some() {
                 if crate::platform::WRAPPED {
                     "Crash (0xC0000005 inside game code): Check free memory and verify the game files."
                 } else {
                     "Crash (0xC0000005 inside game code): Check that your Windows pagefile is System Managed (at least 2x RAM) and verify your game .rpf files are not corrupted."
+                }.into()
+            } else if intel {
+                if crate::platform::WRAPPED {
+                    "Crash (0xC0000005 access violation): Update your GPU driver and check crashes.log in Logs."
+                } else {
+                    "Crash (0xC0000005 access violation): Update your Intel Arc graphics driver, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder."
                 }.into()
             } else {
                 if crate::platform::WRAPPED {
@@ -296,7 +320,11 @@ pub(super) fn diagnose_run(
                 "Game Assertion / Breakpoint (0x80000003): Check data\\7952987A\\crashes.log for the +0x offset, or verify your game files.".into()
             }
         }
-        0xE06D_7363 => diagnose_cpp_exception(kind, crash_tail),
+        0xE06D_7363 => diagnose_cpp_exception_for_vendor(
+            kind,
+            crash_tail,
+            vendor == Some(0x8086) || intel_driver_module(module),
+        ),
         78 => {
             "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which the game requires (RTX 20-series / RX 6000-series or newer).".into()
         }
@@ -307,7 +335,11 @@ pub(super) fn diagnose_run(
 /// An unhandled C++ exception (0xE06D7363): thrown by the game or by a graphics
 /// component (driver, Streamline, frame generation). VODKA's crash line names
 /// what was thrown; it is shown, with a hint for the causes it points to.
-pub(super) fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
+pub(super) fn diagnose_cpp_exception_for_vendor(
+    kind: Kind,
+    crash_tail: &str,
+    intel: bool,
+) -> String {
     let lower = crash_tail.to_ascii_lowercase();
     let thrown = crash_tail
         .lines()
@@ -334,7 +366,7 @@ pub(super) fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
         message.push_str(&format!(" ({thrown})"));
     }
     message.push_str(". ");
-    let hint = if let Some(hint) = cpp_specific_hint(&lower) {
+    let hint = if let Some(hint) = cpp_specific_hint_for_vendor(&lower, intel) {
         hint
     } else if lower.lines().next().is_some_and(sdk_throw) {
         if crate::platform::WRAPPED {
@@ -342,6 +374,8 @@ pub(super) fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
         } else {
             "Direct3D 12 reported an invalid SDK configuration (0x887E0003). Check the Agility SDK under Components in System."
         }
+    } else if intel {
+        "Update your GPU driver, try with Frame Generation off, and click Play again. If it keeps happening, report it on GitHub with your logs (Logs -> Open Logs Folder)."
     } else {
         "Update your GPU driver, try with Frame Generation and Built-in MFG-Unlocker off, and click Play again. If it keeps happening, report it on GitHub with your logs (Logs -> Open Logs Folder)."
     };
@@ -356,6 +390,10 @@ pub(super) fn sdk_throw(line: &str) -> bool {
 }
 
 pub(super) fn cpp_specific_hint(lower: &str) -> Option<&'static str> {
+    cpp_specific_hint_for_vendor(lower, false)
+}
+
+fn cpp_specific_hint_for_vendor(lower: &str, intel: bool) -> Option<&'static str> {
     if lower.contains("887a0005") || lower.contains("887a0006") || lower.contains("887a0007") {
         Some(
             "The GPU driver reset: update your graphics driver, use Series S on 8 GB cards, and close browsers and overlays.",
@@ -369,7 +407,9 @@ pub(super) fn cpp_specific_hint(lower: &str) -> Option<&'static str> {
         } else {
             "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps."
         })
-    } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {
+    } else if !intel
+        && (lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx"))
+    {
         Some(
             "It came from DLSS / Frame Generation: turn off Built-in MFG-Unlocker or Frame Generation and update your NVIDIA driver.",
         )

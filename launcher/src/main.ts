@@ -535,6 +535,14 @@ async function main(): Promise<void> {
 async function detectHardware(): Promise<void> {
   try {
     state.hardware = await invoke<Hardware>('hardware_info')
+    if (state.hardware?.vendorId === 0x8086) {
+      state.config.launch.useMfgUnlocker = false
+      state.config.launch.mfgUnlocker = ''
+      if (state.boot?.defaultLaunch) {
+        state.boot.defaultLaunch.useMfgUnlocker = false
+        state.boot.defaultLaunch.mfgUnlocker = ''
+      }
+    }
   } finally {
     state.hardwarePending = false
     if (state.tab === 'Play') {

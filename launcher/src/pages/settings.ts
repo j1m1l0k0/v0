@@ -67,6 +67,7 @@ function refreshSettingsViewPreservingFocus(): void {
 }
 
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
+  if (state.hardware?.vendorId === 0x8086 && (key === 'useMfgUnlocker' || key === 'mfgUnlocker')) return
   Object.assign(state.config.launch, { [key]: value })
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? t('Resolution') : t(field?.label ?? key)
