@@ -29,6 +29,11 @@
 //!   is handed to the writer (a damaged one is counted and skipped), a name
 //!   the `.pak` already holds is skipped, and the writer's byte budget
 //!   bounds what is queued.
+//! - If another process owns the `.pak`'s writer lock, this one keeps the
+//!   loose files instead, exactly as before the `.pak`: it reads them, writes
+//!   new entries into the fanout (the same [`TAG`] record) and imports
+//!   nothing. It never opens the `.pak` for writing; the owner imports the
+//!   loose files on its next open.
 //! - Entries are handed by sharded workers (at the compiling workers'
 //!   priority while the title is held for its pipelines, below normal in
 //!   play) to the VFS writer, which appends them to the `.pak` and
@@ -68,6 +73,7 @@ use std::time::{Duration, Instant};
 
 use larp_pipeline::VfsStore;
 use larp_pipeline::pak_format::{KIND_PIPELINE, PakEntry};
+use larp_pipeline::vfs_writer::VfsError;
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// The cache's folder for pipelines: the entries in `blobs/` under it, the
@@ -513,34 +519,59 @@ fn invalidate_indexed(name: &str) {
     }
 }
 
-/// The `.pak` of the entries folder, opened on first use.
+/// How this process keeps the pipeline blobs.
+enum Layout {
+    /// This process owns the `.pak`'s writer.
+    Pak(Box<VfsStore>),
+    /// Another process owns it (or it could not be opened): the loose files
+    /// of the earlier layout are kept instead.
+    Loose,
+}
+
+/// Opens `dir`'s `.pak`, or says the loose files are to be used.
 ///
-/// `None` when no folder is configured or the `.pak` cannot be opened
-/// (another process holds its writer lock, an I/O error): the loose entries
-/// stay readable and new blobs are not kept this run. The first open also
-/// starts the one import of the loose files ([`import_once`]).
-fn vfs() -> Option<&'static VfsStore> {
-    static VFS: OnceLock<Option<VfsStore>> = OnceLock::new();
-    let store = VFS
-        .get_or_init(|| {
-            let dir = entries()?;
-            let path = dir.join(PAK);
-            match VfsStore::open(&path) {
-                Ok(store) => Some(store),
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        path = %path.display(),
-                        "pipeline blobs: the .pak is not opened, the loose entries stay as they are \
-                         and new blobs are not kept"
-                    );
-                    None
-                }
+/// Another instance holding the writer lock is not an error: this process
+/// keeps working on the loose files as before the `.pak`. It never opens the
+/// `.pak` for writing, never polls for the lock, and imports nothing. The
+/// `.pak` is not read in this mode either: the VFS has no reader that opens
+/// it without the writer lock.
+fn open_layout(dir: &Path) -> Layout {
+    let path = dir.join(PAK);
+    match VfsStore::open(&path) {
+        Ok(store) => Layout::Pak(Box::new(store)),
+        Err(e) => {
+            if matches!(e, VfsError::Busy { .. }) {
+                tracing::info!(
+                    path = %path.display(),
+                    "pipeline blobs: another instance owns the .pak, keeping the loose files"
+                );
+            } else {
+                tracing::warn!(
+                    error = %e,
+                    path = %path.display(),
+                    "pipeline blobs: the .pak is not opened, keeping the loose files"
+                );
             }
-        })
-        .as_ref()?;
-    import_once(store);
-    Some(store)
+            Layout::Loose
+        }
+    }
+}
+
+fn layout() -> Option<&'static Layout> {
+    static LAYOUT: OnceLock<Option<Layout>> = OnceLock::new();
+    LAYOUT.get_or_init(|| entries().map(open_layout)).as_ref()
+}
+
+/// The `.pak` this process owns, if it owns one. The first success starts the
+/// one import of the loose files ([`import_once`]).
+fn vfs() -> Option<&'static VfsStore> {
+    match layout()? {
+        Layout::Pak(store) => {
+            import_once(store);
+            Some(store)
+        }
+        Layout::Loose => None,
+    }
 }
 
 /// Starts the one import of the loose files into the `.pak`.
@@ -1261,6 +1292,8 @@ fn run_writer(
 }
 
 static FLUSH: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+static CREATED_DIRS: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn writer_count(logical: usize) -> usize {
     (logical / 4).clamp(2, 4)
@@ -1271,6 +1304,26 @@ fn shard(name: &str, count: usize) -> usize {
     let mut hash = DefaultHasher::new();
     name.hash(&mut hash);
     hash.finish() as usize % count
+}
+
+fn created_dirs() -> &'static RwLock<HashSet<PathBuf>> {
+    CREATED_DIRS.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn ensure_parent_dir(parent: &Path) -> std::io::Result<()> {
+    let cache = created_dirs();
+    if !cache
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(parent)
+    {
+        std::fs::create_dir_all(parent)?;
+        cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(parent.to_path_buf());
+    }
+    Ok(())
 }
 
 /// Hands `blob` to the writer, once the writers' queue has room for it
@@ -1362,10 +1415,13 @@ fn send(job: Job) -> bool {
                     &CREATED_WANTED,
                     |name, blob, replace| {
                         super::make::sync_worker_priority(super::make::bulk_building(), &mut current_bulk);
-                        if let (Some(dir), Some(store)) = (entries(), vfs()) {
-                            write(store, dir, disk_index(dir), &name, &blob, replace);
-                        } else {
-                            COUNTS.write_failed.fetch_add(1, Relaxed);
+                        if let Some(dir) = entries() {
+                            match vfs() {
+                                Some(store) => write(store, dir, disk_index(dir), &name, &blob, replace),
+                                // Another instance owns the `.pak`: the loose
+                                // fanout, exactly as before it.
+                                None => write_loose(dir, disk_index(dir), &name, &blob, replace),
+                            }
                         }
                         forget(&name, &blob);
                     },
@@ -1426,6 +1482,60 @@ fn write(store: &VfsStore, dir: &Path, index: &DiskIndex, name: &str, blob: &[u8
         Err(e) => {
             if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(error = %e, name, "pipeline blobs: an entry was not written");
+            }
+        }
+    }
+}
+
+/// Writes a loose entry of the earlier layout, for the process that does not
+/// own the `.pak` ([`Layout::Loose`]): a unique temporary file beside it,
+/// renamed when whole, so a file under an entry's name is always whole. The
+/// fanout is the only thing it writes; the `.pak` is never opened.
+fn write_loose(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) {
+    let _zone = larp_tracy::zone!("pipeline blob: write");
+    let path = path_of(dir, name);
+    let key = parse_hex(name);
+    if !replace && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
+        if let Some(key) = key {
+            index.insert(key);
+        }
+        return;
+    }
+    let began = Instant::now();
+    let seq = TMP_SEQ.fetch_add(1, Relaxed);
+    let tmp = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        let parent = path.parent().expect("blob path has a parent");
+        ensure_parent_dir(parent)?;
+        let mut file = match std::fs::File::create(&tmp) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                created_dirs()
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(parent);
+                ensure_parent_dir(parent)?;
+                std::fs::File::create(&tmp)?
+            }
+            result => result?,
+        };
+        use std::io::Write;
+        file.write_all(&record(blob))?;
+        drop(file);
+        std::fs::rename(&tmp, &path)
+    })();
+    COUNTS.write.add(began.elapsed());
+    match written {
+        Ok(()) => {
+            if let Some(key) = key {
+                index.insert(key);
+            }
+            COUNTS.written.fetch_add(1, Relaxed);
+            COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
             }
         }
     }
@@ -1880,6 +1990,57 @@ mod tests {
         let third = import_legacy(&store, &root);
         assert_eq!((third.imported, third.present), (0, 1));
         store.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_busy_pak_lock_falls_back_to_loose_files() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = scratch("pak-busy");
+        // The first instance owns the `.pak` and has written one entry.
+        let owner = open_store(&root);
+        let index = DiskIndex::scan(&root);
+        write(&owner, &root, &index, "a00102030405060708090a0b0c0d0e0f", b"the owner's blob", false);
+        owner.flush().unwrap();
+        owner.shutdown().unwrap();
+        let pak = std::fs::read(root.join(PAK)).unwrap();
+
+        // A loose entry the fallback still reads (and must not import).
+        let legacy = "b00102030405060708090a0b0c0d0e0f";
+        loose(&root, legacy, &record(b"a loose blob"));
+
+        // The second instance cannot take the lock.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .share_mode(0)
+            .open(root.join(format!("{PAK}.lock")))
+            .unwrap();
+        let layout = open_layout(&root);
+        assert!(matches!(&layout, Layout::Loose), "a busy lock is the loose fallback, not an error");
+
+        // The `.pak` is neither written nor imported into: not a byte changes.
+        assert_eq!(std::fs::read(root.join(PAK)).unwrap(), pak, "the fallback leaves the .pak alone");
+
+        // Reads keep finding the loose entries.
+        assert_eq!(&*read_blob(read_from(None, Some(&root), legacy)), b"a loose blob");
+
+        // And new blobs go to the fanout, as before the `.pak`.
+        let fresh = "c00102030405060708090a0b0c0d0e0f";
+        write_loose(&root, &index, fresh, b"a new loose blob", false);
+        assert!(path_of(&root, fresh).is_file());
+        assert_eq!(&*read_blob(read_file(&root, fresh)), b"a new loose blob");
+
+        // The owner's pak still holds just its one entry.
+        let data = std::fs::read(root.join(PAK)).unwrap();
+        let (_, entries) = larp_pipeline::pak_format::open_toc(&data).unwrap();
+        assert_eq!(entries.len(), 1);
+
+        drop(layout);
+        drop(lock);
         let _ = std::fs::remove_dir_all(&root);
     }
 

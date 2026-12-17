@@ -215,6 +215,41 @@ test('a failed runner save cannot redirect a later update or unrelated write', a
   await update
 })
 
+test('a saved core path is re-read so the field shows the resolved runner', async () => {
+  const s = fixture()
+  const input = { value: '', title: '' }
+  s.el = id => id === 'path-larpExe' ? input : null
+  s.flashSaved = () => {}
+  s.refreshRuntimes = () => {}
+  s.refreshReady = async () => {}
+  const editing = s.changePath('larpExe', 'F:/game/game_scarlett_master.exe')
+  assert.equal(s.requests[0].command, 'check_path')
+  assert.equal(s.requests[0].args.path, 'F:/game/game_scarlett_master.exe')
+  s.requests[0].resolve()
+  await tick()
+  assert.equal(s.requests[1].command, 'save_config')
+  assert.equal(s.requests[1].args.config.paths.larpExe, 'F:/game/game_scarlett_master.exe')
+  s.requests[1].resolve()
+  await tick()
+  assert.equal(s.requests[2].command, 'bootstrap')
+  s.requests[2].resolve({ config: { paths: { larpExe: 'F:/game/vodka.exe' } } })
+  assert.equal(await editing, true)
+  assert.equal(s.config.paths.larpExe, 'F:/game/vodka.exe')
+  assert.equal(input.value, 'F:/game/vodka.exe')
+})
+
+test('a rejected core path keeps the backend error and is not re-read', async () => {
+  const s = fixture()
+  const input = { value: 'F:/game/game_scarlett_master.exe', title: '' }
+  s.el = id => id === 'path-larpExe' ? input : null
+  const editing = s.changePath('larpExe', 'F:/game/game_scarlett_master.exe')
+  s.requests[0].reject('vodka.exe must be in the same folder')
+  assert.equal(await editing, false)
+  assert.equal(s.requests.length, 1)
+  assert.equal(s.notices.at(-1), 'vodka.exe must be in the same folder')
+  assert.equal(s.config.paths.larpExe, core)
+})
+
 test('rollback drains nested writes and ignores late path validation and stale picker replies', async () => {
   const s = fixture(), picker = Promise.withResolvers(), pendingConfig = Promise.withResolvers()
   s.open = () => picker.promise

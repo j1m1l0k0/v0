@@ -22,35 +22,38 @@
 //! the list outlives a change to how those subobjects are read, and a
 //! change to the translator. A subobject type the reading newly takes is
 //! not in the records written before: the runs after such a change list
-//! those creations again, and the files are then to be deleted for a run
-//! to write anew.
+//! those creations again, and the owner `.pak` is then to be deleted for a
+//! run to write anew.
 //!
-//! Three files beside the pipelines' blobs. [`FILE`]: [`TAG`], then each record
-//! behind its length. [`SHADERS_FILE`]: the containers the records name.
-//! [`QUADS_FILE`]: the keys of the pipelines a draw asked a quad mask
-//! variant of, which the title says only at the draw ([`note_quad`]). A
-//! run appends what the files lack; creations are told apart by the key a
-//! title pipeline has across runs (`make::key_of`: the title's bytes can
-//! differ in their padding). The creating thread only puts its record
-//! aside ([`note`]); the files are read and written by whoever saves
-//! ([`save`]: the blobs' writer, and the end). The first save indexes the
-//! files a record at a time, keeping only their keys. A file's
-//! reading ends at the first record that does not read (one a kill cut
-//! short), and the next append writes over it.
+//! The structures live in one VODKAPAK file, `<cache dir>/cache.pak`, read
+//! and written through the VFS ([`cache_pak`]): one entry per creation
+//! under its folded key (the full key in the entry's metadata, verified on
+//! read), one per shader container under its BLAKE3 prefix (verified
+//! again), the quad and drawn hints as one key set each, and an index of
+//! the entries' order. The loose files of the earlier layout ([`FILE`],
+//! [`SHADERS_FILE`], [`QUADS_FILE`], [`DRAWN_FILE`]) are imported on the
+//! first open, a record at a time and never modified: a torn or rejected
+//! record ends the reading exactly as it ended the save index.
+//! Creating threads only put their record aside ([`note`]); whoever saves
+//! ([`save`]: the blobs' writer, and the end) appends what the `.pak`
+//! lacks; creations are told apart by the key a title pipeline has across
+//! runs (`make::key_of`: the title's bytes can differ in their padding).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak};
 
+use larp_pipeline::VfsStore;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::PCSTR;
 
 use super::Shader;
+use super::cache_pak::{self, Kind, as_io};
 use super::host::GraphicsState;
 
 const FILE: &str = "created-pipelines.bin";
@@ -223,34 +226,314 @@ pub(crate) fn waiting() -> bool {
         })
 }
 
+/// The owner `.pak`'s entry names for the creation and shader indexes.
+const CREATED_INDEX: &[u8] = b"created-pipelines";
+const SHADER_INDEX: &[u8] = b"created-shaders";
+/// Its entry names for the quad and drawn key sets.
+const QUADS_SET: &[u8] = b"quad-pipelines";
+const DRAWN_SET: &[u8] = b"drawn-pipelines";
+
+/// How many entries an import queues before it flushes, bounding the
+/// writer's pending payloads.
+const IMPORT_CHECKPOINT: usize = 4096;
+
 /// The files as the saves of this run know them: the keys of the list's
-/// records, the hashes of the stored containers, each file's length up to
-/// its last whole record, and the pipelines with a quad mask variant.
+/// records, the hashes of the stored containers, the pipelines with a quad
+/// mask variant or drawn, and the payloads of their indexes.
 struct Disk {
     keys: HashSet<String>,
-    whole: u64,
-    shaders: HashSet<String>,
-    shaders_whole: u64,
+    created_index: Vec<u8>,
+    shaders: HashSet<[u8; 16]>,
+    shader_index: Vec<u8>,
     quads: HashSet<String>,
+    quads_text: Vec<u8>,
     drawn: HashSet<String>,
+    drawn_text: Vec<u8>,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 
 const IO_BUFFER: usize = 1024 * 1024;
 
-/// A missing file has no entries. Propagate other errors so a subsequent
-/// save retries the scan before truncating either file.
-fn index_file(path: &Path, tag: &[u8; 8], key: fn(&[u8]) -> Option<String>) -> io::Result<(HashSet<String>, u64)> {
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((HashSet::new(), 0)),
-        Err(e) => return Err(e),
-    };
-    index_records(BufReader::with_capacity(IO_BUFFER, file), tag, key)
+/// The entry of `kind`/`identity` with `meta`; a read error is a miss, as a
+/// missing file was.
+fn entry(store: &VfsStore, kind: Kind, identity: &[u8], meta: [u64; 2]) -> Option<Vec<u8>> {
+    match cache_pak::read(store, kind, identity, meta) {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!(error = %e, "pipeline cache: an entry is not read");
+            None
+        }
+    }
 }
 
+fn index_identities(payload: &[u8]) -> impl DoubleEndedIterator<Item = [u8; 16]> + '_ {
+    payload.chunks_exact(16).map(|bytes| bytes.try_into().expect("sixteen bytes"))
+}
+
+fn index_keys(payload: &[u8]) -> HashSet<String> {
+    index_identities(payload).map(|identity| cache_pak::to_hex(&identity)).collect()
+}
+
+/// The identities of `payload` in file order, keeping only the last record of
+/// each: the newest record of a key wins, wherever it is.
+fn last_records(payload: &[u8]) -> Vec<[u8; 16]> {
+    let mut seen = HashSet::new();
+    let mut kept = Vec::new();
+    for identity in index_identities(payload).rev() {
+        if seen.insert(identity) {
+            kept.push(identity);
+        }
+    }
+    kept.reverse();
+    kept
+}
+
+fn load_disk(store: &VfsStore) -> io::Result<Disk> {
+    let created_index = cache_pak::read(store, Kind::CreatedIndex, CREATED_INDEX, [0; 2])
+        .map_err(as_io)?
+        .unwrap_or_default();
+    let shader_index =
+        cache_pak::read(store, Kind::ShaderIndex, SHADER_INDEX, [0; 2]).map_err(as_io)?.unwrap_or_default();
+    let quads_text = cache_pak::read(store, Kind::Quad, QUADS_SET, [0; 2]).map_err(as_io)?.unwrap_or_default();
+    let drawn_text = cache_pak::read(store, Kind::Drawn, DRAWN_SET, [0; 2]).map_err(as_io)?.unwrap_or_default();
+    Ok(Disk {
+        keys: index_keys(&created_index),
+        created_index,
+        shaders: index_identities(&shader_index).collect(),
+        shader_index,
+        quads: read_key_lines(quads_text.as_slice()),
+        quads_text,
+        drawn: read_key_lines(drawn_text.as_slice()),
+        drawn_text,
+    })
+}
+
+/// What an import of one loose structure found.
+#[derive(Default)]
+struct Imported {
+    /// Put in the `.pak` now.
+    imported: u64,
+    /// Already there (an earlier import or a write since).
+    present: u64,
+    /// Damaged records or lines, left alone.
+    corrupt: u64,
+    /// Not read, or the writer would not take them.
+    failed: u64,
+}
+
+impl Imported {
+    fn say(&self, structure: &str) {
+        if self.imported + self.present + self.corrupt + self.failed == 0 {
+            return;
+        }
+        tracing::info!(
+            structure,
+            imported = self.imported,
+            already = self.present,
+            corrupt = self.corrupt,
+            failed = self.failed,
+            "pipeline cache: the loose entries are imported into the owner .pak (the loose files stay)"
+        );
+    }
+}
+
+/// Imports the loose creation list, shader containers and quad/drawn hints
+/// into the owner `.pak`, once per file state ([`cache_pak::marker_matches`]).
+/// The loose files are only read: never modified, renamed or removed.
+pub(super) fn import_legacy(store: &VfsStore) {
+    let Some(dir) = super::blobs::dir() else { return };
+    import_legacy_from(store, dir);
+}
+
+/// [`import_legacy`] for an explicit folder, as the tests drive it.
+fn import_legacy_from(store: &VfsStore, dir: &Path) {
+    // The writer's flush drops queued entries it finds published by
+    // metadata alone: no other structure may write between a batch and its
+    // flush (`cache_pak::lock`).
+    let _commit = cache_pak::lock();
+    import_created(store, dir);
+    import_containers(store, dir);
+    import_keys(store, &dir.join(QUADS_FILE), Kind::Quad, QUADS_SET);
+    import_keys(store, &dir.join(DRAWN_FILE), Kind::Drawn, DRAWN_SET);
+    // Persist the last entries and markers, and settle the queued copies.
+    if let Err(e) = store.flush() {
+        tracing::warn!(error = %e, "pipeline cache: the imported entries are not flushed");
+    }
+}
+
+fn import_created(store: &VfsStore, dir: &Path) {
+    let path = dir.join(FILE);
+    let Some(stamp) = cache_pak::file_stamp(&path) else { return };
+    if cache_pak::marker_matches(store, FILE.as_bytes(), stamp) {
+        return;
+    }
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::warn!(error = %e, path = %path.display(), "pipeline creations: the loose list is not read");
+            return;
+        }
+    };
+    let mut found = Imported::default();
+    let mut index = entry(store, Kind::CreatedIndex, CREATED_INDEX, [0; 2]).unwrap_or_default();
+    let mut present: HashSet<[u8; 16]> = index_identities(&index).collect();
+    let mut added = Vec::new();
+    let mut since_checkpoint = 0usize;
+    let mut stopped = false;
+    let read = read_records(BufReader::with_capacity(IO_BUFFER, file), TAG, |body| {
+        let Some(key) = indexed_key(body) else {
+            found.corrupt += 1;
+            return false;
+        };
+        let Some(identity) = cache_pak::hex16(&key) else {
+            found.corrupt += 1;
+            return false;
+        };
+        let meta = cache_pak::meta(&identity);
+        if present.contains(&identity) || cache_pak::occupied(store, Kind::Created, &identity, meta) {
+            found.present += 1;
+            return true;
+        }
+        match cache_pak::write(store, Kind::Created, &identity, meta, std::mem::take(body)) {
+            Ok(()) => {
+                found.imported += 1;
+                present.insert(identity);
+                added.extend_from_slice(&identity);
+                since_checkpoint += 1;
+                if since_checkpoint == IMPORT_CHECKPOINT {
+                    since_checkpoint = 0;
+                    if let Err(e) = store.flush() {
+                        tracing::warn!(error = %e, "pipeline creations: the import is not written");
+                        stopped = true;
+                        return false;
+                    }
+                }
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "pipeline creations: an entry is not written");
+                stopped = true;
+                false
+            }
+        }
+    });
+    if let Err(e) = read {
+        tracing::warn!(error = %e, path = %path.display(), "pipeline creations: the loose list is not read");
+        return;
+    }
+    if !added.is_empty() {
+        index.extend_from_slice(&added);
+        if let Err(e) = cache_pak::write(store, Kind::CreatedIndex, CREATED_INDEX, [0; 2], index) {
+            tracing::warn!(error = %e, "pipeline creations: the index is not written");
+            return;
+        }
+    }
+    // The reading stopped at a torn or rejected record, exactly as the save
+    // index did; the marker keeps the next open from scanning it again.
+    if !stopped && let Err(e) = cache_pak::set_marker(store, FILE.as_bytes(), stamp) {
+        tracing::warn!(error = %e, "pipeline creations: the import marker is not written");
+    }
+    found.say(FILE);
+}
+
+fn import_containers(store: &VfsStore, dir: &Path) {
+    let path = dir.join(SHADERS_FILE);
+    let Some(stamp) = cache_pak::file_stamp(&path) else { return };
+    if cache_pak::marker_matches(store, SHADERS_FILE.as_bytes(), stamp) {
+        return;
+    }
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::warn!(error = %e, path = %path.display(), "pipeline shaders: the loose list is not read");
+            return;
+        }
+    };
+    let mut found = Imported::default();
+    let mut index = entry(store, Kind::ShaderIndex, SHADER_INDEX, [0; 2]).unwrap_or_default();
+    let mut present: HashSet<[u8; 16]> = index_identities(&index).collect();
+    let mut added = Vec::new();
+    let mut since_checkpoint = 0usize;
+    let mut stopped = false;
+    let read = read_records(BufReader::with_capacity(IO_BUFFER, file), SHADERS_TAG, |body| {
+        let identity = shader_identity(body);
+        let meta = cache_pak::meta(&identity);
+        if present.contains(&identity) || cache_pak::occupied(store, Kind::Shader, &identity, meta) {
+            found.present += 1;
+            return true;
+        }
+        match cache_pak::write(store, Kind::Shader, &identity, meta, std::mem::take(body)) {
+            Ok(()) => {
+                found.imported += 1;
+                present.insert(identity);
+                added.extend_from_slice(&identity);
+                since_checkpoint += 1;
+                if since_checkpoint == IMPORT_CHECKPOINT {
+                    since_checkpoint = 0;
+                    if let Err(e) = store.flush() {
+                        tracing::warn!(error = %e, "pipeline shaders: the import is not written");
+                        stopped = true;
+                        return false;
+                    }
+                }
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "pipeline shaders: an entry is not written");
+                stopped = true;
+                false
+            }
+        }
+    });
+    if let Err(e) = read {
+        tracing::warn!(error = %e, path = %path.display(), "pipeline shaders: the loose list is not read");
+        return;
+    }
+    if !added.is_empty() {
+        index.extend_from_slice(&added);
+        if let Err(e) = cache_pak::write(store, Kind::ShaderIndex, SHADER_INDEX, [0; 2], index) {
+            tracing::warn!(error = %e, "pipeline shaders: the index is not written");
+            return;
+        }
+    }
+    if !stopped && let Err(e) = cache_pak::set_marker(store, SHADERS_FILE.as_bytes(), stamp) {
+        tracing::warn!(error = %e, "pipeline shaders: the import marker is not written");
+    }
+    found.say(SHADERS_FILE);
+}
+
+fn import_keys(store: &VfsStore, path: &Path, kind: Kind, identity: &[u8]) {
+    let Ok(file) = std::fs::File::open(path) else { return };
+    let (keys, skipped) = read_key_lines_counted(BufReader::with_capacity(IO_BUFFER, file));
+    if skipped > 0 {
+        tracing::info!(
+            skipped,
+            path = %path.display(),
+            "pipeline cache: lines that are not a 32-hex key are skipped"
+        );
+    }
+    if keys.is_empty() {
+        return;
+    }
+    let text = entry(store, kind, identity, [0; 2]).unwrap_or_default();
+    let mut present = read_key_lines(text.as_slice());
+    let before = present.len();
+    present.extend(keys);
+    if present.len() == before {
+        return;
+    }
+    let mut sorted: Vec<_> = present.into_iter().collect();
+    sorted.sort_unstable();
+    let text = text_with_keys(Vec::new(), &sorted);
+    if let Err(e) = cache_pak::write(store, kind, identity, [0; 2], text) {
+        tracing::warn!(error = %e, path = %path.display(), "pipeline cache: the key list is not written");
+    }
+}
+
+
 /// The save index leaves the record buffer in place for the next read.
+#[cfg(test)]
 fn index_records(
     input: impl Read,
     tag: &[u8; 8],
@@ -315,82 +598,32 @@ fn read_records(
     Ok(whole)
 }
 
-fn load_disk(dir: &Path) -> io::Result<Disk> {
-    let (keys, whole) = index_file(&dir.join(FILE), TAG, indexed_key)?;
-    let (shaders, shaders_whole) = index_file(&dir.join(SHADERS_FILE), SHADERS_TAG, |body| {
-        Some(blake3::hash(body).to_hex()[..16].to_owned())
-    })?;
-    Ok(Disk {
-        keys,
-        whole,
-        shaders,
-        shaders_whole,
-        quads: read_keys(&dir.join(QUADS_FILE)),
-        drawn: read_keys(&dir.join(DRAWN_FILE)),
-    })
-}
-
-/// Writes `bodies`, each behind its length, at `whole` of the file at
-/// `path` (behind `tag` in a new file); the file's length then.
-fn append<'a>(path: &Path, whole: u64, tag: &[u8; 8], bodies: impl Iterator<Item = &'a [u8]>) -> std::io::Result<u64> {
-    let mut file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
-    file.set_len(whole)?;
-    file.seek(SeekFrom::End(0))?;
-    let mut out = BufWriter::with_capacity(IO_BUFFER, file);
-    if whole == 0 {
-        out.write_all(tag)?;
-    }
-    for body in bodies {
-        let len = u32::try_from(body.len()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
-        out.write_all(&len.to_le_bytes())?;
-        out.write_all(body)?;
-    }
-    out.flush()?;
-    out.get_ref().sync_data()?;
-    out.stream_position()
-}
-
-/// Keep the text lists streaming too. Repeated lines after a failed
-/// append are harmless because the reader collects them into a set.
-fn append_keys(path: &Path, keys: &[String]) -> io::Result<()> {
-    let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
-    // A kill can cut the last line short. End it so the next key stands
-    // alone, preserving even a complete key missing only its newline.
-    let torn = file.seek(SeekFrom::End(0))? > 0 && {
-        file.seek(SeekFrom::End(-1))?;
-        let mut last = [0];
-        file.read_exact(&mut last)?;
-        last != [b'\n']
-    };
-    let mut out = BufWriter::new(file);
-    if torn {
-        out.write_all(b"\n")?;
-    }
-    for key in keys {
-        writeln!(out, "{key}")?;
-    }
-    out.flush()
-}
-
 fn read_keys(path: &Path) -> HashSet<String> {
     let Ok(file) = std::fs::File::open(path) else { return HashSet::new() };
     read_key_lines(BufReader::new(file))
 }
 
 // Adapted from hodenbaer #1521 (dd6bfd84), following HailLucifer666 #1090.
-fn read_key_lines(mut reader: impl BufRead) -> HashSet<String> {
+fn read_key_lines(reader: impl BufRead) -> HashSet<String> {
+    read_key_lines_counted(reader).0
+}
+
+/// [`read_key_lines`], with how many lines were not a 32-hex-digit key.
+fn read_key_lines_counted(mut reader: impl BufRead) -> (HashSet<String>, u64) {
     // Both files contain the 32 lowercase hex digits of key_of or quad_key.
     // A corrupt line must neither end the scan at an invalid UTF-8 byte nor
     // grow the line buffer indefinitely. Accept LF, CRLF and a whole final
     // key without a terminator. Stop on a real read error.
     const MAX_LINE: usize = 32 + 2 + 1; // key, CRLF, and one byte to detect an overlong line
     let mut keys = HashSet::new();
+    let mut skipped = 0u64;
     let mut buf = Vec::with_capacity(MAX_LINE);
     loop {
         buf.clear();
         match (&mut reader).take(MAX_LINE as u64).read_until(b'\n', &mut buf) {
             Ok(0) | Err(_) => break,
             Ok(MAX_LINE) => {
+                skipped += 1;
                 if !buf.ends_with(b"\n") && reader.skip_until(b'\n').is_err() {
                     break;
                 }
@@ -404,18 +637,34 @@ fn read_key_lines(mut reader: impl BufRead) -> HashSet<String> {
             if !keys.contains(key) {
                 keys.insert(key.to_owned());
             }
+        } else {
+            skipped += 1;
         }
     }
-    keys
+    (keys, skipped)
 }
 
-/// Appends what was put aside and the files lack: the containers first,
-/// so that the list names no shader the store has not. How many creations
-/// it wrote and how many the list holds then; `None` with no cache folder
-/// or nothing put aside. What a failed write leaves unwritten is put aside
-/// again.
+/// The 16-byte identity of a shader container: the first 16 bytes of its
+/// BLAKE3, held by the shader index and the entry's metadata.
+fn shader_identity(container: &[u8]) -> [u8; 16] {
+    blake3::hash(container).as_bytes()[..16].try_into().expect("sixteen bytes")
+}
+
+fn text_with_keys(mut text: Vec<u8>, keys: &[String]) -> Vec<u8> {
+    for key in keys {
+        text.extend_from_slice(key.as_bytes());
+        text.push(b'\n');
+    }
+    text
+}
+
+/// Appends what was put aside and the `.pak` lacks: the containers first,
+/// so that the list names no shader the store has not. How many creations it
+/// wrote and how many the list holds then; `None` with no cache folder, an
+/// owner `.pak` another instance holds, or nothing put aside. What a failed
+/// write leaves unwritten is put aside again.
 pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
-    let dir = super::blobs::dir()?;
+    let store = super::cache_pak::store()?;
     // Held over the writes: one save at a time.
     let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
     let disk = match disk.as_mut() {
@@ -423,7 +672,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         None if !waiting() => return None,
         // A metadata checkpoint can beat the first blob writer, and some
         // drivers never return a blob. The history needs its own directory.
-        None => match std::fs::create_dir_all(dir).and_then(|()| load_disk(dir)) {
+        None => match load_disk(store) {
             Ok(index) => disk.insert(index),
             Err(e) => return Some(Err(e)),
         },
@@ -441,59 +690,107 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_drawn.is_empty() {
         return None;
     }
-    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
+    let new_shaders: Vec<_> =
+        fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&shader_identity(&s.container))).collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
     let new_drawn: Vec<_> = fresh_drawn.into_iter().filter(|key| !disk.drawn.contains(key)).collect();
-    let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>| {
+    let put_back = |new_shaders: Vec<Arc<Shader>>,
+                    new: Vec<(String, Vec<u8>)>,
+                    new_quads: Vec<String>,
+                    new_drawn: Vec<String>| {
         if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
-            noted.fresh.extend::<Vec<_>>(new);
+            noted.fresh_shaders.extend(new_shaders);
+            noted.fresh.extend(new);
             noted.fresh_quads.extend(new_quads);
             noted.fresh_drawn.extend(new_drawn);
         }
     };
+    // The writer's flush drops queued entries it finds published by
+    // metadata alone: no other structure may write between a batch and its
+    // flush (`cache_pak::lock`).
+    let _commit = super::cache_pak::lock();
     if !new_shaders.is_empty() {
-        let bodies = new_shaders.iter().map(|s| s.container.as_slice());
-        match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, bodies) {
-            Ok(whole) => {
-                disk.shaders_whole = whole;
-                disk.shaders.extend(new_shaders.into_iter().map(|s| s.hash.clone()));
-            }
-            Err(e) => {
-                put_back(new_shaders, new, new_quads, new_drawn);
-                return Some(Err(e));
-            }
-        }
-    }
-    if !new.is_empty() {
-        match append(&dir.join(FILE), disk.whole, TAG, new.iter().map(|(_, body)| body.as_slice())) {
-            Ok(whole) => disk.whole = whole,
-            Err(e) => {
-                put_back(Vec::new(), new, new_quads, new_drawn);
-                return Some(Err(e));
+        let mut index = disk.shader_index.clone();
+        let mut failed = None;
+        for shader in &new_shaders {
+            let identity = shader_identity(&shader.container);
+            let meta = cache_pak::meta(&identity);
+            match cache_pak::write(store, Kind::Shader, &identity, meta, shader.container.clone()) {
+                Ok(()) => index.extend_from_slice(&identity),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
             }
         }
+        if failed.is_none()
+            && let Err(e) = cache_pak::write(store, Kind::ShaderIndex, SHADER_INDEX, [0; 2], index.clone())
+        {
+            failed = Some(e);
+        }
+        if let Some(e) = failed {
+            put_back(new_shaders, new, new_quads, new_drawn);
+            return Some(Err(as_io(e)));
+        }
+        disk.shader_index = index;
+        disk.shaders.extend(new_shaders.iter().map(|shader| shader_identity(&shader.container)));
     }
     let count = new.len();
-    disk.keys.extend(new.into_iter().map(|(key, _)| key));
+    if !new.is_empty() {
+        let mut index = disk.created_index.clone();
+        let mut failed = None;
+        for (key, body) in &new {
+            let Some(identity) = cache_pak::hex16(key) else { continue };
+            let meta = cache_pak::meta(&identity);
+            match cache_pak::write(store, Kind::Created, &identity, meta, body.clone()) {
+                Ok(()) => index.extend_from_slice(&identity),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        if failed.is_none()
+            && let Err(e) = cache_pak::write(store, Kind::CreatedIndex, CREATED_INDEX, [0; 2], index.clone())
+        {
+            failed = Some(e);
+        }
+        if let Some(e) = failed {
+            put_back(Vec::new(), new, new_quads, new_drawn);
+            return Some(Err(as_io(e)));
+        }
+        disk.created_index = index;
+        disk.keys.extend(new.into_iter().map(|(key, _)| key));
+    }
     if !new_quads.is_empty() {
-        match append_keys(&dir.join(QUADS_FILE), &new_quads) {
-            Ok(()) => disk.quads.extend(new_quads),
+        let text = text_with_keys(disk.quads_text.clone(), &new_quads);
+        match cache_pak::write(store, Kind::Quad, QUADS_SET, [0; 2], text.clone()) {
+            Ok(()) => {
+                disk.quads_text = text;
+                disk.quads.extend(new_quads);
+            }
             Err(e) => {
                 put_back(Vec::new(), Vec::new(), new_quads, new_drawn);
-                return Some(Err(e));
+                return Some(Err(as_io(e)));
             }
         }
     }
     if !new_drawn.is_empty() {
-        match append_keys(&dir.join(DRAWN_FILE), &new_drawn) {
-            Ok(()) => disk.drawn.extend(new_drawn),
+        let text = text_with_keys(disk.drawn_text.clone(), &new_drawn);
+        match cache_pak::write(store, Kind::Drawn, DRAWN_SET, [0; 2], text.clone()) {
+            Ok(()) => {
+                disk.drawn_text = text;
+                disk.drawn.extend(new_drawn);
+            }
             Err(e) => {
                 put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn);
-                return Some(Err(e));
+                return Some(Err(as_io(e)));
             }
         }
+    }
+    if let Err(e) = store.flush() {
+        return Some(Err(as_io(e)));
     }
     Some(Ok((count, disk.keys.len())))
 }
@@ -606,9 +903,54 @@ pub(crate) fn selected_containers(needed: &HashSet<&str>) -> HashMap<String, Sto
 }
 
 fn load_containers(needed: Option<&HashSet<&str>>) -> HashMap<String, StoredShader> {
+    if let Some(store) = super::cache_pak::store() {
+        return load_containers_pak(store, needed);
+    }
     let Some(dir) = super::blobs::dir() else { return HashMap::new() };
     let Ok(file) = std::fs::File::open(dir.join(SHADERS_FILE)) else { return HashMap::new() };
     parse_shaders(BufReader::with_capacity(IO_BUFFER, file), needed).unwrap_or_default().0
+}
+
+/// The containers the owner `.pak`'s shader index names, in bounded
+/// batches: a container is verified against the identity that named it
+/// before it is kept.
+fn load_containers_pak(store: &VfsStore, needed: Option<&HashSet<&str>>) -> HashMap<String, StoredShader> {
+    let Some(index) = entry(store, Kind::ShaderIndex, SHADER_INDEX, [0; 2]) else { return HashMap::new() };
+    let mut stored = HashMap::new();
+    let mut batch = Vec::new();
+    let mut bytes = 0;
+    for identity in index_identities(&index) {
+        let Some(container) = entry(store, Kind::Shader, &identity, cache_pak::meta(&identity)) else { continue };
+        bytes += container.len();
+        batch.push((identity, container));
+        if batch.len() == BATCH_RECORDS || bytes >= BATCH_BYTES {
+            index_stored_batch(&mut stored, &mut batch, needed);
+            bytes = 0;
+        }
+    }
+    index_stored_batch(&mut stored, &mut batch, needed);
+    stored
+}
+
+/// Keeps the verified containers of a batch: a later record of a key wins,
+/// and only requested ones are kept when a filter is given.
+fn index_stored_batch(
+    stored: &mut HashMap<String, StoredShader>,
+    batch: &mut Vec<([u8; 16], Vec<u8>)>,
+    needed: Option<&HashSet<&str>>,
+) {
+    for (identity, container) in batch.drain(..) {
+        let hash = blake3::hash(&container);
+        if hash.as_bytes()[..16] != identity[..] {
+            // The index named another container under this fold: a miss.
+            continue;
+        }
+        let hex = hash.to_hex();
+        let key = &hex[..16];
+        if needed.is_none_or(|keys| keys.contains(key)) {
+            stored.insert(key.to_owned(), StoredShader::Bytes(hash, container));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -803,14 +1145,27 @@ mod replay_tests {
 /// The keys of the pipelines a draw of some run asked a quad mask variant
 /// of.
 pub(crate) fn quads() -> HashSet<String> {
-    let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    read_keys(&dir.join(QUADS_FILE))
+    read_list(Kind::Quad, QUADS_SET, QUADS_FILE)
 }
 
 /// The keys of the graphics pipelines actually drawn in earlier runs.
 pub(crate) fn drawn() -> HashSet<String> {
+    read_list(Kind::Drawn, DRAWN_SET, DRAWN_FILE)
+}
+
+/// One key set from the owner `.pak`, or the loose list when it is not open.
+fn read_list(kind: Kind, identity: &[u8], file: &str) -> HashSet<String> {
+    read_list_in(super::cache_pak::store(), kind, identity, file)
+}
+
+fn read_list_in(store: Option<&VfsStore>, kind: Kind, identity: &[u8], file: &str) -> HashSet<String> {
+    if let Some(store) = store {
+        return entry(store, kind, identity, [0; 2])
+            .map(|text| read_key_lines(text.as_slice()))
+            .unwrap_or_default();
+    }
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    read_keys(&dir.join(DRAWN_FILE))
+    read_keys(&dir.join(file))
 }
 
 type Shaders = Vec<(&'static str, String)>;
@@ -1002,7 +1357,7 @@ fn indexed_key(body: &[u8]) -> Option<String> {
     Some(record_key(&shaders, graphics.as_ref()))
 }
 
-fn listed<'a>(body: &'a [u8], streams: &mut HashMap<&'a [u8], Rc<Stream>>) -> Option<Listed> {
+fn listed(body: &[u8], streams: &mut HashMap<[u8; 16], Rc<Stream>>) -> Option<Listed> {
     let (shaders, bytes) = header(body)?;
     let state = if let Some(bytes) = bytes {
         // Validate before interning so replay stops at the same record as the save index.
@@ -1010,11 +1365,28 @@ fn listed<'a>(body: &'a [u8], streams: &mut HashMap<&'a [u8], Rc<Stream>>) -> Op
         while !at.0.is_empty() {
             at.subobject()?;
         }
-        Some(Rc::clone(streams.entry(bytes).or_insert_with(|| Stream::new(bytes))))
+        Some(intern_stream(streams, bytes))
     } else {
         None
     };
     Some(Listed { shaders, state })
+}
+
+/// The one shared stream of these bytes: records of the same stream (many
+/// creations share one graphics state) hold one copy. A BLAKE3 prefix names
+/// the candidate; the bytes are compared before it is shared, so a prefix
+/// collision only costs a copy.
+fn intern_stream(streams: &mut HashMap<[u8; 16], Rc<Stream>>, bytes: &[u8]) -> Rc<Stream> {
+    let digest = blake3::hash(bytes);
+    let identity: [u8; 16] = digest.as_bytes()[..16].try_into().expect("sixteen bytes");
+    if let Some(stream) = streams.get(&identity)
+        && stream.bytes.as_ref() == bytes
+    {
+        return Rc::clone(stream);
+    }
+    let stream = Stream::new(bytes);
+    streams.insert(identity, Rc::clone(&stream));
+    stream
 }
 
 /// The records of a file's bytes, and the length up to the last whole one
@@ -1185,16 +1557,35 @@ mod stream_tests {
     }
 }
 
-/// Every creation the file holds; empty with no cache
-/// folder or no file.
+/// Every creation the owner `.pak` holds; the loose file when it is not
+/// open; empty with no cache folder or no file.
 pub(crate) fn list() -> Vec<Listed> {
+    if let Some(store) = super::cache_pak::store() {
+        return list_pak(store);
+    }
     let Some(dir) = super::blobs::dir() else { return Vec::new() };
     parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
+}
+
+/// The records the creation index names, in their file order, each key once
+/// (its newest record wins): never the whole file at a time.
+fn list_pak(store: &VfsStore) -> Vec<Listed> {
+    let Some(index) = entry(store, Kind::CreatedIndex, CREATED_INDEX, [0; 2]) else { return Vec::new() };
+    let mut streams = HashMap::new();
+    let mut records = Vec::new();
+    for identity in last_records(&index) {
+        let Some(body) = entry(store, Kind::Created, &identity, cache_pak::meta(&identity)) else { continue };
+        if let Some(listed) = listed(&body, &mut streams) {
+            records.push(listed);
+        }
+    }
+    records
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn saving_indexes_the_same_complete_shaders_as_replay() {
@@ -1277,93 +1668,236 @@ mod tests {
         }
     }
 
-    #[test]
-    fn text_keys_append_once_per_line_and_read_as_a_set() -> io::Result<()> {
-        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let path = std::env::temp_dir().join(format!("larp-keys-{}-{nonce}", std::process::id()));
-        let one = format!("{:032x}", 1);
-        let two = format!("{:032x}", 2);
-        append_keys(&path, &[one.clone(), two.clone()])?;
-        append_keys(&path, std::slice::from_ref(&one))?;
-        assert_eq!(std::fs::read_to_string(&path)?, format!("{one}\n{two}\n{one}\n"));
-        assert_eq!(read_keys(&path), HashSet::from([one, two]));
-        std::fs::remove_file(path)
+    fn scratch(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("larp-created-pak-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
     }
 
-    #[test]
-    fn a_key_appended_after_a_torn_last_line_is_read_back() -> io::Result<()> {
-        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let path = std::env::temp_dir().join(format!("larp-keys-torn-{}-{nonce}", std::process::id()));
-        let whole = "0123456789abcdef0123456789abcdef";
-        let last = "00112233445566778899aabbccddeeff";
-        let next = "fedcba9876543210fedcba9876543210".to_owned();
-        // Cut after the first newline, anywhere in the second key, or just before its newline.
-        for end in 0..=last.len() {
-            let prefix = format!("{whole}\n{}", &last[..end]);
-            std::fs::write(&path, &prefix)?;
-            append_keys(&path, std::slice::from_ref(&next))?;
-            let after = read_keys(&path);
-            let bytes = std::fs::read(&path)?;
-            std::fs::remove_file(&path)?;
-            assert!(after.contains(whole));
-            assert!(after.contains(&next), "new key lost after {end} bytes of the last key");
-            if end == last.len() {
-                assert!(after.contains(last));
-            }
-            let separator = if end == 0 { "" } else { "\n" };
-            assert_eq!(bytes, format!("{prefix}{separator}{next}\n").as_bytes());
+    fn open_store(root: &Path) -> VfsStore {
+        VfsStore::open(root.join(cache_pak::PAK)).unwrap()
+    }
+
+    /// One creation as `save` writes it: one shader and an optional stream.
+    fn creation(shader: u64, state: Option<&[u8]>) -> Vec<u8> {
+        let mut record = Record::new(state.is_some());
+        record.count = 1;
+        record.shaders.push(0);
+        record.shaders.extend_from_slice(&shader.to_le_bytes());
+        record.state = state.map(<[u8]>::to_vec);
+        record.body()
+    }
+
+    fn with_lengths(mut file: Vec<u8>, bodies: &[Vec<u8>]) -> Vec<u8> {
+        for body in bodies {
+            file.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            file.extend_from_slice(body);
         }
-        Ok(())
+        file
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn an_unreadable_cache_is_not_treated_as_empty() -> std::io::Result<()> {
-        use std::os::windows::fs::OpenOptionsExt;
+    fn subobject(kind: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = kind.to_le_bytes().to_vec();
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+        out
+    }
 
-        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("larp-locked-{}-{nonce}", std::process::id()));
-        std::fs::create_dir(&dir)?;
-        assert_eq!(load_disk(&dir)?.shaders_whole, 0);
-        let shader = dir.join(SHADERS_FILE);
-        let pipeline = dir.join(FILE);
-        let shaders_whole = append(&shader, 0, SHADERS_TAG, [b"first".as_slice()].into_iter())?;
-        let body = Record::new(false).body();
-        let whole = append(&pipeline, 0, TAG, [body.as_slice()].into_iter())?;
-        for path in [&pipeline, &shader] {
-            let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(path)?;
-            assert!(load_disk(&dir).is_err());
-            drop(lock);
-            let disk = load_disk(&dir)?;
-            assert_eq!((disk.whole, disk.shaders_whole), (whole, shaders_whole));
-            assert_eq!((disk.keys.len(), disk.shaders.len()), (1, 1));
+    #[test]
+    fn the_owner_pak_serves_the_same_replay_as_the_loose_files() -> io::Result<()> {
+        let root = scratch("replay");
+        let stream = subobject(9, &42u32.to_le_bytes());
+        let creations = [
+            creation(1, Some(&stream)),
+            creation(2, Some(&stream)),
+            creation(3, None),
+            // The same key again: its newest record must be the one replayed.
+            creation(1, Some(&stream)),
+        ];
+        let containers: Vec<Vec<u8>> =
+            vec![vec![b'v'; 4096], b"pixel container".to_vec(), vec![b'v'; 4096]];
+        let file = with_lengths(TAG.to_vec(), &creations);
+        let shaders = with_lengths(SHADERS_TAG.to_vec(), &containers);
+        let a = "0123456789abcdef0123456789abcdef";
+        let b = "fedcba9876543210fedcba9876543210";
+        std::fs::write(root.join(FILE), &file)?;
+        std::fs::write(root.join(SHADERS_FILE), &shaders)?;
+        std::fs::write(root.join(QUADS_FILE), format!("{a}\nnot a key\n{}\n{b}", a.to_uppercase()))?;
+        std::fs::write(root.join(DRAWN_FILE), format!("{b}\r\n{b}\n"))?;
+
+        // What the loose readers see today.
+        let mut expected = HashMap::new();
+        for listed in parse(&file).0 {
+            expected.insert(listed.key(), listed);
         }
-        std::fs::remove_file(shader)?;
-        std::fs::remove_file(pipeline)?;
-        std::fs::remove_dir(dir)
+        let expected_shaders = parse_shaders(shaders.as_slice(), None).unwrap().0;
+
+        let store = open_store(&root);
+        import_legacy_from(&store, &root);
+        store.flush().unwrap();
+
+        // Every entry is CRC32-checked, and a compressible one is LZ4-stored.
+        {
+            use larp_pipeline::pak_format::{COMPRESSION_LZ4, Integrity, open_toc};
+            let data = std::fs::read(root.join(cache_pak::PAK))?;
+            let (_, entries) = open_toc(&data).unwrap();
+            assert!(
+                entries.iter().all(|entry| matches!(entry.integrity(), Integrity::Checked(_))),
+                "every entry carries its payload's CRC32"
+            );
+            assert!(
+                entries.iter().any(|entry| entry.compression == COMPRESSION_LZ4),
+                "a repeated container is compressed"
+            );
+        }
+
+        let listed = list_pak(&store);
+        assert_eq!(listed.len(), expected.len());
+        for record in listed {
+            let key = record.key();
+            let before = &expected[&key];
+            assert_eq!(record.shaders, before.shaders);
+            assert_eq!(
+                record.graphics().map(|graphics| graphics.describe().to_owned()),
+                before.graphics().map(|graphics| graphics.describe().to_owned())
+            );
+        }
+        let stored = load_containers_pak(&store, None);
+        assert_eq!(stored.len(), expected_shaders.len());
+        for (key, shader) in expected_shaders {
+            let StoredShader::Bytes(hash, bytes) = shader else { panic!("the loose parse leaves it unresolved") };
+            let StoredShader::Bytes(got_hash, got_bytes) = &stored[&key] else { panic!("the pak read leaves it unresolved") };
+            assert_eq!(*got_hash, hash);
+            assert_eq!(got_bytes, &bytes);
+        }
+        assert_eq!(
+            read_list_in(Some(&store), Kind::Quad, QUADS_SET, QUADS_FILE),
+            HashSet::from([a.to_owned(), b.to_owned()])
+        );
+        assert_eq!(
+            read_list_in(Some(&store), Kind::Drawn, DRAWN_SET, DRAWN_FILE),
+            HashSet::from([b.to_owned()])
+        );
+        // The loose files are only read: byte-identical, and still parse.
+        assert_eq!(std::fs::read(root.join(FILE))?, file);
+        assert_eq!(std::fs::read(root.join(SHADERS_FILE))?, shaders);
+        assert_eq!(parse(&file).0.len(), creations.len());
+
+        store.shutdown().unwrap();
+        std::fs::remove_dir_all(root)
     }
 
     #[test]
-    fn append_replaces_an_incomplete_tail_and_writes_the_tag_once() -> std::io::Result<()> {
-        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("larp-created-{}-{nonce}", std::process::id()));
-        std::fs::create_dir(&dir)?;
-        let path = dir.join(SHADERS_FILE);
-        let large = vec![3; 2 * 1024 * 1024];
-        let whole = append(&path, 0, SHADERS_TAG, [large.as_slice()].into_iter())?;
-        let mut expected = SHADERS_TAG.to_vec();
-        expected.extend_from_slice(&(large.len() as u32).to_le_bytes());
-        expected.extend_from_slice(&large);
-        assert_eq!(whole, expected.len() as u64);
-        std::fs::OpenOptions::new().append(true).open(&path)?.write_all(&[20, 0, 0, 0, 1, 2, 3, 4])?;
-        let indexed = load_disk(&dir)?;
-        assert_eq!(indexed.shaders_whole, whole);
-        assert_eq!(indexed.shaders.len(), 1);
-        let end = append(&path, indexed.shaders_whole, SHADERS_TAG, [b"ok".as_slice()].into_iter())?;
-        expected.extend_from_slice(&[2, 0, 0, 0, b'o', b'k']);
-        assert_eq!(end, expected.len() as u64);
-        assert_eq!(std::fs::read(&path)?, expected);
-        std::fs::remove_file(path)?;
-        std::fs::remove_dir(dir)
+    fn the_import_runs_once_per_file_state_and_only_takes_new_records() -> io::Result<()> {
+        let root = scratch("import-once");
+        let file = with_lengths(TAG.to_vec(), &[creation(7, None)]);
+        std::fs::write(root.join(FILE), &file)?;
+        let store = open_store(&root);
+        import_legacy_from(&store, &root);
+        store.flush().unwrap();
+        let writes = store.stats().writer.entries;
+        assert_eq!(list_pak(&store).len(), 1);
+
+        // The unchanged file is marked: a second import writes nothing.
+        import_legacy_from(&store, &root);
+        store.flush().unwrap();
+        assert_eq!(store.stats().writer.entries, writes, "the marker skips the second import");
+        assert_eq!(list_pak(&store).len(), 1);
+
+        // An old build appends to it: the changed file is scanned again and
+        // only the new record is taken.
+        let grown = with_lengths(file, &[creation(8, None)]);
+        std::fs::write(root.join(FILE), &grown)?;
+        import_legacy_from(&store, &root);
+        store.flush().unwrap();
+        assert_eq!(list_pak(&store).len(), 2);
+
+        // A new open of the same `.pak` does not import it again either.
+        let entries = store.stats().entries;
+        store.shutdown().unwrap();
+        let store = open_store(&root);
+        let writes = store.stats().writer.entries;
+        import_legacy_from(&store, &root);
+        store.flush().unwrap();
+        assert_eq!(store.stats().writer.entries, writes, "a new open does not import it again");
+        assert_eq!(store.stats().entries, entries);
+        assert_eq!(list_pak(&store).len(), 2);
+
+        store.shutdown().unwrap();
+        std::fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn a_torn_creation_tail_stops_the_import_like_the_save_index() -> io::Result<()> {
+        let root = scratch("torn");
+        let first = creation(1, None);
+        let second = creation(2, None);
+        let later = creation(3, None);
+        let mut file = with_lengths(TAG.to_vec(), &[first.clone(), second.clone()]);
+        // A length no following bytes can satisfy, then a whole record: the
+        // reading stops at the torn one, exactly as the save index does.
+        file.extend_from_slice(&u32::MAX.to_le_bytes());
+        file = with_lengths(file, std::slice::from_ref(&later));
+        std::fs::write(root.join(FILE), &file)?;
+
+        let (expected, whole) = index_records(file.as_slice(), TAG, indexed_key).unwrap();
+        assert_eq!(whole, TAG.len() as u64 + 2 * (4 + first.len() as u64));
+        let store = open_store(&root);
+        import_legacy_from(&store, &root);
+        store.flush().unwrap();
+        let listed: HashSet<String> = list_pak(&store).iter().map(Listed::key).collect();
+        assert_eq!(listed, expected);
+        assert_eq!(listed.len(), 2, "the record after the torn one is not read");
+
+        store.shutdown().unwrap();
+        std::fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn damaged_hint_lines_are_skipped_and_the_loose_files_stay() -> io::Result<()> {
+        let root = scratch("hints");
+        let a = "0123456789abcdef0123456789abcdef".to_owned();
+        let b = "fedcba9876543210fedcba9876543210".to_owned();
+        let mut bytes = format!("{a}\nshort\n{}\n", a.to_uppercase()).into_bytes();
+        bytes.extend(std::iter::repeat_n(b'1', 64 * 1024));
+        bytes.extend_from_slice(format!("\n{b}").as_bytes());
+        std::fs::write(root.join(QUADS_FILE), &bytes)?;
+
+        let store = open_store(&root);
+        import_legacy_from(&store, &root);
+        store.flush().unwrap();
+        assert_eq!(
+            read_list_in(Some(&store), Kind::Quad, QUADS_SET, QUADS_FILE),
+            HashSet::from([a.clone(), b.clone()])
+        );
+        // Only read: the loose file is byte-identical, and still readable.
+        assert_eq!(std::fs::read(root.join(QUADS_FILE))?, bytes);
+        assert_eq!(read_keys(&root.join(QUADS_FILE)), HashSet::from([a, b]));
+
+        // A second import finds nothing new and writes nothing.
+        let writes = store.stats().writer.entries;
+        import_legacy_from(&store, &root);
+        store.flush().unwrap();
+        assert_eq!(store.stats().writer.entries, writes);
+
+        store.shutdown().unwrap();
+        std::fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn a_key_fold_mismatch_is_a_miss_never_another_record() -> io::Result<()> {
+        let root = scratch("fold");
+        let store = open_store(&root);
+        let mine = [0x11; 16];
+        let other = [0x22; 16];
+        // A record of another identity under this one's key: metadata says so.
+        cache_pak::write(&store, Kind::Created, &mine, cache_pak::meta(&other), b"other".to_vec()).unwrap();
+        assert_eq!(entry(&store, Kind::Created, &mine, cache_pak::meta(&mine)), None);
+        cache_pak::write(&store, Kind::Created, &mine, cache_pak::meta(&mine), b"mine".to_vec()).unwrap();
+        assert_eq!(entry(&store, Kind::Created, &mine, cache_pak::meta(&mine)), Some(b"mine".to_vec()));
+
+        store.shutdown().unwrap();
+        std::fs::remove_dir_all(root)
     }
 }

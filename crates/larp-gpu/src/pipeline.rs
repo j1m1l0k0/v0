@@ -1300,6 +1300,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+mod cache_pak;
 mod created;
 pub(crate) mod host;
 pub(crate) mod samplers;

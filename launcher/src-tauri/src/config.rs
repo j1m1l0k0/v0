@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::{self, DEFAULT, SETTINGS};
@@ -457,8 +457,14 @@ pub fn data_dir(path: &Path) -> Result<PathBuf> {
 /// The title executable is not the runner: every internal use of
 /// `paths.larp_exe` expects the `vodka.exe` runtime (shader preparation,
 /// nvprofile, build id, instance locks). A title selection resolves to the
-/// `vodka.exe` beside it instead of being stored as the core.
+/// `vodka.exe` beside it, or the launcher's own copy, instead of being stored
+/// as the core.
 pub fn resolve_core_exe(path: &Path) -> Result<PathBuf> {
+    let launcher = env::current_exe().ok();
+    resolve_core_exe_from(path, launcher.as_deref().and_then(Path::parent))
+}
+
+fn resolve_core_exe_from(path: &Path, launcher_dir: Option<&Path>) -> Result<PathBuf> {
     let is_title = path
         .file_name()
         .is_some_and(|name| name.eq_ignore_ascii_case(GAME_EXE));
@@ -466,11 +472,20 @@ pub fn resolve_core_exe(path: &Path) -> Result<PathBuf> {
         return Ok(path.to_owned());
     }
     let sibling = path.with_file_name("vodka.exe");
-    ensure!(
-        sibling.is_file(),
-        "vodka.exe must be in the same folder as {GAME_EXE}. Check the VODKA core in Settings → Folders."
+    if sibling.is_file() {
+        return Ok(sibling);
+    }
+    // The launcher deploys its runtime DLLs from its own folder at Play, so
+    // vodka.exe may be installed beside the launcher instead of the title.
+    let beside_launcher = launcher_dir
+        .map(|dir| dir.join("vodka.exe"))
+        .filter(|candidate| candidate.is_file());
+    if let Some(core) = beside_launcher {
+        return Ok(core);
+    }
+    bail!(
+        "vodka.exe must be in the same folder as {GAME_EXE} or in the launcher's folder. Check the VODKA core in Settings → Folders."
     );
-    Ok(sibling)
 }
 
 /// A custom runner may have any name, including in the title directory.
@@ -612,6 +627,40 @@ mod tests {
         fs::write(&vodka, b"runner").unwrap();
         assert_eq!(resolve_core_exe(&title).unwrap(), vodka);
         validate_path("larpExe", &title).unwrap();
+    }
+
+    #[test]
+    fn title_selection_falls_back_to_the_launchers_vodka() {
+        let title_dir = tempfile::tempdir().unwrap();
+        let launcher_dir = tempfile::tempdir().unwrap();
+        let title = title_dir.path().join(GAME_EXE);
+        let launcher_vodka = launcher_dir.path().join("vodka.exe");
+        fs::write(&title, b"title").unwrap();
+        fs::write(&launcher_vodka, b"runner").unwrap();
+        assert_eq!(
+            resolve_core_exe_from(&title, Some(launcher_dir.path())).unwrap(),
+            launcher_vodka
+        );
+        // A runtime beside the title still wins over the launcher's copy.
+        let sibling = title_dir.path().join("vodka.exe");
+        fs::write(&sibling, b"sibling").unwrap();
+        assert_eq!(
+            resolve_core_exe_from(&title, Some(launcher_dir.path())).unwrap(),
+            sibling
+        );
+    }
+
+    #[test]
+    fn title_without_any_vodka_points_at_both_locations() {
+        let title_dir = tempfile::tempdir().unwrap();
+        let launcher_dir = tempfile::tempdir().unwrap();
+        let title = title_dir.path().join(GAME_EXE);
+        fs::write(&title, b"title").unwrap();
+        let error = resolve_core_exe_from(&title, Some(launcher_dir.path()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("same folder"), "{error}");
+        assert!(error.contains("launcher's folder"), "{error}");
     }
 
     #[test]

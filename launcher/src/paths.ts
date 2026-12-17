@@ -9,7 +9,7 @@ import { refreshRuntimes } from './pages/system'
 import { refreshSettings, saveConfig } from './persistence'
 import { el, pathIndicator } from './render'
 import { state, type CacheEdit } from './state'
-import { type Paths } from './types'
+import { type Bootstrap, type Paths } from './types'
 import { views } from './views'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
@@ -126,26 +126,6 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
       value = resolved[0]
       gameFile = resolved[1]
     } else {
-      if (key === 'larpExe') {
-        // Every internal use of paths.larpExe expects the vodka.exe runtime.
-        // A title selection uses the vodka.exe beside it; without one, keep
-        // the title path so the backend explains what is missing.
-        const dir = value.replace(/[\\/][^\\/]+$/, '')
-        const gameDir = (state.config.paths.gameDir || '').replace(/[\\/]+$/, '')
-        if (dir && dir !== value && gameDir && dir.toLowerCase() === gameDir.toLowerCase()) {
-          const title = await invoke<[string, string]>('resolve_game_path', { path: dir })
-            .then(result => result[1]).catch(() => '')
-          if (title && title.toLowerCase() === value.toLowerCase()) {
-            const sibling = dir + value.slice(dir.length, dir.length + 1) + 'vodka.exe'
-            try {
-              await invoke<void>('check_path', { key: 'larpExe', path: sibling })
-              value = sibling
-            } catch {
-              // Keep the title so the backend reports the missing vodka.exe.
-            }
-          }
-        }
-      }
       await invoke<void>('check_path', { key, path: value })
     }
     if (revision === state.updateRevision && (key === 'dataDir' || key === 'bindings' || key === 'gameDir')) {
@@ -196,6 +176,15 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
     } else if (key === 'larpExe' || key === 'gameDir') {
       await saveConfig(label, { key, value, gameFile })
       if (key === 'gameDir') invalidateBindings()
+      else {
+        // The backend resolves the core (a title selection becomes vodka.exe),
+        // so show the stored path instead of the picked one without a restart.
+        const fresh = await invoke<Bootstrap>('bootstrap').catch(() => null)
+        if (fresh && revision === state.updateRevision) {
+          state.config.paths.larpExe = fresh.config.paths.larpExe
+          syncInput(state.config.paths.larpExe)
+        }
+      }
     } else await saveConfig(label)
     saved = true
     if (edit && (edit !== state.cacheEdit || revision !== state.updateRevision)) return false

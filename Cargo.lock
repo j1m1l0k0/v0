@@ -398,6 +398,7 @@ dependencies = [
  "larp-loader",
  "larp-opus",
  "larp-pe",
+ "larp-pipeline",
  "larp-tracy",
  "opus-pure",
  "tracing",
