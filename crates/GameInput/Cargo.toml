@@ -1,0 +1,18 @@
+[package]
+name = "gameinput"
+description = "Stateless Xbox Series X|S GameInput.dll compatibility shim forwarding ordinal #1 to vodka_core.dll."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "GameInput"
+crate-type = ["cdylib"]
+
+[dependencies]
+vodka-abi.workspace = true
+
+[lints]
+workspace = true

@@ -223,10 +223,24 @@ if ($WithLinux) {
 $exe = Join-Path $TargetDir "$targetTriple\release\vodka.exe"
 $launcherExe = Join-Path $launcherTargetDir 'release\larp-launcher.exe'
 
+# The runtime's DLLs, shipped beside vodka.exe: the core and the console
+# shims the title's imports bind to (docs/hack_dlls.md). These are the crates'
+# library outputs, so their names are the [lib] names in each Cargo.toml.
+$runtimeCrates = @(
+    'vodka-core', 'd3d12_xs', 'xg_xs', 'xapu', 'acphal',
+    'chad', 'xmem', 'gameinput', 'xcrdapi', 'xgameruntime'
+)
+$runtimeDlls = @(
+    'vodka_core.dll', 'd3d12_xs.dll', 'xg_xs.dll', 'xapu.dll', 'AcpHal.dll',
+    'chad.dll', 'xmem.dll', 'GameInput.dll', 'XCRDAPI.dll', 'xgameruntime.dll'
+)
+$runtimePaths = $runtimeDlls | ForEach-Object { Join-Path $TargetDir "$targetTriple\release\$_" }
+$runtimePackages = @($runtimeCrates | ForEach-Object { '-p', $_ })
+
 if ($SkipBuild) {
-    foreach ($path in @($exe, $launcherExe)) {
+    foreach ($path in @($exe, $launcherExe) + $runtimePaths) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
-            throw "Release executable missing at '$path'. Run the script without -SkipBuild first."
+            throw "Release file missing at '$path'. Run the script without -SkipBuild first."
         }
     }
     $ids = @(Get-BuildIds ([IO.File]::ReadAllBytes($exe)))
@@ -277,7 +291,7 @@ if ($SkipBuild) {
         CARGO_PROFILE_RELEASE_LTO = 'fat'
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
         VODKA_BUILD_ID = $buildId
-    } { cargo build --release --locked -p larp --target $targetTriple }
+    } { cargo build --release --locked -p larp @runtimePackages --target $targetTriple }
 
     # Embed the web UI built above.
     Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
@@ -366,7 +380,7 @@ $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 
-$rootFiles = @('vodka.exe', 'vodka-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
+$rootFiles = @('vodka.exe', 'vodka-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md') + $runtimeDlls
 $subfolders = @{
     'linux' = '^((setup|run|common)\.sh|README\.md)$'
     'scripts' = '^get-runtimes\.ps1$'
@@ -428,6 +442,11 @@ try {
     }
     Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'vodka.exe')
     Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'vodka-launcher.exe')
+    foreach ($dll in $runtimeDlls) {
+        $from = Join-Path $TargetDir "$targetTriple\release\$dll"
+        if (-not (Test-Path -LiteralPath $from -PathType Leaf)) { throw "Release DLL missing at '$from'." }
+        Copy-Item -LiteralPath $from -Destination (Join-Path $payload $dll)
+    }
     foreach ($name in $copies.Keys) {
         Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination (Join-Path $payload $name)
     }
@@ -441,7 +460,7 @@ try {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
-    $entryNames = @('vodka.exe', 'vodka-launcher.exe') + @($copies.Keys) +
+    $entryNames = @('vodka.exe', 'vodka-launcher.exe') + $runtimeDlls + @($copies.Keys) +
         @($shaderFiles.Keys | ForEach-Object { "shader-replace/$_" })
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {

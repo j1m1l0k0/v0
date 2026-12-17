@@ -496,6 +496,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
             | "CHANGELOG.md",
             None,
         ) => Some(clean),
+        (name, None) if crate::runtime_files::is_runtime_dll(name) => Some(clean),
         ("linux", Some(file))
             if iter.next().is_none()
                 && matches!(file.as_os_str().to_str()?, "setup.sh" | "run.sh" | "common.sh" | "README.md") =>
@@ -857,6 +858,30 @@ mod tests {
             assert!(allowed_release_entry(path).is_none(), "{path:?}");
         }
         assert!(allowed_release_entry(r".\scripts\get-runtimes.ps1").is_some());
+    }
+
+    #[test]
+    fn release_allowlist_carries_the_runtime_dlls() {
+        for dll in crate::runtime_files::DLLS {
+            assert!(super::allowed_release_entry(dll).is_some(), "{dll}");
+            // Windows resolves them case-insensitively.
+            assert!(
+                super::allowed_release_entry(&dll.to_ascii_uppercase()).is_some(),
+                "{dll}"
+            );
+        }
+        for path in [
+            // The system's D3D12, not our shim.
+            "d3d12.dll",
+            "msvcp140.dll",
+            "vodka_core.dll.",
+            "vodka_core.dll ",
+            "vodka_core.dll::$DATA",
+            "runtime/vodka_core.dll",
+            "vodka_core.dll/extra",
+        ] {
+            assert!(allowed_release_entry(path).is_none(), "{path:?}");
+        }
     }
 
     use super::*;

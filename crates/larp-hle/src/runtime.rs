@@ -70,6 +70,7 @@ pub fn image_named(file: &str) -> Option<usize> {
 pub type TitleDllLoader = Box<dyn Fn(&str) -> Result<Option<usize>, String> + Send + Sync>;
 
 static TITLE_DLL_LOADER: std::sync::OnceLock<TitleDllLoader> = std::sync::OnceLock::new();
+static NATIVE_SHIMS_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Set once, by whoever mapped the title (it knows the folders and the
 /// resolver); later calls are ignored.
@@ -79,6 +80,20 @@ pub fn set_title_dll_loader(loader: TitleDllLoader) {
 
 pub fn load_title_dll(file: &str) -> Result<Option<usize>, String> {
     TITLE_DLL_LOADER.get().map_or(Ok(None), |load| load(file))
+}
+
+/// Marks standalone shim-DLL execution with `dir` as the folder holding the
+/// native on-disk shim DLLs (e.g. `xgameruntime.dll`, `d3d12_xs.dll`), so
+/// `LoadLibrary*` and `GetProcAddress` resolve real shim PE modules when present.
+pub fn set_native_shims_dir(dir: PathBuf) {
+    let _ = NATIVE_SHIMS_DIR.set(dir);
+}
+
+/// True when standalone native shims are active and `dir/<file>` exists on disk.
+pub fn native_shim_exists(file: &str) -> bool {
+    NATIVE_SHIMS_DIR
+        .get()
+        .is_some_and(|dir| dir.join(file).is_file())
 }
 
 /// What the title's manifest (`MicrosoftGame.config` beside its executable)

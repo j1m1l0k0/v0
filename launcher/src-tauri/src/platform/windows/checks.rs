@@ -2,8 +2,8 @@ pub(crate) use super::pagefile::*;
 use crate::{
     config::Config,
     pcsetup::{
-        Check, Facts, Status, check_game_files, check_preset, check_shader_replace, cpu_check,
-        setup_runner,
+        Check, Facts, Status, check_game_files, check_preset, check_runtime, check_shader_replace,
+        cpu_check, setup_runner,
     },
     process::command,
 };
@@ -518,6 +518,7 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     }
     checks.extend(check_hags(&facts));
     checks.push(check_game_files(&config.paths.game_dir));
+    checks.push(check_runtime(root, &config.paths.game_dir));
     checks.push(check_shader_replace(config, root));
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
@@ -531,6 +532,7 @@ pub(crate) enum SetupFix<'a> {
     NvProfile(&'a Path),
     GpuPref(&'a Path),
     Shaders,
+    Runtime,
 }
 
 // An explicit fix can arrive independently of the last automatic check.
@@ -541,6 +543,7 @@ pub(crate) fn setup_fix<'a>(id: &str, exe: &'a Path) -> Result<SetupFix<'a>> {
         "nvprofile" => Ok(SetupFix::NvProfile(setup_runner(exe)?)),
         "gpupref" => Ok(SetupFix::GpuPref(setup_runner(exe)?)),
         "shaders" => Ok(SetupFix::Shaders),
+        "runtime" => Ok(SetupFix::Runtime),
         other => bail!("Nothing to apply for {other}"),
     }
 }
@@ -591,6 +594,14 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             Ok("vodka.exe now runs on the High performance GPU.".into())
         }
         SetupFix::Shaders => crate::pcsetup::shaders::clean_shaders(config, root),
+        SetupFix::Runtime => {
+            let copied = crate::runtime_files::deploy(root, &config.paths.game_dir)?;
+            Ok(if copied.is_empty() {
+                "The runtime DLLs are already next to the game.".into()
+            } else {
+                format!("Copied next to the game: {}.", copied.join(", "))
+            })
+        }
     }
 }
 

@@ -1,0 +1,18 @@
+[package]
+name = "d3d12_xs"
+description = "Stateless Xbox Series X|S d3d12_xs.dll compatibility shim forwarding to vodka_core.dll."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "d3d12_xs"
+crate-type = ["cdylib"]
+
+[dependencies]
+vodka-abi.workspace = true
+
+[lints]
+workspace = true

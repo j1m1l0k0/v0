@@ -195,6 +195,81 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 impl LoadedImage {
+    /// Wraps an image already mapped into this process by the native Windows
+    /// loader (e.g. `game_scarlett_master.exe` or a companion title DLL in
+    /// standalone shim-DLL launch mode), using `original_bytes` from disk so
+    /// the original import name table and unmodified BLAKE3 identity are
+    /// preserved.
+    ///
+    /// Records the OS-assigned static TLS index on the main executable
+    /// (`index == 0` when natively launched) and patches `clzero` zeroing
+    /// loops on CPUs without hardware `CLZERO`. Does not register with
+    /// `threads::mapped` because `ntdll` already delivers thread notifications
+    /// to natively loaded modules.
+    ///
+    /// # Safety
+    /// `module` must be the valid base `HMODULE` of the mapped PE image
+    /// described by `original_bytes`, called before title worker threads run
+    /// the patched code sections.
+    pub unsafe fn from_mapped_module(
+        module: HMODULE,
+        path: &Path,
+        original_bytes: &[u8],
+    ) -> Result<Self> {
+        if module.is_null() {
+            bail!("cannot wrap a null HMODULE for {}", path.display());
+        }
+        let info = ImageInfo::parse(original_bytes)
+            .with_context(|| format!("parsing PE headers of {}", path.display()))?;
+        let loaded = LoadedImage {
+            module,
+            path: path.to_path_buf(),
+            info,
+        };
+        if !loaded.info.is_dll() {
+            // SAFETY: guaranteed by caller; for a native main .exe index is 0
+            // so `redirect` simply records `TITLE_INDEX = 0` without rewriting.
+            unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
+        }
+        // SAFETY: guaranteed by caller before title code executes zero loops.
+        unsafe { crate::console_insn::patch_clzero_loops(loaded.base(), &loaded.info) }?;
+        Ok(loaded)
+    }
+
+    /// Overwrites only those IAT and delay-load IAT slots for which `resolver`
+    /// provides a [`Provenance::Hle`] override and `skip_dll(&dll)` is `false`.
+    ///
+    /// Used in standalone shim-DLL mode so host-API overrides (`G:`/`T:` file
+    /// paths, `ConsoleMode` registry, window lifecycle, loopback network guard,
+    /// thread placement) are installed in-process while native bindings to the
+    /// on-disk shim DLLs and System32 pass-throughs remain untouched.
+    pub fn patch_hle_imports(
+        &self,
+        resolver: &dyn ImportResolver,
+        skip_dll: &dyn Fn(&str) -> bool,
+    ) -> Result<usize> {
+        let mut slots: Vec<(u32, usize)> = Vec::new();
+        for module in self.info.imports.iter().chain(&self.info.delay_imports) {
+            if skip_dll(&module.dll) {
+                continue;
+            }
+            for entry in &module.entries {
+                if let Resolution::Found {
+                    address,
+                    provenance: Provenance::Hle,
+                } = resolver.resolve(&module.dll, &entry.symbol)
+                {
+                    slots.push((entry.iat_slot_rva, address));
+                }
+            }
+        }
+        let count = slots.len();
+        if !slots.is_empty() {
+            self.write_slots(&slots)?;
+        }
+        Ok(count)
+    }
+
     pub fn base(&self) -> usize {
         self.module as usize
     }

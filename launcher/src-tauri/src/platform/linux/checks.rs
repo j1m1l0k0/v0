@@ -1,7 +1,8 @@
 use crate::{
     config::Config,
     pcsetup::{
-        Check, Facts, Status, check_game_files, check_preset, check_shader_replace, shaders,
+        Check, Facts, Status, check_game_files, check_preset, check_runtime, check_shader_replace,
+        shaders,
     },
 };
 use anyhow::{Result, ensure};
@@ -88,6 +89,7 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
             "Check the selected installation.",
         )),
     }
+    checks.push(check_runtime(root, &config.paths.game_dir));
     checks.push(match super::dry_check(config.clone()) {
         Ok(_) => Check::new(
             "setup",
@@ -100,6 +102,15 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     checks
 }
 pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
+    if id == "runtime" {
+        let _installation = crate::instance::lock_setup(id, root, config)?;
+        let copied = crate::runtime_files::deploy(root, &config.paths.game_dir)?;
+        return Ok(if copied.is_empty() {
+            "The runtime DLLs are already next to the game.".into()
+        } else {
+            format!("Copied next to the game: {}.", copied.join(", "))
+        });
+    }
     ensure!(id == "shaders", "Unsupported system fix: {id}");
     let i = super::Install::resolve(&super::Environment::capture(), &config.paths.shader_replace)?;
     i.validate(&config.paths.larp_exe)?;

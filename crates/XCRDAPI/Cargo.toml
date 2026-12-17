@@ -1,0 +1,18 @@
+[package]
+name = "xcrdapi"
+description = "Stateless Xbox Series X|S XCRDAPI.dll (DirectStorage) compatibility shim forwarding to vodka_core.dll."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "XCRDAPI"
+crate-type = ["cdylib"]
+
+[dependencies]
+vodka-abi.workspace = true
+
+[lints]
+workspace = true

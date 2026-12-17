@@ -12,6 +12,7 @@ mod pcsetup;
 mod platform;
 mod process;
 mod quick_play;
+mod runtime_files;
 mod runtimes;
 mod save_import;
 mod settings;

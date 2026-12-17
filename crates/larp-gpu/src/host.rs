@@ -2148,6 +2148,72 @@ fn hybrid_adapter_selection_prefers_discrete_and_preserves_dxgi_order() {
     assert_eq!(prefer_discrete::<u32>([]), None);
 }
 
+fn create_host_d3d12_device(adapter: &IDXGIAdapter1) -> windows::core::Result<ID3D12Device> {
+    use windows::Win32::System::LibraryLoader::GetProcAddress;
+    use windows::core::s;
+
+    static DEVICE_FACTORY: OnceLock<Option<ID3D12DeviceFactory>> = OnceLock::new();
+
+    // When the main executable itself exports `D3D12SDKVersion` (`vodka.exe`),
+    // Windows's `d3d12.dll` already routes `D3D12CreateDevice` to `.\D3D12\`.
+    // In standalone shim mode (`game_scarlett_master.exe`), bootstrap Agility
+    // SDK 620 programmatically via `ID3D12SDKConfiguration1::CreateDeviceFactory`
+    // when `<exe_dir>\D3D12\D3D12Core.dll` is present.
+    let factory = DEVICE_FACTORY.get_or_init(|| {
+        // SAFETY: `NULL` queries the main process executable without bumping refcounts.
+        let main_exe = unsafe { GetModuleHandleW(PCWSTR::null()) }.ok()?;
+        // SAFETY: valid `HMODULE` and static NUL-terminated ASCII export name.
+        let has_exe_agility = unsafe { GetProcAddress(main_exe, s!("D3D12SDKVersion")) }.is_some();
+        if has_exe_agility {
+            return None;
+        }
+        let core_dll = std::env::current_exe()
+            .ok()?
+            .parent()?
+            .join("D3D12")
+            .join("D3D12Core.dll");
+        if !core_dll.is_file() {
+            return None;
+        }
+        // SAFETY: documented D3D12 Agility SDK configuration COM entry point.
+        unsafe {
+            let mut config: Option<ID3D12SDKConfiguration1> = None;
+            if let Err(error) = D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut config) {
+                tracing::warn!(%error, "host device: D3D12GetInterface(ID3D12SDKConfiguration1) failed; falling back to system D3D12");
+                return None;
+            }
+            let config = config?;
+            match config.CreateDeviceFactory::<_, ID3D12DeviceFactory>(620, s!(".\\D3D12\\")) {
+                Ok(factory) => {
+                    tracing::info!(path = %core_dll.display(), "host device: initialized Agility SDK 620 via ID3D12DeviceFactory");
+                    Some(factory)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, path = %core_dll.display(), "host device: Agility SDK 620 CreateDeviceFactory failed; falling back to D3D12CreateDevice");
+                    None
+                }
+            }
+        }
+    });
+
+    if let Some(factory) = factory {
+        // SAFETY: valid DXGI hardware adapter and live `ID3D12DeviceFactory`.
+        let mut device: Option<ID3D12Device> = None;
+        if unsafe { factory.CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_ok()
+            && let Some(device) = device
+        {
+            return Ok(device);
+        }
+    }
+
+    // SAFETY: valid DXGI hardware adapter.
+    unsafe {
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        device.ok_or_else(windows::core::Error::empty)
+    }
+}
+
 fn checked_device(
     adapter: &IDXGIAdapter1,
     vendor: u32,
@@ -2168,10 +2234,8 @@ fn checked_device(
     }
     // SAFETY: a hardware adapter and feature buffers of the indicated sizes.
     unsafe {
-        let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
+        let device = create_host_d3d12_device(adapter)
             .inspect_err(|error| tracing::warn!(%error, "host device: D3D12CreateDevice failed"))?;
-        let device = device.ok_or_else(windows::core::Error::empty)?;
         let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
         device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut sm).cast(), size_of_val(&sm) as u32)
             .inspect_err(|error| tracing::warn!(%error, "host device: shader model query failed"))?;

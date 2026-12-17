@@ -143,7 +143,7 @@ fn initial_paths_distinguish_working_directory_portable_and_base() {
                     larp_exe: install.join("vodka.exe"),
                     bindings: game.join("bindings.ini"),
                     data_dir: game.join("data"),
-                    cache_dir: install.join("cache"),
+                    cache_dir: game.join("cache"),
                     ..Paths::default()
                 }
             );
