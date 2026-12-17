@@ -189,6 +189,123 @@ static NEXT_IDLE_US: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// The device's tiled resources tier, asked once (-1: not yet).
 static TIER: AtomicI32 = AtomicI32::new(-1);
+/// The device's actual `TiledResourcesTier` reported by D3D12, retained even if
+/// `LARP_WINE_NO_SPARSE` sets [`TIER`] to 0 so `LARP_COLDMEM_SPARSE` can
+/// selectively enable verified classes on Intel GPUs without fabricating tier support.
+static DEVICE_TIER: AtomicI32 = AtomicI32::new(0);
+
+/// Parses `LARP_COLDMEM_SPARSE` into per-class enablement (`[Positions, Structures, Geometry]`).
+///
+/// Categories (`larc-a770` reference):
+/// - `None`: no explicit override (`LARP_COLDMEM_SPARSE` unset).
+/// - `"0"` | `"off"` | `"none"`: explicitly disable sparse reservation for all classes.
+/// - `"rt"`: enable `Positions` and `Structures`.
+/// - `"positions"`: enable `Positions`.
+/// - `"structures"`: enable `Structures`.
+/// - `"geometry"`: enable `Geometry`.
+/// - `"all"` | `"1"`: enable all three classes.
+pub(crate) fn parse_coldmem_sparse(value: Option<&str>) -> Option<[bool; CLASSES]> {
+    let raw = value?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.eq_ignore_ascii_case("0")
+        || raw.eq_ignore_ascii_case("off")
+        || raw.eq_ignore_ascii_case("none")
+    {
+        return Some([false; CLASSES]);
+    }
+    let mut on = [false; CLASSES];
+    let mut recognized = false;
+    for word in raw
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        match word.to_ascii_lowercase().as_str() {
+            "1" | "all" => {
+                on = [true; CLASSES];
+                recognized = true;
+            }
+            "rt" => {
+                on[Class::Positions as usize] = true;
+                on[Class::Structures as usize] = true;
+                recognized = true;
+            }
+            "positions" => {
+                on[Class::Positions as usize] = true;
+                recognized = true;
+            }
+            "structures" => {
+                on[Class::Structures as usize] = true;
+                recognized = true;
+            }
+            "geometry" => {
+                on[Class::Geometry as usize] = true;
+                recognized = true;
+            }
+            "0" | "off" | "none" => {
+                on = [false; CLASSES];
+                recognized = true;
+            }
+            _ => {}
+        }
+    }
+    recognized.then_some(on)
+}
+
+/// Effective sparse/cold-memory class policy given hardware tier, `wine_no_sparse`,
+/// Intel capability status, and optional `LARP_COLDMEM_SPARSE`.
+///
+/// Never exceeds `device_tier`: virtual reservation requires actual D3D12
+/// `TiledResourcesTier` >= `class.tier()`.
+fn resolve_class_tier(
+    class: Class,
+    base_tier: i32,
+    device_tier: i32,
+    intel: bool,
+    coldmem_override: Option<[bool; CLASSES]>,
+) -> i32 {
+    if let Some(mask) = coldmem_override {
+        return if mask[class as usize] { device_tier } else { 0 };
+    }
+    if base_tier == 0 && intel && device_tier >= class.tier() {
+        // Under LARP_WINE_NO_SPARSE on Intel, default to `rt` (Positions + Structures)
+        // as verified in larc-a770 (cuts peak VRAM by 130-500 MB without geometry's ~1.5% cost).
+        let default_rt = matches!(class, Class::Positions | Class::Structures);
+        return if default_rt { device_tier } else { 0 };
+    }
+    base_tier
+}
+
+fn coldmem_sparse_override() -> Option<[bool; CLASSES]> {
+    static ASKED: std::sync::OnceLock<Option<[bool; CLASSES]>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let parsed = parse_coldmem_sparse(std::env::var("LARP_COLDMEM_SPARSE").ok().as_deref());
+        if let Some(on) = parsed {
+            tracing::info!(
+                positions = on[Class::Positions as usize],
+                structures = on[Class::Structures as usize],
+                geometry = on[Class::Geometry as usize],
+                "LARP_COLDMEM_SPARSE: explicit sparse/cold-memory class policy configured"
+            );
+        }
+        parsed
+    })
+}
+
+fn class_tier(device: &ID3D12Device, class: Class) -> i32 {
+    let base = tier(device);
+    if std::env::var_os("LARP_RT_WHOLE").is_some() {
+        return 0;
+    }
+    resolve_class_tier(
+        class,
+        base,
+        DEVICE_TIER.load(Ordering::Relaxed),
+        larp_shader::host_capabilities().intel,
+        coldmem_sparse_override(),
+    )
+}
 
 /// Per [`Class`]: reserved buffers alive, their bytes, bytes of chunks with memory, chunks
 /// mapped; buffers made whole in place of reserved ones and spans refused for want of heap
@@ -214,6 +331,7 @@ fn tier(device: &ID3D12Device) -> i32 {
         device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32)
     };
     let mut tier = if asked.is_ok() { options.TiledResourcesTier.0 } else { 0 };
+    DEVICE_TIER.store(tier, Ordering::Relaxed);
     // NVIDIA's driver can exhaust GPU address mappings under vkd3d
     // (PR #204). Leave Radeon and native Windows on their existing path.
     let whole = std::env::var("LARP_WINE_NO_SPARSE").map_or_else(
@@ -261,6 +379,82 @@ pub(crate) fn whole(class: Class) {
     WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Returns `[buffers_alive, reserved_virtual_bytes, held_physical_bytes]` for `class`.
+/// Virtual reservation (`reserved_virtual_bytes`) never implies physical residency (`held_physical_bytes`).
+pub(crate) fn held(class: Class) -> [u64; 3] {
+    let i = class as usize;
+    [
+        BUFFERS[i].load(Ordering::Relaxed),
+        RESERVED[i].load(Ordering::Relaxed),
+        HELD[i].load(Ordering::Relaxed),
+    ]
+}
+
+/// Returns total `[reserved_virtual_bytes, held_physical_bytes]` across all sparse classes.
+pub(crate) fn totals() -> [u64; 2] {
+    let mut reserved = 0u64;
+    let mut physical = 0u64;
+    for class in [Class::Positions, Class::Structures, Class::Geometry] {
+        let [_, r, h] = held(class);
+        reserved = reserved.saturating_add(r);
+        physical = physical.saturating_add(h);
+    }
+    [reserved, physical]
+}
+
+#[cfg(test)]
+mod coldmem_sparse_tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_coldmem_sparse_categories() {
+        assert_eq!(parse_coldmem_sparse(None), None);
+        assert_eq!(parse_coldmem_sparse(Some("  ")), None);
+        assert_eq!(parse_coldmem_sparse(Some("0")), Some([false, false, false]));
+        assert_eq!(parse_coldmem_sparse(Some("none")), Some([false, false, false]));
+        assert_eq!(parse_coldmem_sparse(Some("rt")), Some([true, true, false]));
+        assert_eq!(parse_coldmem_sparse(Some("positions")), Some([true, false, false]));
+        assert_eq!(parse_coldmem_sparse(Some("structures")), Some([false, true, false]));
+        assert_eq!(parse_coldmem_sparse(Some("geometry")), Some([false, false, true]));
+        assert_eq!(
+            parse_coldmem_sparse(Some("positions,geometry")),
+            Some([true, false, true])
+        );
+        assert_eq!(parse_coldmem_sparse(Some("all")), Some([true, true, true]));
+        assert_eq!(parse_coldmem_sparse(Some("1")), Some([true, true, true]));
+    }
+
+    #[test]
+    fn resolve_class_tier_respects_hardware_tier_and_intel_defaults() {
+        let t1 = D3D12_TILED_RESOURCES_TIER_1.0;
+        let t2 = D3D12_TILED_RESOURCES_TIER_2.0;
+
+        // Native Windows with Tier 2 device and no override: all classes get Tier 2.
+        assert_eq!(resolve_class_tier(Class::Positions, t2, t2, true, None), t2);
+        assert_eq!(resolve_class_tier(Class::Geometry, t2, t2, true, None), t2);
+
+        // Under WINE_NO_SPARSE (base_tier == 0) on Intel with Tier 2 hardware:
+        // default `rt` enables Positions & Structures, leaves Geometry whole.
+        assert_eq!(resolve_class_tier(Class::Positions, 0, t2, true, None), t2);
+        assert_eq!(resolve_class_tier(Class::Structures, 0, t2, true, None), t2);
+        assert_eq!(resolve_class_tier(Class::Geometry, 0, t2, true, None), 0);
+
+        // Non-Intel under WINE_NO_SPARSE stays 0 unless explicitly overridden.
+        assert_eq!(resolve_class_tier(Class::Positions, 0, t2, false, None), 0);
+
+        // Explicit `LARP_COLDMEM_SPARSE=rt` disables Geometry even on native Tier 2.
+        let rt_only = parse_coldmem_sparse(Some("rt"));
+        assert_eq!(resolve_class_tier(Class::Positions, t2, t2, true, rt_only), t2);
+        assert_eq!(resolve_class_tier(Class::Structures, t2, t2, true, rt_only), t2);
+        assert_eq!(resolve_class_tier(Class::Geometry, t2, t2, true, rt_only), 0);
+
+        // Never exceeds actual device tier (e.g. device_tier == Tier 1 cannot satisfy Geometry Tier 2).
+        let all_on = parse_coldmem_sparse(Some("all"));
+        let geo_tier = resolve_class_tier(Class::Geometry, t1, t1, true, all_on);
+        assert!(geo_tier < Class::Geometry.tier());
+    }
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
@@ -268,7 +462,7 @@ impl Sparse {
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
-        if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
+        if class_tier(&host.device, class) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
         let width = size.max(1).next_multiple_of(chunk);

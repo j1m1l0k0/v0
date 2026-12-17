@@ -7,6 +7,7 @@
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
 pub mod bvh;
+pub mod caps;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
@@ -18,6 +19,11 @@ pub mod resource;
 pub mod spill;
 pub mod structure;
 
+pub use caps::{
+    DEVICE_INTEL_ARC_A770, GpuCapabilities, GpuIdentity, GraphicsRuntime, HostGpuProfile,
+    IntelGeneration, VENDOR_AMD, VENDOR_INTEL, VENDOR_NVIDIA, WaveCapabilities, host_capabilities,
+    host_identity, host_profile, host_wave_capabilities, set_host_profile, with_host_profile,
+};
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
 pub use native::{
@@ -69,12 +75,14 @@ pub enum ShaderError {
 pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
+        include_str!("caps.rs"),
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/abi.rs"),
         include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/loops.rs"),
+        include_str!("emit/bitcode/masked.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/amd_branches.rs"),
         include_str!("emit/bitcode/opt/guarded.rs"),
@@ -141,12 +149,19 @@ pub const SWITCHES: &[&str] = &[
     "LARP_EXEC_CLEANUP",
     "LARP_EXEC_EDGES",
     "LARP_F16_NATIVE",
+    "LARP_FIRST_LANE_ONCE",
     "LARP_FORWARD_RAW_LANES",
+    "LARP_GEOMETRY_FLOAT_CUTS",
     "LARP_GFX_REG_OPT",
     "LARP_HALF_INDEX",
     "LARP_HEAP_FIRST_LANE",
+    "LARP_HEAP_HELPER_OWN",
     "LARP_HEAP_NONUNIFORM",
+    "LARP_HOST_WAVE",
     "LARP_INPUT_CASTS",
+    "LARP_INTEL_SHADERS",
+    "LARP_INTEL_SKIP",
+    "LARP_INTEL_WAVES",
     "LARP_INTERP_HIGH_HALF",
     "LARP_JOINED_TABLES",
     "LARP_LIGHTING_GATES",
@@ -157,23 +172,31 @@ pub const SWITCHES: &[&str] = &[
     "LARP_LOOP_SHAPE",
     "LARP_LOOP_SHAPE_DEMOTE",
     "LARP_LOOP_SHAPE_OFF",
+    "LARP_MASKED_OPERANDS",
     "LARP_MATERIAL_READS",
+    "LARP_MESH_ALLOC",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_MESH_EXACT",
     "LARP_MESH_THREAD_BOUNDS",
+    "LARP_NATIVE_F16_TRUNC",
+    "LARP_NATIVE_MAX_MIN",
     "LARP_NEXTGEN_CODEGEN",
     "LARP_NO_LIVE_QUADS",
+    "LARP_OFFSET_GUARD",
     "LARP_PACKED_SHIFTS",
     "LARP_PAIRED_SHADOWS",
     "LARP_PINGPONG_EXCHANGE",
     "LARP_PIXEL_WAVE_SKIP",
     "LARP_PLAIN_INTS",
+    "LARP_POINT_LOADS",
+    "LARP_PRECISE_FMA",
     "LARP_PROMOTE_BINDINGS",
     "LARP_PROMOTE_CBVS",
     "LARP_PROMOTE_SAMPLERS",
     "LARP_PROMOTE_SRVS",
     "LARP_PROMOTE_TABLE_SRVS",
     "LARP_PROMOTE_TABLE_UAVS",
+    "LARP_RCP_ONE_STEP",
     "LARP_REMATERIALIZE",
     "LARP_ROOT_BUDGET_GUARD",
     "LARP_SCHED_LOADS",
@@ -181,6 +204,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADER_OPT",
     "LARP_SHADOW_CS_RELIEF",
     "LARP_STAGE_WEIGHTS",
+    "LARP_TABLE_WORDS",
     "LARP_UNIFIED_ABI_PLANNER",
     "LARP_WAVE32_INTRINSICS",
     "LARP_WAVE_FAST_SKIP",

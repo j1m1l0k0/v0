@@ -173,6 +173,9 @@ pub(crate) fn check_gpu(facts: &Facts) -> Check {
     }
     let vram = format!("{} · {:.0} GB VRAM", facts.gpu, facts.vram_gb);
     match facts.vendor {
+        // Intel Arc is the platform this build targets (XeSS/XeFG are its
+        // home), so it is no longer an unknown vendor to caution about.
+        0x8086 => Check::new("gpu", title, Status::Ok, vram),
         0x10de => Check::new("gpu", title, Status::Ok, vram),
         0x1002 => Check::new(
             "gpu",
@@ -568,6 +571,10 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             )
         }
         SetupFix::NvProfile(exe) => {
+            anyhow::ensure!(
+                !crate::hardware::intel(),
+                "The NVIDIA driver profile is unavailable on Intel GPUs."
+            );
             if let Some(reason) = crate::cpu::incompatibility(exe) {
                 bail!(reason);
             }

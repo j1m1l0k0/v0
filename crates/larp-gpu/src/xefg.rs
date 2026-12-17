@@ -210,19 +210,33 @@ fn resolve_xess_dir() -> Result<std::path::PathBuf, String> {
     Err("LARP_XESS_PATH unset (and libxess_fg.dll/libxell.dll not found beside exe or in xess\\)".to_owned())
 }
 
+/// Pinned SHA-256 of Intel XeSS SDK 3.0.2 `bin/libxess_fg.dll` (`scripts/get-runtimes.ps1` & `larc-a770`).
+pub const PINNED_XEFG_DLL_SHA256: &str =
+    "ec5e0c65e075570c6ede72618bb666d0be0c2e10b2ea9762c0fe8cb8e375ab27";
+/// Pinned SHA-256 of Intel XeSS SDK 3.0.2 `bin/libxell.dll` (`scripts/get-runtimes.ps1`).
+pub const PINNED_XELL_DLL_SHA256: &str =
+    "d2030dcd694fda8f2ec7e044b13e6db8f0b56d4ba9113a5efad334e3f3ded8c7";
+
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     let dir = resolve_xess_dir()?;
     let dir = dir.to_string_lossy();
-    let open = |name: &str| -> Result<_, String> {
+    let open = |name: &str, pinned_sha256: &str| -> Result<_, String> {
         let path = format!(r"{}\{name}", dir.trim_end_matches(['\\', '/']));
+        let digest = crate::xess::verify_external_dll("XeFG", &path, pinned_sha256)
+            .map_err(|e| e.to_string())?;
         let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
-        // SAFETY: a terminated path.
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path to a SHA-256-verified PE32+ x86_64 DLL.
         let module = unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
-        if module.is_null() { Err(format!("no {path}")) } else { Ok(module) }
+        if module.is_null() {
+            Err(format!("no {path}"))
+        } else {
+            tracing::info!(file = name, sha256 = %&digest[..16], "XeSS frame generation: verified external DLL integrity");
+            Ok(module)
+        }
     };
-    let xell = open("libxell.dll")?;
-    let fg = open("libxess_fg.dll")?;
+    let xell = open("libxell.dll", PINNED_XELL_DLL_SHA256)?;
+    let fg = open("libxess_fg.dll", PINNED_XEFG_DLL_SHA256)?;
     let find = |m, name: &CStr| -> Result<usize, String> {
         // SAFETY: a loaded module and a terminated name.
         unsafe { GetProcAddress(m, name.as_ptr().cast()) }.map(|f| f as usize).ok_or_else(|| format!("no {}", name.to_string_lossy()))

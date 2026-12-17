@@ -892,35 +892,57 @@ fn pooled(n: usize) -> Vec<u8> {
 /// Maximum total capacity (64 MiB) and single-buffer ceiling retained in [`POOL`].
 const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
 
+fn trim_pool_vec(pool: &mut Vec<Vec<u8>>, kept: usize) -> Vec<Vec<u8>> {
+    if kept == 0 {
+        return std::mem::take(pool);
+    }
+    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+    let mut dropped = if pool.len() > 8 {
+        pool.drain(8..).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let mut total = 0usize;
+    let mut i = 0;
+    while i < pool.len() {
+        let next = total.saturating_add(pool[i].capacity());
+        if next <= kept {
+            total = next;
+            i += 1;
+        } else {
+            dropped.push(pool.remove(i));
+        }
+    }
+    dropped
+}
+
 /// Returns a snapshot buffer to the pool: refuses zero-capacity buffers and
-/// single buffers larger than [`SNAPSHOT_POOL_KEPT`], keeps at most 8 buffers
-/// totaling at most [`SNAPSHOT_POOL_KEPT`] bytes, and drops evictions outside
-/// [`POOL`]'s lock.
+/// single buffers larger than the pressure-scaled [`SNAPSHOT_POOL_KEPT`] cap,
+/// keeps at most 8 buffers totaling at most that cap, and drops evictions
+/// outside [`POOL`]'s lock.
 fn give_back(v: Vec<u8>) {
-    if v.capacity() == 0 || v.capacity() > SNAPSHOT_POOL_KEPT {
+    let kept = crate::ram_pressure::level().scale_usize(SNAPSHOT_POOL_KEPT);
+    if v.capacity() == 0 || v.capacity() > kept {
         return;
     }
     let dropped = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.push(v);
-        pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-        let mut dropped = if pool.len() > 8 {
-            pool.drain(8..).collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        let mut total = 0usize;
-        let mut i = 0;
-        while i < pool.len() {
-            let next = total.saturating_add(pool[i].capacity());
-            if next <= SNAPSHOT_POOL_KEPT {
-                total = next;
-                i += 1;
-            } else {
-                dropped.push(pool.remove(i));
-            }
+        trim_pool_vec(&mut pool, kept)
+    };
+    drop(dropped);
+}
+
+/// Trims [`POOL`] down to `level.scale_usize(SNAPSHOT_POOL_KEPT)`, freeing
+/// evicted `Vec<u8>` buffers outside the [`POOL`] lock.
+pub(crate) fn trim_snapshot_pool(level: crate::ram_pressure::RamLevel) {
+    let kept = level.scale_usize(SNAPSHOT_POOL_KEPT);
+    let dropped = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.is_empty() {
+            return;
         }
-        dropped
+        trim_pool_vec(&mut pool, kept)
     };
     drop(dropped);
 }
@@ -6956,8 +6978,11 @@ mod taken_memory_tests {
 mod snapshot_pool_tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
         give_back(Vec::with_capacity(SNAPSHOT_POOL_KEPT + 4096));
         assert!(POOL.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
@@ -6977,6 +7002,40 @@ mod snapshot_pool_tests {
         assert_eq!(POOL.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
         drop(reused);
         let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    #[test]
+    fn trim_snapshot_pool_scales_down_to_pressure_cap_and_zero_at_critical() {
+        use crate::ram_pressure::RamLevel;
+
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            *pool = vec![
+                Vec::with_capacity(36 << 20),
+                Vec::with_capacity(16 << 20),
+                Vec::with_capacity(8 << 20),
+            ];
+        }
+
+        trim_snapshot_pool(RamLevel::Moderate);
+        {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let total: usize = pool.iter().map(Vec::capacity).sum();
+            assert!(total <= RamLevel::Moderate.scale_usize(SNAPSHOT_POOL_KEPT));
+            assert_eq!(pool.len(), 2);
+        }
+
+        trim_snapshot_pool(RamLevel::High);
+        {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let total: usize = pool.iter().map(Vec::capacity).sum();
+            assert!(total <= RamLevel::High.scale_usize(SNAPSHOT_POOL_KEPT));
+            assert_eq!(pool.len(), 1);
+        }
+
+        trim_snapshot_pool(RamLevel::Critical);
+        assert!(POOL.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
     }
 }
 

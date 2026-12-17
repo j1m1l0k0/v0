@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod loops;
+mod masked;
 pub mod opt;
 mod pairs;
 
@@ -328,6 +329,8 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// The `!{i32 1}` node of `dx.precise`, once [`Module::precise_fmad`] has run.
+    precise: Option<Md>,
     fast_fp: bool,
     /// Output signature IDs whose arithmetic must stay strictly IEEE-exact
     /// (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`) so
@@ -514,6 +517,63 @@ impl Module {
             },
             _ => None,
         }
+    }
+
+    /// `v` as a 32-bit `x + k` with a constant `k` below `limit` (adds of constants taken
+    /// together, three deep); `None` for anything else (`LARP_OFFSET_GUARD=base`).
+    pub fn plus_constant(&self, v: V, limit: u32) -> Option<(V, u32)> {
+        let (mut x, mut k) = (v, 0u32);
+        for _ in 0..3 {
+            let V::Inst(i) = x else { break };
+            let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op else {
+                break;
+            };
+            let (rest, add) = match (self.int_k(a), self.int_k(b)) {
+                (_, Some((32, c))) => (a, c),
+                (Some((32, c)), _) => (b, c),
+                _ => break,
+            };
+            k = k.checked_add(u32::try_from(add).ok()?)?;
+            x = rest;
+        }
+        (x != v && k < limit).then_some((x, k))
+    }
+
+    /// Marks every `FMad` (`dx.op.tertiary.f32`, opcode 46) call in the module with
+    /// `dx.precise` (`LARP_PRECISE_FMA`), preventing driver-dependent unfusing/reassociation.
+    pub fn precise_fmad(&mut self) {
+        if self.precise.is_none() && (0..self.insts.len() as u32).any(|i| self.is_fmad(i)) {
+            let one = self.i32(1);
+            let one = self.md_value(one);
+            self.precise = Some(self.md_node(vec![Some(one)]));
+        }
+    }
+
+    fn is_fmad(&self, i: u32) -> bool {
+        matches!(
+            &self.insts[i as usize].op,
+            Op::Call(f, args)
+                if self.funcs.get(*f as usize).is_some_and(|func| func.name == "dx.op.tertiary.f32")
+                    && args.first().is_some_and(|&k| self.int_value(k) == Some(46))
+        )
+    }
+
+    fn precise_places(&self, layout: &[usize], live: &[bool]) -> Vec<u64> {
+        let mut places = Vec::new();
+        if self.precise.is_none() {
+            return places;
+        }
+        let mut place = 0u64;
+        for b in layout.iter().map(|&b| &self.blocks[b]) {
+            for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
+                if self.is_fmad(i) {
+                    places.push(place);
+                }
+                place += 1;
+            }
+            place += 1;
+        }
+        places
     }
 
     /// The value of an f32 constant; `None` for anything else.
@@ -2197,6 +2257,7 @@ impl Module {
             "dereferenceable_or_null",
         ]
         .into_iter()
+        .chain(self.precise.map(|_| "dx.precise"))
         .enumerate()
         {
             w.record_bytes(6, &[id as u64], kind.as_bytes());
@@ -2298,6 +2359,14 @@ impl Module {
                 }
             }
         }
+        let precise_at = self.precise_places(&layout, &live);
+        if let (Some(node), false) = (self.precise, precise_at.is_empty()) {
+            w.enter(METADATA_ATTACHMENT_BLOCK, 3);
+            for at in precise_at {
+                w.record(11, &[at, PRECISE_KIND, u64::from(node.0)]);
+            }
+            w.exit();
+        }
         w.exit();
         w.exit();
         w.finish()
@@ -2311,6 +2380,8 @@ const CONSTANTS_BLOCK: u64 = 11;
 const FUNCTION_BLOCK: u64 = 12;
 const VALUE_SYMTAB_BLOCK: u64 = 14;
 const METADATA_BLOCK: u64 = 15;
+const METADATA_ATTACHMENT_BLOCK: u64 = 16;
+const PRECISE_KIND: u64 = 14;
 const TYPE_BLOCK: u64 = 17;
 
 /// Calls `f` with every value `op` reads, in operand order.

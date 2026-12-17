@@ -1,7 +1,19 @@
+use std::sync::OnceLock;
+
 use serde::Serialize;
 
 pub(crate) use crate::platform::detect;
 pub(crate) use detect as for_diagnostics;
+
+/// True when the primary adapter is Intel's. NVIDIA-only features (DLSS,
+/// Streamline, MFG-Unlocker, Neural Rendering, the driver shader profile) are
+/// unavailable there, so the launcher must neither offer nor honour them,
+/// whatever a saved config or runtime folder says. Detected once per process:
+/// the adapter a game runs on cannot change while the launcher runs.
+pub(crate) fn intel() -> bool {
+    static INTEL: OnceLock<bool> = OnceLock::new();
+    *INTEL.get_or_init(|| detect().vendor_id == Some(0x8086))
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

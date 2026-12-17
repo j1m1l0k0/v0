@@ -380,3 +380,199 @@ fn single_returning_lds_counter_atomic_keeps_two_host_waves() {
     ];
     check_selection(&body, 64, false);
 }
+
+#[test]
+fn arc_a770_profile_enforces_alchemist_lowering_and_excludes_battlemage() {
+    let a770 = crate::GpuIdentity::new(crate::VENDOR_INTEL, crate::DEVICE_INTEL_ARC_A770);
+    let a770_profile = crate::HostGpuProfile {
+        identity: a770,
+        runtime: crate::GraphicsRuntime::NativeWindowsD3d12,
+        waves: crate::WaveCapabilities::configure(16, 32, None),
+        capabilities: crate::GpuCapabilities::select(
+            a770,
+            crate::GraphicsRuntime::NativeWindowsD3d12,
+        ),
+    };
+
+    crate::with_host_profile(a770_profile, || {
+        // General verified Intel optimizations must be enabled:
+        assert!(super::heap_first_lane_enabled());
+        assert!(super::heap_helper_own_enabled());
+        assert!(super::first_lane_once_enabled());
+        assert!(super::table_words_enabled());
+        assert!(super::masked_operands_enabled());
+        assert!(super::point_loads_enabled());
+        assert!(super::precise_fma_enabled());
+        assert!(super::native_f16_trunc_enabled());
+        assert!(super::offset_guard_base_enabled());
+
+        // Battlemage-only optimizations must NEVER be enabled on 0x56A0:
+        assert!(!super::rcp_one_step());
+        assert!(!super::native_max_min());
+        assert!(!super::geometry_float_cuts());
+        assert!(!super::mesh_alloc_on());
+        assert_eq!(super::mesh_exact(), super::MeshExact::Off);
+        assert_eq!(super::shader_opt() & super::FAST_FP, 0);
+    });
+
+    // Verified Battlemage (e.g. Arc B570 0xe20c) enables Battlemage flags:
+    let b570 = crate::GpuIdentity::new(crate::VENDOR_INTEL, 0xe20c);
+    let b570_profile = crate::HostGpuProfile {
+        identity: b570,
+        runtime: crate::GraphicsRuntime::NativeWindowsD3d12,
+        waves: crate::WaveCapabilities::configure(16, 32, None),
+        capabilities: crate::GpuCapabilities::select(
+            b570,
+            crate::GraphicsRuntime::NativeWindowsD3d12,
+        ),
+    };
+    crate::with_host_profile(b570_profile, || {
+        assert!(super::rcp_one_step());
+        assert!(super::native_max_min());
+        assert!(super::geometry_float_cuts());
+        assert!(super::mesh_alloc_on());
+    });
+}
+
+#[test]
+fn intel_narrow_waves_and_rows16_respect_wave16_support_and_skips() {
+    let fog_hash = super::by_hash::NARROW_WAVES[0]; // 0xc7feccae4e01e454 (CS_Gather_Classified_0)
+    let row_hash = 0x1234_5678_9abc_def0u64;
+
+    // 1. On an adapter that does NOT support 16-lane waves (32..=32), narrow_waves & rows16 are false:
+    let wave32_only = crate::HostGpuProfile {
+        identity: crate::GpuIdentity::new(crate::VENDOR_INTEL, crate::DEVICE_INTEL_ARC_A770),
+        runtime: crate::GraphicsRuntime::NativeWindowsD3d12,
+        waves: crate::WaveCapabilities::configure(32, 32, None),
+        capabilities: crate::GpuCapabilities::select(
+            crate::GpuIdentity::new(crate::VENDOR_INTEL, crate::DEVICE_INTEL_ARC_A770),
+            crate::GraphicsRuntime::NativeWindowsD3d12,
+        ),
+    };
+    super::set_rows16_list(Some(vec![row_hash]));
+    super::set_host_narrow_waves(Some(Vec::new()));
+    super::set_host_rows16(Some(Vec::new()));
+    crate::with_host_profile(wave32_only, || {
+        assert!(!super::host_narrow_waves(fog_hash, super::by_hash::NARROW_WAVES));
+        assert!(!super::host_rows16(row_hash, super::by_hash::ROWS16));
+    });
+
+    // 2. On Intel Arc A770 with SIMD16..SIMD32 (16..=32), narrow_waves & rows16 activate and honor skips:
+    let a770_simd16 = crate::HostGpuProfile {
+        waves: crate::WaveCapabilities::configure(16, 32, None),
+        ..wave32_only
+    };
+    crate::with_host_profile(a770_simd16, || {
+        assert!(super::host_narrow_waves(fog_hash, super::by_hash::NARROW_WAVES));
+        assert!(super::host_rows16(row_hash, super::by_hash::ROWS16));
+
+        // Lower an 8x4 wave32 compute shader under `fog_hash` and verify `WaveSize(16)` emission:
+        let mut native = compute(&[0x7E00_0201], 0); // v_mov_b32 v0, v1
+        native.wave64 = false;
+        native.io = StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [8, 4, 1],
+        });
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+        let io = io::raise(&p, &native).expect("IO");
+
+        let _entered = super::by_hash::enter_hash(fog_hash);
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("narrow wave16 lowering");
+        assert_eq!(lowered.wave_size, Some(16));
+        drop(_entered);
+
+        // Skipping `fog_hash` via LARP_INTEL_SKIP restores `wave_size == None`:
+        super::set_host_narrow_waves(Some(vec![fog_hash]));
+        super::set_host_rows16(Some(vec![row_hash]));
+        assert!(!super::host_narrow_waves(fog_hash, super::by_hash::NARROW_WAVES));
+        assert!(!super::host_rows16(row_hash, super::by_hash::ROWS16));
+
+        let _entered = super::by_hash::enter_hash(fog_hash);
+        let unskipped = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("default lowering");
+        assert_eq!(unskipped.wave_size, None);
+
+        // Disabling via `None` (`LARP_INTEL_WAVES=0`) turns both off even on Intel SIMD16:
+        super::set_host_narrow_waves(None);
+        super::set_host_rows16(None);
+        assert!(!super::host_narrow_waves(fog_hash, super::by_hash::NARROW_WAVES));
+        assert!(!super::host_rows16(row_hash, super::by_hash::ROWS16));
+    });
+
+    super::set_host_narrow_waves(None);
+    super::set_host_rows16(None);
+    super::set_rows16_list(None);
+}
+
+#[test]
+fn rows16_lowers_wave32_cross_lane_shader_into_two_simd16_waves() {
+    let row_hash = 0xfeed_face_cafe_babeu64;
+    let a770 = crate::GpuIdentity::new(crate::VENDOR_INTEL, crate::DEVICE_INTEL_ARC_A770);
+    let a770_profile = crate::HostGpuProfile {
+        identity: a770,
+        runtime: crate::GraphicsRuntime::NativeWindowsD3d12,
+        waves: crate::WaveCapabilities::configure(16, 32, None),
+        capabilities: crate::GpuCapabilities::select(
+            a770,
+            crate::GraphicsRuntime::NativeWindowsD3d12,
+        ),
+    };
+
+    // Wave32 compute shader with a cross-lane `v_mbcnt_lo_u32_b32 v0, -1, 0` (GFX10 VOP3 opcode 0x365):
+    let body = [0xD765_0000, 0x0201_00C1];
+    let mut native = compute(&body, 0);
+    native.wave64 = false;
+    native.io = StageIo::Cs(ComputeIo {
+        rsrc2: 5 << 1,
+        threads: [32, 1, 1],
+    });
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+    let io = io::raise(&p, &native).expect("IO");
+
+    super::set_rows16_list(Some(vec![row_hash]));
+    super::set_host_rows16(Some(Vec::new()));
+    crate::with_host_profile(a770_profile, || {
+        let lowered = lower::with_rows(|| {
+            lower::lower(&lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+        })
+        .expect("rows16 lowering");
+        assert_eq!(lowered.wave_size, Some(16));
+    });
+    super::set_host_rows16(None);
+    super::set_rows16_list(None);
+}

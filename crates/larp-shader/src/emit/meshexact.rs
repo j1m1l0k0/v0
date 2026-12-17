@@ -71,15 +71,35 @@ fn parse(v: Option<&str>) -> (MeshExact, Option<String>) {
     }
 }
 
-/// The switch as set (ON by default unless `=0`/`=off`), and the value it was
-/// set to when that is none of the known ones (then off).
-pub fn mesh_exact_setting() -> (MeshExact, Option<&'static str>) {
-    static SET: std::sync::OnceLock<(MeshExact, Option<&'static str>)> = std::sync::OnceLock::new();
-    *SET.get_or_init(|| {
-        let v = std::env::var_os("LARP_MESH_EXACT");
-        let (mode, unknown) = parse(v.as_ref().map(|v| v.to_string_lossy()).as_deref());
-        (mode, unknown.map(|u| &*Box::leak(u.into_boxed_str())))
+/// The switch as set (explicit override if `LARP_MESH_EXACT` or `LARP_MESH_ALLOC`
+/// is present; `None` when unset so centralized `GpuCapabilities::mesh_alloc`
+/// governs Intel Alchemist vs. Battlemage while keeping non-Intel defaults live).
+fn explicit_mesh_setting() -> &'static (Option<MeshExact>, Option<&'static str>) {
+    static SET: std::sync::OnceLock<(Option<MeshExact>, Option<&'static str>)> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        let v = std::env::var_os("LARP_MESH_EXACT").or_else(|| std::env::var_os("LARP_MESH_ALLOC"));
+        let Some(raw) = v else {
+            return (None, None);
+        };
+        let (mode, unknown) = parse(Some(raw.to_string_lossy().as_ref()));
+        (Some(mode), unknown.map(|u| &*Box::leak(u.into_boxed_str())))
     })
+}
+
+/// The switch as set (ON by default unless `=0`/`=off` or disabled by the
+/// active host's `GpuCapabilities::mesh_alloc`, e.g. Intel Arc A770 `0x56A0`).
+pub fn mesh_exact_setting() -> (MeshExact, Option<&'static str>) {
+    let &(explicit, unknown) = explicit_mesh_setting();
+    let mode = explicit.unwrap_or_else(|| {
+        let caps = crate::host_capabilities();
+        if caps.intel && !caps.mesh_alloc {
+            MeshExact::Off
+        } else {
+            MeshExact::Live
+        }
+    });
+    (mode, unknown)
 }
 
 thread_local! {
@@ -87,10 +107,17 @@ thread_local! {
     static FORCE: Cell<Option<MeshExact>> = const { Cell::new(None) };
 }
 
-/// The mode translations run in: `LARP_MESH_EXACT` (part of the shader
-/// cache's key, `crate::SWITCHES`), or the one [`with_mode`] sets.
+/// The mode translations run in: `LARP_MESH_EXACT` / `LARP_MESH_ALLOC` / host
+/// `GpuCapabilities::mesh_alloc` (part of the shader cache's key), or the one
+/// [`with_mode`] sets.
 pub fn mesh_exact() -> MeshExact {
     FORCE.get().unwrap_or_else(|| mesh_exact_setting().0)
+}
+
+/// True when exact per-meshlet output allocation (`mesh_alloc`) is enabled.
+/// False on Intel Arc A770 (`0x8086:0x56A0`, Alchemist) unless explicitly overridden.
+pub fn mesh_alloc_on() -> bool {
+    mesh_exact() == MeshExact::Live
 }
 
 /// Whether a lowering on this thread runs under [`with_mode`].

@@ -249,12 +249,30 @@ fn staging_floor(ram_gib: Option<u64>) -> u64 {
     }
 }
 
+fn effective_staging_for(
+    requested: u64,
+    ram_gib: Option<u64>,
+    level: larp_gpu::ram_pressure::RamLevel,
+) -> u64 {
+    let requested = requested.max(STAGING);
+    if level.is_low() {
+        requested
+    } else {
+        requested.max(staging_floor(ram_gib))
+    }
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = u64::from(size).max(staging_floor(total_ram_gib()));
+    let requested = u64::from(size).max(STAGING);
+    let effective = effective_staging_for(
+        requested,
+        total_ram_gib(),
+        larp_gpu::ram_pressure::level(),
+    );
     tracing::debug!(size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
-        scheduler.set_staging(effective);
+        scheduler.set_requested_staging(requested, effective);
     }
     S_OK
 }
@@ -462,9 +480,11 @@ struct Lanes {
     next_id: u64,
     /// Submission order over all queues.
     next_seq: u64,
-    /// Bytes of staging held by running requests, and the limit.
+    /// Bytes of staging held by running requests, the active limit, and the
+    /// title's requested floor (`STAGING` until `set_staging_buffer_size`).
     staged: u64,
     staging: u64,
+    requested_staging: u64,
     /// A worker waited for staging space since the last wake.
     starved: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -622,19 +642,30 @@ fn spawn_workers(
     (started != 0).then_some((started.min(primary), started.saturating_sub(primary)))
 }
 
+static STARTED_SCHEDULER: OnceLock<Option<&'static Scheduler>> = OnceLock::new();
+
+fn active_scheduler() -> Option<&'static Scheduler> {
+    STARTED_SCHEDULER.get().copied().flatten()
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
     static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
-    static STARTED: OnceLock<Option<&'static Scheduler>> = OnceLock::new();
-    *STARTED.get_or_init(|| {
+    *STARTED_SCHEDULER.get_or_init(|| {
+        let initial_staging = effective_staging_for(
+            STAGING,
+            total_ram_gib(),
+            larp_gpu::ram_pressure::level(),
+        );
         let scheduler = SCHEDULER.get_or_init(|| Scheduler {
             lanes: Mutex::new(Lanes {
                 lanes: HashMap::new(),
                 next_id: 0,
                 next_seq: 0,
                 staged: 0,
-                staging: staging_floor(total_ram_gib()),
+                staging: initial_staging,
+                requested_staging: STAGING,
                 starved: false,
                 clock: [0; 4],
                 now: 0,
@@ -697,10 +728,39 @@ impl Scheduler {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(test)]
     fn set_staging(&self, size: u64) {
         let mut lanes = self.lock();
         let previous = std::mem::replace(&mut lanes.staging, size);
         if size > previous {
+            self.wake_staging(&mut lanes);
+        }
+    }
+
+    fn set_requested_staging(&self, requested: u64, effective: u64) {
+        let mut lanes = self.lock();
+        lanes.requested_staging = requested;
+        let previous = std::mem::replace(&mut lanes.staging, effective);
+        if effective > previous {
+            self.wake_staging(&mut lanes);
+        }
+    }
+
+    fn adjust_staging_for_pressure(
+        &self,
+        level: larp_gpu::ram_pressure::RamLevel,
+        ram_gib: Option<u64>,
+    ) {
+        let mut lanes = self.lock();
+        let target = if level.is_low() {
+            lanes.requested_staging
+        } else if level == larp_gpu::ram_pressure::RamLevel::Normal {
+            lanes.requested_staging.max(staging_floor(ram_gib))
+        } else {
+            return;
+        };
+        let previous = std::mem::replace(&mut lanes.staging, target);
+        if target > previous {
             self.wake_staging(&mut lanes);
         }
     }
@@ -716,6 +776,21 @@ impl Scheduler {
 /// across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
     store::open(dir);
+}
+
+/// Reclaims disposable DirectStorage host RAM caches and lowers boosted
+/// staging allowances when RAM/commit pressure escalates.
+pub fn trim_for_ram_pressure(level: larp_gpu::ram_pressure::RamLevel) {
+    inflate_cache::trim(level);
+    store::trim(level);
+    if let Some(scheduler) = active_scheduler() {
+        scheduler.adjust_staging_for_pressure(level, total_ram_gib());
+    }
+}
+
+/// Registers DirectStorage's pressure-reclamation hook with [`larp_gpu::ram_pressure`].
+pub fn register_ram_pressure() {
+    larp_gpu::ram_pressure::on_trim(trim_for_ram_pressure);
 }
 
 /// Requests waiting for a worker and running, over every queue.
@@ -800,10 +875,18 @@ fn work(scheduler: &'static Scheduler, burst: bool, leading: bool) {
                     if let Some(next) = lanes.start_for(burst, &scheduler.work) {
                         next
                     } else {
+                        let pressure = larp_gpu::ram_pressure::level();
+                        if pressure.is_elevated() {
+                            scratch::trim_current_thread(pressure);
+                        }
                         lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
                         continue;
                     }
                 } else {
+                    let pressure = larp_gpu::ram_pressure::level();
+                    if pressure.is_elevated() {
+                        scratch::trim_current_thread(pressure);
+                    }
                     lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
@@ -2014,6 +2097,7 @@ mod queue_tests {
             next_seq: 0,
             staged: 0,
             staging,
+            requested_staging: STAGING,
             starved: false,
             clock: [0; 4],
             now: 0,
@@ -2981,5 +3065,49 @@ mod queue_tests {
         assert_eq!(&out, b"ello");
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn ram_pressure_lowers_staging_boost_to_title_floor_and_restores_on_normal() {
+        use larp_gpu::ram_pressure::RamLevel;
+
+        assert_eq!(effective_staging_for(STAGING, Some(32), RamLevel::Normal), 96 << 20);
+        assert_eq!(effective_staging_for(STAGING, Some(32), RamLevel::Moderate), 96 << 20);
+        assert_eq!(effective_staging_for(STAGING, Some(32), RamLevel::High), STAGING);
+        assert_eq!(effective_staging_for(STAGING, Some(32), RamLevel::Critical), STAGING);
+        assert_eq!(effective_staging_for(128 << 20, Some(32), RamLevel::Critical), 128 << 20);
+
+        let scheduler = Scheduler {
+            lanes: Mutex::new(test_lanes(96 << 20)),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+        };
+        scheduler.set_requested_staging(STAGING, 96 << 20);
+        assert_eq!(scheduler.lock().staging, 96 << 20);
+
+        // Moderate leaves current staging unchanged.
+        scheduler.adjust_staging_for_pressure(RamLevel::Moderate, Some(32));
+        assert_eq!(scheduler.lock().staging, 96 << 20);
+
+        // High and Critical drop the 96 MiB boost back to the title's 32 MiB floor.
+        scheduler.adjust_staging_for_pressure(RamLevel::High, Some(32));
+        assert_eq!(scheduler.lock().staging, STAGING);
+        scheduler.adjust_staging_for_pressure(RamLevel::Critical, Some(32));
+        assert_eq!(scheduler.lock().staging, STAGING);
+
+        // Stepping down to Moderate holds the 32 MiB floor until Normal is reached.
+        scheduler.adjust_staging_for_pressure(RamLevel::Moderate, Some(32));
+        assert_eq!(scheduler.lock().staging, STAGING);
+
+        // Returning to Normal restores 96 MiB and clears starvation.
+        scheduler.lock().starved = true;
+        scheduler.adjust_staging_for_pressure(RamLevel::Normal, Some(32));
+        assert_eq!(scheduler.lock().staging, 96 << 20);
+        assert!(!scheduler.lock().starved);
+
+        // An explicit title request above staging_floor is never violated under pressure.
+        scheduler.set_requested_staging(128 << 20, 128 << 20);
+        scheduler.adjust_staging_for_pressure(RamLevel::Critical, Some(32));
+        assert_eq!(scheduler.lock().staging, 128 << 20);
     }
 }

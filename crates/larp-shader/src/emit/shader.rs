@@ -418,6 +418,8 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// Cached `(lowest_live_lane, has_live_lane)` per block until a `discard` (`opcode == 82`).
+    first_live: std::collections::HashMap<usize, (V, V)>,
 }
 
 impl Shader {
@@ -512,6 +514,7 @@ impl Shader {
             lds: None,
             main,
             entry,
+            first_live: std::collections::HashMap::new(),
         }
     }
 
@@ -580,6 +583,9 @@ impl Shader {
         // project's pull requests 526 and 542 measured the same on an RTX
         // 5090). Clamped, the access is still past every host buffer, which
         // is bounded as before.
+        if opcode == 82 {
+            self.first_live.remove(&block);
+        }
         let mut bounded_stack = [V::Const(0); 16];
         let bounded_heap: Vec<V>;
         let args = match opcode {
@@ -591,8 +597,25 @@ impl Shader {
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
-                    let last = self.m.i32(most);
-                    let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
+                    const MARGIN: u32 = 0x1000;
+                    let base = (matches!(opcode, 139 | 140)
+                        && super::offset_guard_base_enabled())
+                    .then(|| self.m.plus_constant(args[at], MARGIN))
+                    .flatten();
+                    let v = if let Some((base, k)) = base {
+                        use super::bitcode::{Bin, pred};
+                        let (low, high) =
+                            (self.m.i32(most - MARGIN), self.m.i32(0u32.wrapping_sub(MARGIN)));
+                        let above = self.m.cmp(block, pred::IUGT, base, low);
+                        let below = self.m.cmp(block, pred::IULT, base, high);
+                        let far = self.m.bin(block, Bin::And, above, below);
+                        let b = self.m.select(block, far, low, base);
+                        let k = self.m.i32(k);
+                        self.m.bin(block, Bin::Add, b, k)
+                    } else {
+                        let last = self.m.i32(most);
+                        self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last])
+                    };
                     if args.len() <= bounded_stack.len() {
                         bounded_stack[..args.len()].copy_from_slice(args);
                         bounded_stack[at] = v;
@@ -900,7 +923,29 @@ impl Shader {
         {
             self.flags |= flags::WAVE_OPS;
             let i32t = self.t.i32;
-            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
+            if super::heap_helper_own_enabled() && super::first_lane_once_enabled() {
+                let (lane, live) = self.first_live_lane(block);
+                let at = self.op(
+                    block,
+                    "waveReadLaneAt.i32",
+                    Attr::NoUnwind,
+                    i32t,
+                    117,
+                    &[index, lane],
+                );
+                self.m.select(block, live, at, index)
+            } else {
+                let first =
+                    self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index]);
+                if super::heap_helper_own_enabled() {
+                    let yes = self.m.bool(true);
+                    let live =
+                        self.op(block, "waveAnyTrue", Attr::NoUnwind, self.t.i1, 113, &[yes]);
+                    self.m.select(block, live, first, index)
+                } else {
+                    first
+                }
+            }
         } else {
             index
         };
@@ -951,6 +996,29 @@ impl Shader {
         // (bit 14: globally coherent)
         let props0 = if self.coherent_views && props0 & 0x1000 != 0 { props0 | 0x4000 } else { props0 };
         self.annotate(block, h, props0, props.1)
+    }
+
+    /// Lowest live (non-helper) lane of the wave in `block` and whether at least one live lane exists.
+    fn first_live_lane(&mut self, block: usize) -> (V, V) {
+        if let Some(&r) = self.first_live.get(&block) {
+            return r;
+        }
+        let i32t = self.t.i32;
+        let four = self.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let yes = self.m.bool(true);
+        let r = self.op(block, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+        let (lo, hi) = (self.m.extract(block, r, 0), self.m.extract(block, r, 1));
+        let (z, k32) = (self.m.i32(0), self.m.i32(32));
+        let flo = self.op(block, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[lo]);
+        let fhi = self.op(block, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
+        let fhi = self.m.bin(block, super::bitcode::Bin::Add, fhi, k32);
+        let in_lo = self.m.cmp(block, super::bitcode::pred::NE, lo, z);
+        let both = self.m.bin(block, super::bitcode::Bin::Or, lo, hi);
+        let live = self.m.cmp(block, super::bitcode::pred::NE, both, z);
+        let lane = self.m.select(block, in_lo, flo, fhi);
+        let lane = self.m.select(block, live, lane, z);
+        self.first_live.insert(block, (lane, live));
+        (lane, live)
     }
 
     /// Stores, in `block`, the loop report's entry of the loop at console
@@ -1046,6 +1114,9 @@ impl Shader {
                 }
             }
         }
+        if super::masked_operands_enabled() {
+            self.m.masked_operands();
+        }
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
@@ -1076,6 +1147,9 @@ impl Shader {
             if self.can_recover_early_depth(&used) && early_depth_recover() {
                 self.flags |= flags::EARLY_DEPTH;
             }
+        }
+        if super::precise_fma_enabled() {
+            self.m.precise_fmad();
         }
         let mut resources = None;
         let mut bindings = Vec::new();

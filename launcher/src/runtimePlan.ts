@@ -13,6 +13,12 @@ export function vendor(gpu?: Hardware): 'nvidia' | 'amd' | 'intel' | 'unknown' {
   return 'unknown'
 }
 
+// NVIDIA's NGX/Streamline stack: DLSS, Ray Reconstruction, Frame Warp,
+// Neural Rendering, the INT8 accelerator, Frame Generation and the
+// MFG-Unlocker. An Intel GPU has no NVIDIA driver, so these runtimes are
+// disregarded there: never recommended, never offered.
+const NVIDIA_PACKAGES = new Set(['dlss', 'dlss-rr', 'dlss-latewarp', 'dlss-nr', 'dlss-nr-compat', 'dlss-int8', 'streamline', 'mfg'])
+
 interface Selection {
   upscaler: string
   generator: string
@@ -26,6 +32,8 @@ interface Selection {
 export function runtimePlan(packages: Package[], gpu: Hardware | undefined, selected: Selection, agility = true) {
   if (!agility) packages = packages.filter(pkg => pkg.id !== 'agility')
   const target = vendor(gpu)
+  const intel = target === 'intel'
+  if (intel) packages = packages.filter(pkg => !NVIDIA_PACKAGES.has(pkg.id))
   const rtx = target === 'nvidia'
   const automatic = rtx ? 'dlss' : 'fsr'
   const provider = (value: string) =>
@@ -33,6 +41,12 @@ export function runtimePlan(packages: Package[], gpu: Hardware | undefined, sele
   const up = provider(selected.upscaler)
   const fg = provider(selected.generator)
   const wanted = new Set(agility ? ['agility', 'sdl'] : ['sdl'])
+  // Intel Arc is XeSS/XeFG's home and FSR runs on every card: both are
+  // mandatory there, whatever the upscaler selection.
+  if (intel) {
+    wanted.add('fsr')
+    wanted.add('xess')
+  }
   if (up !== 'off') wanted.add(up)
   if (up === 'dlss') {
     if (selected.rr === 'on') wanted.add('dlss-rr')

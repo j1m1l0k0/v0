@@ -151,7 +151,9 @@ pub use shader::{
     view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
-pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
+pub use meshexact::{
+    MeshExact, mesh_alloc_on, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary,
+};
 pub use f16native::{
     F16Native, f16_native, f16_native_live, f16_native_setting,
     program_lines as f16_native_programs, summary as f16_native_summary,
@@ -160,6 +162,231 @@ pub use interphigh::{
     InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary,
 };
 pub use shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, mesh_report_cell, mesh_report_slot};
+
+fn env_bool_override(cell: &'static std::sync::OnceLock<Option<bool>>, name: &str) -> Option<bool> {
+    *cell.get_or_init(|| match std::env::var(name).ok().as_deref().map(str::trim) {
+        Some(s) if s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") => {
+            Some(true)
+        }
+        Some(s)
+            if s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") =>
+        {
+            Some(false)
+        }
+        _ => None,
+    })
+}
+
+/// `LARP_NATIVE_F16_TRUNC`: 1-op `legacyF32ToF16` for nearest-even f16 narrowing on
+/// verified Intel GPUs (`GpuCapabilities::native_f16_trunc`).
+pub fn native_f16_trunc_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    env_bool_override(&ASKED, "LARP_NATIVE_F16_TRUNC")
+        .unwrap_or_else(|| crate::host_capabilities().native_f16_trunc)
+}
+
+/// `LARP_MASKED_OPERANDS`: bypass per-lane select chains where all readers share the
+/// same lane mask (`bitcode::masked`), relieving SIMD32 GRF pressure on Intel GPUs.
+pub fn masked_operands_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    env_bool_override(&ASKED, "LARP_MASKED_OPERANDS")
+        .unwrap_or_else(|| crate::host_capabilities().masked_operands)
+}
+
+/// `LARP_PRECISE_FMA`: mark emitted `FMad` instructions `dx.precise` on Intel GPUs.
+pub fn precise_fma_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    env_bool_override(&ASKED, "LARP_PRECISE_FMA")
+        .unwrap_or_else(|| crate::host_capabilities().precise_fma)
+}
+
+/// `LARP_POINT_LOADS`: lower 2D point-clamp immediate samples to `textureLoad` on Intel GPUs.
+pub fn point_loads_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    env_bool_override(&ASKED, "LARP_POINT_LOADS")
+        .unwrap_or_else(|| crate::host_capabilities().point_loads)
+}
+
+/// `LARP_OFFSET_GUARD=base|plain|0`: share raw buffer 2 GiB offset guards per record base
+/// (`base + k`, `k < 4 KiB`) on Intel GPUs so neighboring loads coalesce.
+pub fn offset_guard_base_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_OFFSET_GUARD").ok().as_deref().map(str::trim) {
+        Some("base" | "1") => Some(true),
+        Some("plain" | "0" | "off") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(|| crate::host_capabilities().offset_guard_base)
+}
+
+/// `LARP_TABLE_WORDS`: Intel fixed-table-word capability flag (`GpuCapabilities::table_words`).
+pub fn table_words_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    env_bool_override(&ASKED, "LARP_TABLE_WORDS")
+        .unwrap_or_else(|| crate::host_capabilities().table_words)
+}
+
+/// `LARP_HEAP_HELPER_OWN`: keep helper lanes' own heap index when no live lane executes the block.
+pub fn heap_helper_own_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    env_bool_override(&ASKED, "LARP_HEAP_HELPER_OWN").unwrap_or_else(|| {
+        let caps = crate::host_capabilities();
+        caps.intel && caps.heap_first_lane
+    })
+}
+
+/// `LARP_FIRST_LANE_ONCE`: find the lowest live pixel lane once per block for uniform heap indices.
+pub fn first_lane_once_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    env_bool_override(&ASKED, "LARP_FIRST_LANE_ONCE").unwrap_or_else(|| {
+        let caps = crate::host_capabilities();
+        caps.intel && caps.heap_first_lane
+    })
+}
+
+/// `LARP_RCP_ONE_STEP`: Battlemage-only 1-step reciprocal (NEVER enabled by default on `0x56A0`).
+pub fn rcp_one_step() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    env_bool_override(&ASKED, "LARP_RCP_ONE_STEP")
+        .unwrap_or_else(|| crate::host_capabilities().rcp_one_step)
+}
+
+/// `LARP_NATIVE_MAX_MIN`: Battlemage-only hardware `FMax`/`FMin` without signed-zero fix-up
+/// (NEVER enabled by default on `0x56A0`).
+pub fn native_max_min() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    env_bool_override(&ASKED, "LARP_NATIVE_MAX_MIN")
+        .unwrap_or_else(|| crate::host_capabilities().native_max_min)
+}
+
+/// `LARP_GEOMETRY_FLOAT_CUTS`: Battlemage-only fast float cuts in `Vs`/`Ms` stages
+/// (NEVER enabled by default on `0x56A0`).
+pub fn geometry_float_cuts() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    env_bool_override(&ASKED, "LARP_GEOMETRY_FLOAT_CUTS")
+        .unwrap_or_else(|| crate::host_capabilities().geometry_float_cuts)
+}
+
+static HOST_NARROW_WAVES: std::sync::RwLock<Option<Vec<u64>>> = std::sync::RwLock::new(None);
+static NARROW_WAVES_LIST: std::sync::RwLock<Option<Vec<u64>>> = std::sync::RwLock::new(None);
+static HOST_ROWS16: std::sync::RwLock<Option<Vec<u64>>> = std::sync::RwLock::new(None);
+static ROWS16_LIST: std::sync::RwLock<Option<Vec<u64>>> = std::sync::RwLock::new(None);
+
+/// Configures Intel SIMD16 narrow-wave emission (`by_hash::NARROW_WAVES` minus `skipped`).
+pub fn set_host_narrow_waves(skipped: Option<Vec<u64>>) {
+    *HOST_NARROW_WAVES
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = skipped;
+}
+
+/// Overrides `by_hash::NARROW_WAVES` with `list` (`None` restores the built-in table) for testing/profiling.
+pub fn set_narrow_waves_list(list: Option<Vec<u64>>) {
+    *NARROW_WAVES_LIST
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = list;
+}
+
+/// True when `hash` is listed in `NARROW_WAVES` (or `set_narrow_waves_list`), the active host
+/// supports 16-lane waves (`WaveCapabilities::supports_wave16`), Intel narrow waves are enabled
+/// (`set_host_narrow_waves(Some(...))`), and `hash` is not in `LARP_INTEL_SKIP`.
+pub(crate) fn host_narrow_waves(hash: u64, builtin: &[u64]) -> bool {
+    if !crate::host_wave_capabilities().supports_wave16() {
+        return false;
+    }
+    let listed = match &*NARROW_WAVES_LIST
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        Some(list) => list.contains(&hash),
+        None => builtin.contains(&hash),
+    };
+    if !listed {
+        return false;
+    }
+    let guard = HOST_NARROW_WAVES
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match guard.as_ref() {
+        Some(skipped) => !skipped.contains(&hash),
+        None => false,
+    }
+}
+
+/// Configures Intel 2×SIMD16 row-exchange lowering (`by_hash::ROWS16` minus `skipped`).
+pub fn set_host_rows16(skipped: Option<Vec<u64>>) {
+    *HOST_ROWS16
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = skipped;
+}
+
+/// Overrides `by_hash::ROWS16` with `list` (`None` restores the built-in table) for testing/profiling.
+pub fn set_rows16_list(list: Option<Vec<u64>>) {
+    *ROWS16_LIST
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = list;
+}
+
+/// True when `hash` is listed in `ROWS16` (or `set_rows16_list`), the host supports 16-lane
+/// waves, Intel `ROWS16` is enabled (`set_host_rows16(Some(...))`), and `hash` is not skipped.
+pub(crate) fn host_rows16(hash: u64, builtin: &[u64]) -> bool {
+    if !crate::host_wave_capabilities().supports_wave16() {
+        return false;
+    }
+    let listed = match &*ROWS16_LIST
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        Some(list) => list.contains(&hash),
+        None => builtin.contains(&hash),
+    };
+    if !listed {
+        return false;
+    }
+    let guard = HOST_ROWS16
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match guard.as_ref() {
+        Some(skipped) => !skipped.contains(&hash),
+        None => false,
+    }
+}
+
+/// Deterministic serialization of active SIMD16 `NARROW_WAVES` / `ROWS16` configuration for
+/// shader-cache and warm-pipeline-manifest identity hashing (`None` when both are disabled).
+pub fn host_wave16_cache_bytes() -> Option<Vec<u8>> {
+    if !crate::host_wave_capabilities().supports_wave16() {
+        return None;
+    }
+    let narrow = HOST_NARROW_WAVES
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let narrow_list = NARROW_WAVES_LIST
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rows = HOST_ROWS16
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let list = ROWS16_LIST
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if narrow.is_none() && narrow_list.is_none() && rows.is_none() && list.is_none() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for opt in [&*narrow, &*narrow_list, &*rows, &*list] {
+        match opt {
+            Some(items) => {
+                out.push(1);
+                out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+                for &h in items {
+                    out.extend_from_slice(&h.to_le_bytes());
+                }
+            }
+            None => out.push(0),
+        }
+    }
+    Some(out)
+}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -270,7 +497,12 @@ pub fn shader_opt() -> u32 {
         let fast = std::env::var("LARP_AMD_FAST_FP").ok();
         ShaderPasses::new(mask.as_deref(), fast.as_deref())
     });
-    if !host_is_amd() {
+    if crate::host_capabilities().intel && (!rcp_one_step() || !native_max_min()) {
+        // Intel Alchemist (e.g. Arc A770 0x56A0): preserve structural passes and
+        // `native_f16_trunc`, but NEVER enable Battlemage-only fast max/min or
+        // 1-step reciprocal shortcuts unless explicitly overridden by LARP_SHADER_OPT.
+        passes.intel_strict
+    } else if !host_is_amd() {
         passes.other
     } else if RX_9000.load(std::sync::atomic::Ordering::Relaxed) {
         passes.rx_9000
@@ -283,16 +515,31 @@ struct ShaderPasses {
     other: u32,
     radeon: u32,
     rx_9000: u32,
+    intel_strict: u32,
 }
 
 impl ShaderPasses {
     fn new(mask: Option<&str>, fast: Option<&str>) -> Self {
         let other = shader_passes(mask, fast, false);
         let radeon = shader_passes(mask, fast, true);
+        let intel_strict = match mask
+            .map(str::trim)
+            .and_then(|v| match v.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => v.parse().ok(),
+            }) {
+            Some(_) => other,
+            None => other & !FAST_FP,
+        };
         // Both masks already honor an explicit LARP_SHADER_OPT. Only a
         // recognized AMD override should replace the family default.
         let rx_9000 = if lighting_override(fast).is_some() { radeon } else { other };
-        Self { other, radeon, rx_9000 }
+        Self {
+            other,
+            radeon,
+            rx_9000,
+            intel_strict,
+        }
     }
 }
 
@@ -1253,6 +1500,29 @@ fn choose_form(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<Form, ShaderError> {
+    // A console wave32 compute program listed in [`by_hash::ROWS16`] on an Intel SIMD16 host:
+    // run as two host waves of 16 lanes exchanging wave-wide values through LDS (`lower::with_rows`).
+    if by_hash::rows16() && native.stage == HwStage::Cs && !native.wave64 && by_hash::rule(c).is_none() {
+        let rows = |p: &ir::Program, st: &structure::Structured, io: &io::Io, res: &resource::Resources| {
+            lower::with_rows(|| emit_program(c, native, p, st, io, res))
+        };
+        let first = rows(p, st, io, res);
+        if matches!(&first, Ok((_, wave)) if *wave == Some(16)) {
+            return first.map(|(form, _)| form);
+        }
+        if matches!(&first, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what)) {
+            for form in [ir::without_early_outs(p), ir::without_skips(p, false), ir::without_skips(p, true)] {
+                let Some(p) = form else { continue };
+                let Ok(st) = structure::structure(&p) else { continue };
+                let Ok(io) = io::raise(&p, native) else { continue };
+                let Ok(res) = resource::track(&p, &native.layout, native.stage, Some(&st)) else { continue };
+                let again = rows(&p, &st, &io, &res);
+                if matches!(&again, Ok((_, wave)) if *wave == Some(16)) {
+                    return again.map(|(form, _)| form);
+                }
+            }
+        }
+    }
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.

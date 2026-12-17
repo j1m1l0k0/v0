@@ -169,6 +169,229 @@ static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 /// The library's file name.
 const LIBRARY: &str = "libxess.dll";
+/// Pinned SHA-256 of Intel XeSS SDK 3.0.2 `bin/libxess.dll` (`scripts/get-runtimes.ps1` & `larc-a770/larc/xess.py`).
+pub const PINNED_XESS_DLL_SHA256: &str =
+    "251659dd84a3e84de67c886a4186e01f3eca49b00641906fe38bb6b807e5d5b7";
+
+/// Reference `XMX_GPU_IDS` from `larc-a770/larc/xess.py` (Xe2/Xe3 SIMD16 Vulkan XMX layer allowlist).
+/// Device `0x56A0` (Intel Arc A770 — Alchemist / Xe-HPG) is intentionally NOT in this list;
+/// never fabricate allowlist membership for external XMX layers.
+pub const LARC_LINUX_XMX_GPU_IDS: &[u32] = &[
+    0xb080, 0xb081, 0xb082, 0xb083, 0xb084, 0xb085, 0xb086, 0xb087, 0xb08f, 0xb090, 0xb0a0,
+    0xb0b0, 0xfd80, 0xfd81, 0x6420, 0x64a0, 0x64b0, 0xe202, 0xe209, 0xe20b, 0xe20c, 0xe20d,
+    0xe210, 0xe211, 0xe212, 0xe215, 0xe216, 0xe220, 0xe221, 0xe222, 0xe223,
+];
+
+/// Verified XeSS execution backend selected for the active device and runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XessExecutionPath {
+    /// Hardware Intel XMX matrix acceleration verified by the active D3D12/XeSS runtime.
+    Xmx,
+    /// Shader Model 6.4+ DP4a fallback path when XMX is unsupported or unverified.
+    Dp4aFallback,
+}
+
+/// Evaluates whether XMX may be claimed or DP4a fallback must be used, without fabricating
+/// allowlist entries.
+///
+/// - Under `WineVkd3dD3d12`, `0x56A0` is absent from `LARC_LINUX_XMX_GPU_IDS` and uses `Dp4aFallback`
+///   unless an external implementation explicitly proves XMX support.
+/// - Under `NativeWindowsD3d12`, XMX is reported only when `identity.is_intel()` AND
+///   Intel's verified `libxess.dll` successfully initializes a context on the D3D12 device.
+pub fn evaluate_xmx_policy(
+    identity: larp_shader::GpuIdentity,
+    runtime: larp_shader::GraphicsRuntime,
+    external_xmx_verified: bool,
+    d3d12_context_initialized: bool,
+) -> Option<XessExecutionPath> {
+    if !d3d12_context_initialized {
+        return None;
+    }
+    match runtime {
+        larp_shader::GraphicsRuntime::NativeWindowsD3d12 => {
+            if identity.is_intel() && external_xmx_verified {
+                Some(XessExecutionPath::Xmx)
+            } else {
+                Some(XessExecutionPath::Dp4aFallback)
+            }
+        }
+        larp_shader::GraphicsRuntime::WineVkd3dD3d12 => {
+            if identity.is_intel()
+                && LARC_LINUX_XMX_GPU_IDS.contains(&identity.device_id)
+                && external_xmx_verified
+            {
+                Some(XessExecutionPath::Xmx)
+            } else {
+                Some(XessExecutionPath::Dp4aFallback)
+            }
+        }
+    }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 for external Intel SDK binary integrity verification.
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let process_block = |h: &mut [u32; 8], block: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *x = x.wrapping_add(y);
+        }
+    };
+
+    let full = data.len() / 64;
+    for i in 0..full {
+        let block: &[u8; 64] = data[i * 64..(i + 1) * 64].try_into().unwrap();
+        process_block(&mut h, block);
+    }
+    let rem = &data[full * 64..];
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total_len = if rem.len() < 56 { 64 } else { 128 };
+    let bits = (data.len() as u64).wrapping_mul(8);
+    tail[total_len - 8..total_len].copy_from_slice(&bits.to_be_bytes());
+    for chunk in tail[..total_len].chunks_exact(64) {
+        let block: &[u8; 64] = chunk.try_into().unwrap();
+        process_block(&mut h, block);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, v) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+pub(crate) fn hex_sha256(digest: &[u8; 32]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+/// Validates that `bytes` is a PE32+ x86_64 DLL and matches `pinned_sha256`
+/// (unless `allow_unpinned` is explicitly requested). Never silently accepts a
+/// corrupt, truncated, wrong-architecture, or unverified binary.
+pub(crate) fn verify_pe64_binary_bytes(
+    component: &'static str,
+    path: &str,
+    bytes: &[u8],
+    pinned_sha256: &str,
+    allow_unpinned: bool,
+) -> crate::GpuResult<String> {
+    if bytes.len() < 0x100 || &bytes[0..2] != b"MZ" {
+        return Err(crate::GpuError::ExternalBinaryIncompatibility {
+            component,
+            path: path.to_owned(),
+            reason: "not a valid PE executable (missing MZ header)".to_owned(),
+        });
+    }
+    let pe_off = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
+    let Some(pe) = bytes.get(pe_off..pe_off + 26) else {
+        return Err(crate::GpuError::ExternalBinaryIncompatibility {
+            component,
+            path: path.to_owned(),
+            reason: "truncated PE header".to_owned(),
+        });
+    };
+    let machine = u16::from_le_bytes([pe[4], pe[5]]);
+    let magic = u16::from_le_bytes([pe[24], pe[25]]);
+    if &pe[0..4] != b"PE\0\0" || machine != 0x8664 || magic != 0x020b {
+        return Err(crate::GpuError::ExternalBinaryIncompatibility {
+            component,
+            path: path.to_owned(),
+            reason: format!(
+                "incompatible PE architecture (expected x86_64 PE32+, got machine={machine:#06x} magic={magic:#06x})"
+            ),
+        });
+    }
+    let actual = hex_sha256(&sha256(bytes));
+    if !actual.eq_ignore_ascii_case(pinned_sha256) {
+        if !allow_unpinned {
+            return Err(crate::GpuError::ExternalBinaryIncompatibility {
+                component,
+                path: path.to_owned(),
+                reason: format!(
+                    "SHA-256 mismatch: expected pinned {pinned_sha256}, got {actual} \
+                     (reinstall Intel XeSS SDK 3.0.2 or set LARP_XESS_ALLOW_UNPINNED=1 to test another official SDK)"
+                ),
+            });
+        }
+        tracing::warn!(
+            component,
+            path,
+            expected = pinned_sha256,
+            actual = %actual,
+            "external Intel SDK binary differs from pinned XeSS SDK 3.0.2 digest (allowed via LARP_XESS_ALLOW_UNPINNED=1)"
+        );
+    }
+    Ok(actual)
+}
+
+pub(crate) fn verify_external_dll(
+    component: &'static str,
+    path: &str,
+    pinned_sha256: &str,
+) -> crate::GpuResult<String> {
+    let bytes = std::fs::read(path).map_err(|e| crate::GpuError::ExternalBinaryIncompatibility {
+        component,
+        path: path.to_owned(),
+        reason: format!("cannot read binary: {e}"),
+    })?;
+    let allow_unpinned = std::env::var("LARP_XESS_ALLOW_UNPINNED")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+    verify_pe64_binary_bytes(component, path, &bytes, pinned_sha256, allow_unpinned)
+}
 
 /// The library to load: in the folder `LARP_XESS_PATH` names; without it,
 /// the first of `xess\` beside `vodka.exe` and `vodka.exe`'s own folder that
@@ -229,12 +452,15 @@ fn load() -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     let host = crate::host::host().ok_or("no host D3D12 device")?;
     let path = library_path()?;
+    let digest = verify_external_dll("XeSS", &path, PINNED_XESS_DLL_SHA256)
+        .map_err(|e| e.to_string())?;
     let w = wide(&path);
-    // SAFETY: a terminated path.
+    // SAFETY: `w` is a NUL-terminated UTF-16 path to a SHA-256-verified PE32+ x86_64 DLL.
     let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
     if module.is_null() {
         return Err(format!("{LIBRARY} at {path} did not load"));
     }
+    tracing::info!(path, sha256 = %&digest[..16], "XeSS: verified external DLL integrity");
     let module = module as usize;
     let get_version = export(module, c"xessGetVersion")?;
     // SAFETY: the library's exports, of these signatures (`xess.h`,
@@ -682,5 +908,95 @@ mod tests {
         assert_eq!(init_flags(0x29, false), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
         assert_eq!(init_flags(0x29, true), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
         assert_eq!(init_flags(FFX_DEPTH_INVERTED, true), LDR_INPUT_COLOR | INVERTED_DEPTH | EXPOSURE_SCALE_TEXTURE);
+    }
+
+    #[test]
+    fn sha256_and_binary_verification_reject_corrupt_or_mismatched_dlls() {
+        // FIPS 180-4 test vectors ("", "abc", >56-byte two-block message):
+        assert_eq!(
+            hex_sha256(&sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex_sha256(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex_sha256(&sha256(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        // Non-PE bytes must fail clearly:
+        assert!(verify_pe64_binary_bytes("XeSS", "bad.dll", b"not a dll", PINNED_XESS_DLL_SHA256, false).is_err());
+
+        // Minimal synthetic PE32+ x86_64 header:
+        let mut fake_pe = vec![0u8; 512];
+        fake_pe[0..2].copy_from_slice(b"MZ");
+        fake_pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        fake_pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        fake_pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes()); // IMAGE_FILE_MACHINE_AMD64
+        fake_pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes()); // PE32+
+        let fake_hash = hex_sha256(&sha256(&fake_pe));
+
+        // Wrong SHA-256 must fail when unpinned is disallowed:
+        let err = verify_pe64_binary_bytes("XeSS", "fake.dll", &fake_pe, PINNED_XESS_DLL_SHA256, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"));
+
+        // Exact pinned SHA-256 succeeds:
+        assert_eq!(
+            verify_pe64_binary_bytes("XeSS", "ok.dll", &fake_pe, &fake_hash, false).unwrap(),
+            fake_hash
+        );
+    }
+
+    #[test]
+    fn xmx_policy_never_fabricates_a770_in_linux_allowlist_and_falls_back_to_dp4a() {
+        let a770 = larp_shader::GpuIdentity::new(
+            larp_shader::VENDOR_INTEL,
+            larp_shader::DEVICE_INTEL_ARC_A770,
+        );
+        // Original larc-a770 XMX_GPU_IDS does NOT include 0x56A0:
+        assert!(!LARC_LINUX_XMX_GPU_IDS.contains(&larp_shader::DEVICE_INTEL_ARC_A770));
+        assert_eq!(
+            evaluate_xmx_policy(
+                a770,
+                larp_shader::GraphicsRuntime::WineVkd3dD3d12,
+                true,
+                true,
+            ),
+            Some(XessExecutionPath::Dp4aFallback)
+        );
+        // On native Windows D3D12, DP4a fallback is used unless XMX is explicitly verified:
+        assert_eq!(
+            evaluate_xmx_policy(
+                a770,
+                larp_shader::GraphicsRuntime::NativeWindowsD3d12,
+                false,
+                true,
+            ),
+            Some(XessExecutionPath::Dp4aFallback)
+        );
+        assert_eq!(
+            evaluate_xmx_policy(
+                a770,
+                larp_shader::GraphicsRuntime::NativeWindowsD3d12,
+                true,
+                true,
+            ),
+            Some(XessExecutionPath::Xmx)
+        );
+        // Context failure returns None so the core renderer falls back to FSR / TAAU:
+        assert_eq!(
+            evaluate_xmx_policy(
+                a770,
+                larp_shader::GraphicsRuntime::NativeWindowsD3d12,
+                true,
+                false,
+            ),
+            None
+        );
     }
 }

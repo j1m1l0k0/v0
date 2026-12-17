@@ -295,6 +295,39 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
     Ok(parse(&after))
 }
 
+/// Settings only NVIDIA's stack reads (Reflex, Reflex 2 Frame Warp, DLSS Ray
+/// Reconstruction and DLSS 5 Neural Rendering).
+pub const NVIDIA_ONLY: &[&str] = &[
+    "reflex",
+    "frame_warp",
+    "ray_reconstruction",
+    "neural_rendering",
+    "neural_rendering_scale",
+];
+
+/// The changes to save on a host without NVIDIA: NVIDIA-only settings go back
+/// to their default and a saved DLSS upscaler or frame generator is cleared.
+/// Stored values this change does not name are cleared too, so a settings.ini
+/// copied from an RTX machine cannot activate DLSS on an Intel GPU.
+pub fn without_nvidia(data_dir: &Path, changes: &Values) -> Result<Values> {
+    let stored = load(data_dir)?;
+    let mut changes = changes.clone();
+    for &key in NVIDIA_ONLY {
+        if stored.contains_key(key) || changes.contains_key(key) {
+            changes.insert(key.into(), DEFAULT.into());
+        }
+    }
+    for key in ["upscaler", "frame_generator"] {
+        let dlss = |value: Option<&String>| value.is_some_and(|v| v.eq_ignore_ascii_case("dlss"));
+        let chosen = dlss(changes.get(key));
+        let stored_dlss = dlss(stored.get(key));
+        if chosen || (!changes.contains_key(key) && stored_dlss) {
+            changes.insert(key.into(), DEFAULT.into());
+        }
+    }
+    Ok(changes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,6 +483,30 @@ mod tests {
         let text = "taa = 1\ntaa = default\n";
         let cleaned = rewrite(text, &Values::new()).unwrap();
         assert!(parse(&cleaned).is_empty());
+    }
+
+    #[test]
+    fn without_nvidia_clears_stored_nvidia_choices_but_keeps_new_non_nvidia_ones() {
+        let temp = tempfile::tempdir().unwrap();
+        atomic_write(
+            &path(temp.path()),
+            b"[picture]\nupscaler = DLSS\nframe_generator = DLSS\nreflex = on\nneural_rendering = on\nframe_warp = on\n",
+        )
+        .unwrap();
+        let cleared = without_nvidia(temp.path(), &Values::new()).unwrap();
+        for key in ["upscaler", "frame_generator", "reflex", "neural_rendering", "frame_warp"] {
+            assert_eq!(cleared[key], DEFAULT, "{key}");
+        }
+        // A new Intel/AMD choice wins over the stored DLSS one.
+        let chosen = Values::from([("upscaler".into(), "xess".into())]);
+        let kept = without_nvidia(temp.path(), &chosen).unwrap();
+        assert_eq!(kept["upscaler"], "xess");
+        assert_eq!(kept["frame_generator"], DEFAULT);
+        // Asking for DLSS is still refused.
+        let dlss = Values::from([("frame_generator".into(), "dlss".into())]);
+        assert_eq!(without_nvidia(temp.path(), &dlss).unwrap()["frame_generator"], DEFAULT);
+        let saved = save(temp.path(), &cleared).unwrap();
+        assert!(!saved.contains_key("upscaler") && !saved.contains_key("reflex"));
     }
 
     #[test]

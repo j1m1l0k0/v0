@@ -1,5 +1,6 @@
 /target/
 /dist/
+/launcher_final/
 /Run-Bench.ps1
 node_modules/
 /apps/launcher/src-tauri/target/

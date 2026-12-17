@@ -88,6 +88,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::{Condvar, Mutex, OnceLock};
+#[cfg(test)]
 use std::time::Duration;
 
 /// The pager's page and a small page's slot.
@@ -109,7 +110,6 @@ const WARM_CAP_LOW: u64 = 128 << 20;
 const WARM_CAP_CRITICAL: u64 = 0;
 const HEADROOM_LOW: u64 = 6 << 30;
 const HEADROOM_CRITICAL: u64 = 3 << 30;
-const HEADROOM_REFRESH: Duration = Duration::from_millis(250);
 
 static ARENA_GEN: AtomicU64 = AtomicU64::new(0);
 static ARENA_LIFECYCLE: Mutex<()> = Mutex::new(());
@@ -119,8 +119,6 @@ static RETIRED_PAGES: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
 static ACTIVE_DECOMMITS: AtomicUsize = AtomicUsize::new(0);
 static DECOMMIT_WAIT: Mutex<()> = Mutex::new(());
 static DECOMMIT_CV: Condvar = Condvar::new();
-static WARM_CAP_CACHE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-static LAST_WARM_CAP: AtomicU64 = AtomicU64::new(WARM_CAP_NORMAL);
 const MAX_RECLAIM_RETRIES: usize = 2;
 
 #[cfg(test)]
@@ -135,6 +133,18 @@ fn warm_cap_for_headroom(headroom: Option<u64>) -> u64 {
     }
 }
 
+fn warm_cap_with_ram(
+    headroom: Option<u64>,
+    limit: u64,
+    low_ram: bool,
+    level: crate::ram_pressure::RamLevel,
+) -> u64 {
+    if low_ram || level.is_low() {
+        return 0;
+    }
+    warm_cap_for_headroom(headroom).min(level.scale_bytes(limit))
+}
+
 fn configured_warm_cap() -> u64 {
     static LIMIT: OnceLock<u64> = OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -144,8 +154,8 @@ fn configured_warm_cap() -> u64 {
     })
 }
 
-/// Sample before acquiring either pager lock. Contenders reuse the last
-/// sample instead of waiting on a system query.
+/// Sample before acquiring either pager lock. Contenders reuse the cached
+/// `ram_pressure` sample instead of waiting on a system query.
 fn cached_warm_cap() -> u64 {
     #[cfg(test)]
     {
@@ -154,19 +164,16 @@ fn cached_warm_cap() -> u64 {
             return warm_cap_for_headroom(Some(headroom));
         }
     }
-    if crate::heaps::low_ram() {
+    let level = crate::ram_pressure::level();
+    if crate::heaps::low_ram() || level.is_low() {
         return 0;
     }
-    let limit = configured_warm_cap();
-    if let Ok(mut checked) = WARM_CAP_CACHE.try_lock() {
-        let now = std::time::Instant::now();
-        if checked.is_none_or(|last| now.saturating_duration_since(last) >= HEADROOM_REFRESH) {
-            let cap = warm_cap_for_headroom(crate::host::available_commit_headroom());
-            LAST_WARM_CAP.store(cap, Relaxed);
-            *checked = Some(now);
-        }
-    }
-    LAST_WARM_CAP.load(Relaxed).min(limit)
+    warm_cap_with_ram(
+        crate::ram_pressure::effective_headroom(),
+        configured_warm_cap(),
+        false,
+        level,
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -836,18 +843,35 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Skip a busy pager on the host's low-RAM sweep and stage at most 16 calls.
+fn reclaim_batch_for(level: crate::ram_pressure::RamLevel) -> usize {
+    match level {
+        crate::ram_pressure::RamLevel::Critical => 256,
+        crate::ram_pressure::RamLevel::High => 64,
+        crate::ram_pressure::RamLevel::Moderate | crate::ram_pressure::RamLevel::Normal => 16,
+    }
+}
+
+/// Skip a busy pager on the host's low-RAM sweep and stage a pressure-scaled batch.
 pub(crate) fn reclaim_kept() {
+    #[cfg(test)]
+    let level = if TEST_HEADROOM.load(Relaxed) != u64::MAX {
+        crate::ram_pressure::RamLevel::Normal
+    } else {
+        crate::ram_pressure::level()
+    };
+    #[cfg(not(test))]
+    let level = crate::ram_pressure::level();
+    let batch = reclaim_batch_for(level);
     let pending = {
         let Ok(mut guard) = STATE.try_lock() else { return };
         let Some(st) = guard.as_mut() else { return };
-        st.settle_inherited(16);
-        for _ in st.pending_decommits.len()..16 {
+        st.settle_inherited(batch);
+        for _ in st.pending_decommits.len()..batch {
             if !st.warm.evict_oldest(&mut st.pending_decommits) {
                 break;
             }
         }
-        st.take_pending_up_to(16)
+        st.take_pending_up_to(batch)
     };
     finish_decommits(pending);
 }
@@ -1942,6 +1966,7 @@ fn elastic_arm(arena: u64) {
 /// bounds, the pool's use `used`, refusals for the budget this frame,
 /// `calm` frames without any, and the card's use against its target, of it
 /// `room` free in the texture heaps for the pool's next textures.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn elastic_next(
     budget: u64,
@@ -1954,10 +1979,44 @@ fn elastic_next(
     room: u64,
     target: u64,
 ) -> u64 {
-    if refused > 0 && card.saturating_sub(room) + ELASTIC_STEP <= target && budget < most {
+    elastic_next_with_ram(
+        budget,
+        base,
+        most,
+        used,
+        refused,
+        calm,
+        card,
+        room,
+        target,
+        crate::ram_pressure::RamLevel::Normal,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn elastic_next_with_ram(
+    budget: u64,
+    base: u64,
+    most: u64,
+    used: u64,
+    refused: u64,
+    calm: u64,
+    card: u64,
+    room: u64,
+    target: u64,
+    ram_level: crate::ram_pressure::RamLevel,
+) -> u64 {
+    if !ram_level.is_low()
+        && refused > 0
+        && card.saturating_sub(room) + ELASTIC_STEP <= target
+        && budget < most
+    {
         return (budget + ELASTIC_STEP).min(most);
     }
-    if budget > base && refused == 0 && (calm >= ELASTIC_CALM || card > target) {
+    if budget > base
+        && refused == 0
+        && (calm >= ELASTIC_CALM || card > target || ram_level.is_critical())
+    {
         // Never under the pool's use, rounded up to a step.
         let floor = base.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
         return budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget);
@@ -1980,7 +2039,14 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> O
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
     let most = ELASTIC_MOST.load(Relaxed);
-    let next = |used, budget| elastic_next(budget, base, most, used, refused, calm, card, room, target);
+    let ram_level = if crate::heaps::low_ram() {
+        crate::ram_pressure::level().max(crate::ram_pressure::RamLevel::High)
+    } else {
+        crate::ram_pressure::level()
+    };
+    let next = |used, budget| {
+        elastic_next_with_ram(budget, base, most, used, refused, calm, card, room, target, ram_level)
+    };
     let (used, budget) = title_use();
     if next(used, budget) == budget {
         return None;
@@ -2168,6 +2234,77 @@ mod tests {
         assert_eq!(elastic_next(raised, base, most, 1500 * MB, 0, 10, 4000 * MB, 0, target), raised);
         // At the lowered budget nothing goes lower.
         assert_eq!(elastic_next(base, base, most, 100 * MB, 0, ELASTIC_CALM, 6000 * MB, 0, target), base);
+    }
+
+    #[test]
+    fn elastic_budget_halts_growth_under_low_ram_and_steps_down_immediately_when_critical() {
+        use crate::ram_pressure::RamLevel;
+        const MB: u64 = 1 << 20;
+        let (base, most) = (2400 * MB, 3968 * MB);
+        let raised = 3000 * MB;
+        let target = 4899 * MB;
+
+        // Normal and Moderate still allow expansion while card has room.
+        for level in [RamLevel::Normal, RamLevel::Moderate] {
+            assert_eq!(
+                elastic_next_with_ram(base, base, most, base, 120, 0, 2700 * MB, 0, target, level),
+                base + ELASTIC_STEP,
+            );
+            // Not calm yet and card below target: budget holds.
+            assert_eq!(
+                elastic_next_with_ram(raised, base, most, 1500 * MB, 0, 5, 4000 * MB, 0, target, level),
+                raised,
+            );
+        }
+
+        // High and Critical (`is_low()`) block upward expansion even with refusals and card room.
+        for level in [RamLevel::High, RamLevel::Critical] {
+            assert_eq!(
+                elastic_next_with_ram(base, base, most, base, 500, 0, 2700 * MB, 200 * MB, target, level),
+                base,
+            );
+        }
+
+        // High holds an elevated budget until ELASTIC_CALM (unless card > target).
+        assert_eq!(
+            elastic_next_with_ram(raised, base, most, 1500 * MB, 0, 5, 4000 * MB, 0, target, RamLevel::High),
+            raised,
+        );
+        assert_eq!(
+            elastic_next_with_ram(
+                raised,
+                base,
+                most,
+                1500 * MB,
+                0,
+                ELASTIC_CALM,
+                4000 * MB,
+                0,
+                target,
+                RamLevel::High,
+            ),
+            raised - ELASTIC_STEP,
+        );
+
+        // Critical steps down immediately when `refused == 0`, without waiting ELASTIC_CALM frames,
+        // while still respecting `base` and rounded-up `used`.
+        assert_eq!(
+            elastic_next_with_ram(raised, base, most, 1500 * MB, 0, 1, 4000 * MB, 0, target, RamLevel::Critical),
+            raised - ELASTIC_STEP,
+        );
+        assert_eq!(
+            elastic_next_with_ram(raised, base, most, 2990 * MB, 0, 1, 4000 * MB, 0, target, RamLevel::Critical),
+            raised,
+        );
+        assert_eq!(
+            elastic_next_with_ram(base, base, most, 100 * MB, 0, 1, 4000 * MB, 0, target, RamLevel::Critical),
+            base,
+        );
+        // Active refusals hold the current budget rather than shrinking mid-burst.
+        assert_eq!(
+            elastic_next_with_ram(raised, base, most, 1500 * MB, 10, 0, 4000 * MB, 0, target, RamLevel::Critical),
+            raised,
+        );
     }
 
     #[test]
@@ -2564,6 +2701,25 @@ mod tests {
         assert_eq!(warm_cap_for_headroom(Some(HEADROOM_CRITICAL)), WARM_CAP_LOW);
         assert_eq!(warm_cap_for_headroom(Some(HEADROOM_CRITICAL - 1)), WARM_CAP_CRITICAL);
         assert_eq!(warm_cap_for_headroom(Some(0)), WARM_CAP_CRITICAL);
+    }
+
+    #[test]
+    fn warm_cap_and_reclaim_batch_follow_ram_pressure_tiers() {
+        use crate::ram_pressure::RamLevel;
+        assert_eq!(reclaim_batch_for(RamLevel::Normal), 16);
+        assert_eq!(reclaim_batch_for(RamLevel::Moderate), 16);
+        assert_eq!(reclaim_batch_for(RamLevel::High), 64);
+        assert_eq!(reclaim_batch_for(RamLevel::Critical), 256);
+
+        let limit = WARM_CAP_NORMAL;
+        assert_eq!(warm_cap_with_ram(Some(8 << 30), limit, false, RamLevel::Normal), WARM_CAP_NORMAL);
+        assert_eq!(warm_cap_with_ram(Some(8 << 30), limit, true, RamLevel::Normal), 0);
+        // Hysteretic Moderate caps warm retention at <= 256 MiB even if a sample exceeds 6 GiB.
+        assert_eq!(warm_cap_with_ram(Some(8 << 30), limit, false, RamLevel::Moderate), limit / 2);
+        assert_eq!(warm_cap_with_ram(Some(4 << 30), limit, false, RamLevel::Moderate), WARM_CAP_LOW);
+        // High and Critical drop the warm cap to 0.
+        assert_eq!(warm_cap_with_ram(Some(8 << 30), limit, false, RamLevel::High), 0);
+        assert_eq!(warm_cap_with_ram(Some(8 << 30), limit, false, RamLevel::Critical), 0);
     }
 
     #[test]

@@ -623,33 +623,6 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn available_physical_ram() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
-}
-
-/// The commit headroom on the host in bytes: the memory the system could
-/// still hand out before the commit limit — RAM plus the pagefile — is
-/// reached (`GlobalMemoryStatusEx`'s `ullAvailPageFile`). The other half
-/// of [`available_physical_ram`] for a caller that must not push a host
-/// into the pagefile: free physical RAM alone says nothing about the
-/// commit charge already standing against it.
-pub(crate) fn available_commit_headroom() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPageFile)
-}
-
 /// Optional card mirrors only. Adapted from dazacode's VODKA #919
 /// (LarpCity #1162, Kelvaroq 0091/0099). Opt in with a positive MiB
 /// count. A system-only mirror can itself need a CPU snapshot on writes.
@@ -665,7 +638,7 @@ static SHADOW_RAM_LOW: AtomicBool = AtomicBool::new(false);
 pub(crate) fn sample_shadow_ram(have_windows: bool) -> Option<u64> {
     static FLOOR: OnceLock<u64> = OnceLock::new();
     let floor = *FLOOR.get_or_init(|| host_ram_floor_mb(std::env::var("LARP_HOST_RAM_FLOOR_MB").ok().as_deref()));
-    update_shadow_ram(&SHADOW_RAM_LOW, floor, have_windows, available_physical_ram)
+    update_shadow_ram(&SHADOW_RAM_LOW, floor, have_windows, crate::ram_pressure::effective_headroom)
 }
 
 fn update_shadow_ram(
@@ -688,7 +661,7 @@ fn update_shadow_ram(
 }
 
 pub(crate) fn shadow_ram_ok() -> bool {
-    !SHADOW_RAM_LOW.load(Ordering::Relaxed)
+    !SHADOW_RAM_LOW.load(Ordering::Relaxed) && !crate::ram_pressure::is_low()
 }
 
 #[cfg(test)]
@@ -729,23 +702,19 @@ mod host_ram_tests {
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
-/// shadows), scaled down
-/// when free physical RAM is low. Never returns less than 2,000 ms.
+/// shadows), scaled down when free physical RAM or commit headroom is low.
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     const NORMAL_MS: u64 = 10_000;
     const MODERATE_MS: u64 = 5_000;
     const HIGH_MS: u64 = 2_000;
-    let Some(avail) = avail_phys else {
-        return NORMAL_MS;
+    let phys_ms = match avail_phys {
+        None => NORMAL_MS,
+        Some(avail) if avail < 2 * GIB => HIGH_MS,
+        Some(avail) if avail < 4 * GIB => MODERATE_MS,
+        Some(_) => NORMAL_MS,
     };
-    if avail < 2 * GIB {
-        HIGH_MS
-    } else if avail < 4 * GIB {
-        MODERATE_MS
-    } else {
-        NORMAL_MS
-    }
+    phys_ms.min(crate::ram_pressure::idle_timeout_ms())
 }
 
 /// How many references are held on a host object (its COM count): ours
@@ -781,6 +750,8 @@ fn sweep() {
     {
         return;
     }
+    let ram_level = crate::ram_pressure::tick();
+    crate::heaps::second();
     crate::pipeline::save_lists_soon();
     crate::drivercache::start();
     crate::shadow::let_go_idle();
@@ -788,6 +759,11 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    if ram_level.is_elevated() {
+        trim_pc_spares(ram_level);
+        crate::shadow::trim_snapshot_pool(ram_level);
+        crate::mips::trim_read_pool(ram_level);
+    }
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -2214,6 +2190,1138 @@ pub(crate) fn amd_test_device() -> windows::core::Result<ID3D12Device> {
     ))
 }
 
+/// Formats a packed 64-bit DXGI UMD driver version (`aa.bb.cc.dddd`) for diagnostics.
+fn format_driver_version(raw: Option<u64>) -> String {
+    match raw {
+        Some(v) => format!(
+            "{}.{}.{}.{}",
+            (v >> 48) & 0xffff,
+            (v >> 32) & 0xffff,
+            (v >> 16) & 0xffff,
+            v & 0xffff
+        ),
+        None => "unknown".to_owned(),
+    }
+}
+
+/// Enumerates and initializes a local Intel hardware D3D12 device (`VendorId == 0x8086`)
+/// through the existing `checked_device` runtime path for hardware validation tests.
+#[cfg(all(test, windows))]
+pub(crate) fn intel_test_device() -> windows::core::Result<(ID3D12Device, IDXGIAdapter1, DXGI_ADAPTER_DESC1)> {
+    // SAFETY:
+    // - Pointer validity & alignment: `CreateDXGIFactory2` and `CheckFeatureSupport` receive
+    //   stack-allocated, `#[repr(C)]` Windows SDK structs via `&raw mut` with exact `size_of_val`
+    //   lengths and natural alignment.
+    // - Initialization & aliasing: all output structs are value-initialized via `Default` before
+    //   passing exclusive mutable pointers to D3D12/DXGI; no aliasing references exist during calls.
+    // - Lifetime & ownership: COM smart pointers (`IDXGIFactory4`, `IDXGIAdapter1`, `ID3D12Device`)
+    //   own one `AddRef` count each and deterministically `Release` on drop.
+    // - Synchronization & destruction: DXGI factory enumeration and D3D12 feature queries are
+    //   free-threaded; no GPU work is in flight if an early error drops the device.
+    unsafe {
+        let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?;
+        for index in 0.. {
+            let adapter = match factory.EnumAdapters1(index) {
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                result => result?,
+            };
+            let desc = adapter.GetDesc1()?;
+            let identity = larp_shader::GpuIdentity::new(desc.VendorId, desc.DeviceId);
+            if !identity.is_intel()
+                || !hardware_adapter(&desc)
+                || desc.Flags & DXGI_ADAPTER_FLAG_REMOTE.0 as u32 != 0
+            {
+                continue;
+            }
+            let (device, _integrated) =
+                checked_device(&adapter, desc.VendorId, HostUse::ShaderPreparation)
+                    .map_err(|e| e.error)?;
+            assert_eq!(device.GetAdapterLuid(), desc.AdapterLuid);
+            return Ok((device, adapter, desc));
+        }
+    }
+    Err(windows::core::Error::new(
+        DXGI_ERROR_NOT_FOUND,
+        "no local Intel hardware adapter",
+    ))
+}
+
+#[cfg(all(test, windows))]
+mod a770_hardware_tests {
+    use super::*;
+    use larp_shader::native::{ComputeIo, StageIo};
+    use larp_shader::{
+        Container, DEVICE_INTEL_ARC_A770, FourCC, GpuCapabilities, GpuIdentity, GraphicsRuntime,
+        HostGpuProfile, HwStage, IntelGeneration, NativeProgram, ResourceType, RootParam, RootType,
+        UsedResource, VENDOR_INTEL, WaveCapabilities,
+    };
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+
+    fn psv_wave_bounds(dxil: &[u8]) -> (u32, u32) {
+        let c = Container::parse(dxil).expect("valid emitted DXIL container");
+        let psv = c.part(FourCC(*b"PSV0")).expect("PSV0 part present").data;
+        let min = u32::from_le_bytes(psv[20..24].try_into().unwrap());
+        let max = u32::from_le_bytes(psv[24..28].try_into().unwrap());
+        (min, max)
+    }
+
+    const EMPTY_CONTAINER: Container<'static> = Container {
+        digest: [0; 16],
+        version: (0, 0),
+        size: 0,
+        parts: Vec::new(),
+        raw: &[],
+    };
+
+    fn make_wave32_compute_program(
+        threads: [u32; 3],
+        with_tgid_x: bool,
+        body_and_store: &[u32],
+    ) -> NativeProgram {
+        // With `with_tgid_x`, `s0..s4` are user SGPRs and `s5` is `SV_GroupID.x`, so the table
+        // base uses `s[6:7]` (`s6 = s4`, `s7 = 0`). Otherwise `s[4:5]` (`s5 = 0`) is used directly.
+        let mut words = if with_tgid_x {
+            vec![
+                0xBE86_0304, // s_mov_b32 s6, s4
+                0xBE87_0380, // s_mov_b32 s7, 0
+                0xF408_0203, // s_load_dwordx4 s[8:11], s[6:7], 0
+                125 << 25,
+            ]
+        } else {
+            vec![
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+                125 << 25,
+            ]
+        };
+        for i in 0..4u32 {
+            words.push(0x7E00_0200 | ((i + 1) << 17) | i); // v_mov_b32 v(i+1), s(i)
+        }
+        words.extend_from_slice(body_and_store);
+        words.push(0xBF81_0000); // s_endpgm
+        let rsrc2 = (5 << 1) | if with_tgid_x { 1 << 7 } else { 0 };
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2, threads }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    fn emit_unpromoted(native: &NativeProgram) -> larp_shader::emit::HostShader {
+        let p = larp_shader::ir::build(&native.code, native.wave64, native.vgprs)
+            .expect("GFX10 IR decode");
+        let st = larp_shader::structure::structure(&p).expect("CFG structurisation");
+        let res = larp_shader::resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource tracking");
+        let io = larp_shader::io::raise(&p, native).expect("IO raising");
+        larp_shader::emit::with_promote_cbvs_disabled(|| {
+            larp_shader::emit::emit(&EMPTY_CONTAINER, native, &p, &st, &io, &res)
+                .expect("DXIL emission")
+        })
+    }
+
+    #[test]
+    fn a770_host_initialization_and_capability_profile() {
+        let Ok((device, adapter, desc)) = intel_test_device() else {
+            eprintln!("skipped: no local Intel hardware D3D12 adapter");
+            return;
+        };
+        let host = host().expect("production Host initialization on Intel Arc");
+        let name = String::from_utf16_lossy(&desc.Description);
+        let name = name.trim_end_matches('\0');
+        let raw_driver = unsafe {
+            // SAFETY: `adapter` is a live `IDXGIAdapter1` COM pointer; `&IDXGIDevice::IID` is a
+            // valid static `GUID` reference.
+            adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64)
+        };
+        let driver = format_driver_version(raw_driver);
+
+        let identity = GpuIdentity::new(desc.VendorId, desc.DeviceId);
+        assert_eq!(identity.vendor_id, VENDOR_INTEL);
+        assert_eq!(identity.device_id, DEVICE_INTEL_ARC_A770, "expected Intel Arc A770 (0x56A0)");
+        assert!(identity.is_intel());
+        assert!(identity.is_intel_alchemist());
+        assert!(!identity.is_intel_battlemage());
+        assert_eq!(identity.intel_generation(), Some(IntelGeneration::Alchemist));
+
+        // Query live D3D12 wave bounds directly from hardware and confirm `Host` installed them:
+        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        unsafe {
+            // SAFETY: `o1` is stack-allocated, `#[repr(C)]`, value-initialized, and passed with its
+            // exact byte size to a thread-safe `ID3D12Device::CheckFeatureSupport` query.
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS1,
+                    (&raw mut o1).cast(),
+                    size_of_val(&o1) as u32,
+                )
+                .expect("D3D12_OPTIONS1 query");
+        }
+        assert!(o1.WaveOps.as_bool(), "Arc A770 must support SM 6.0+ wave ops");
+        assert!(
+            o1.WaveLaneCountMin <= 16 && o1.WaveLaneCountMin >= 8,
+            "Arc A770 SIMD8/SIMD16 minimum wave lane count expected in 8..=16, got {}",
+            o1.WaveLaneCountMin
+        );
+        assert_eq!(o1.WaveLaneCountMax, 32, "Arc A770 SIMD32 maximum wave lane count");
+
+        let profile = larp_shader::host_profile().expect("Host installed HostGpuProfile");
+        assert_eq!(profile.identity, identity);
+        assert_eq!(profile.runtime, GraphicsRuntime::NativeWindowsD3d12);
+        assert!(profile.waves.supports_wave16());
+        assert_eq!(profile.waves.min_lanes, o1.WaveLaneCountMin);
+        assert_eq!(profile.waves.max_lanes, 32);
+        assert_eq!(profile.waves.selected_lanes, 32);
+
+        // General Intel optimizations must be active on Arc A770:
+        let caps = profile.capabilities;
+        assert!(caps.intel);
+        assert!(caps.heap_first_lane);
+        assert!(caps.table_words);
+        assert!(caps.masked_operands);
+        assert!(caps.point_loads);
+        assert!(caps.precise_fma);
+        assert!(caps.native_f16_trunc);
+        assert!(caps.offset_guard_base);
+
+        // Battlemage-only optimizations must NEVER be active on Alchemist 0x56A0:
+        assert!(!caps.rcp_one_step);
+        assert!(!caps.native_max_min);
+        assert!(!caps.geometry_float_cuts);
+        assert!(!caps.mesh_alloc);
+        assert!(!larp_shader::emit::rcp_one_step());
+        assert!(!larp_shader::emit::native_max_min());
+        assert!(!larp_shader::emit::geometry_float_cuts());
+        assert!(!larp_shader::emit::mesh_alloc_on());
+        assert_eq!(
+            larp_shader::emit::shader_opt() & 0x200,
+            0,
+            "Alchemist 0x56A0 must exclude FAST_FP (0x200) default geometry float cuts"
+        );
+
+        // Verify cache identity changes deterministically with capability bits:
+        let mut h_a770 = blake3::Hasher::new();
+        crate::shader_cache::hash_gpu_profile_settings(&mut h_a770);
+        let digest_a770 = h_a770.finalize();
+
+        let mut fake_caps = caps;
+        fake_caps.precise_fma = false;
+        let digest_changed = larp_shader::with_host_profile(
+            HostGpuProfile {
+                capabilities: fake_caps,
+                ..profile
+            },
+            || {
+                let mut h = blake3::Hasher::new();
+                crate::shader_cache::hash_gpu_profile_settings(&mut h);
+                h.finalize()
+            },
+        );
+        assert_ne!(digest_a770, digest_changed);
+
+        // Confirm live device remains healthy:
+        let removed = unsafe {
+            // SAFETY: `GetDeviceRemovedReason` is a read-only COM method with no pointer arguments.
+            host.device.GetDeviceRemovedReason()
+        };
+        assert!(removed.is_ok(), "device removed reason: {removed:?}");
+
+        eprintln!(
+            "[A770 HW] adapter=\"{name}\" id={:#06x}:{:#06x} arch={} driver={driver} vram_mib={} waves={}..={} (sel={})",
+            identity.vendor_id,
+            identity.device_id,
+            identity.architecture_name(),
+            desc.DedicatedVideoMemory >> 20,
+            profile.waves.min_lanes,
+            profile.waves.max_lanes,
+            profile.waves.selected_lanes,
+        );
+    }
+
+    #[test]
+    fn a770_vram_budget_and_sparse_tile_mapping_on_hardware() {
+        let Ok((device, adapter, _desc)) = intel_test_device() else {
+            eprintln!("skipped: no local Intel hardware D3D12 adapter");
+            return;
+        };
+        let _host = host().expect("production Host initialized for budget_snapshot");
+        let adapter3: IDXGIAdapter3 = adapter.cast().expect("IDXGIAdapter3");
+        let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let mut non_local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        unsafe {
+            // SAFETY: `local` and `non_local` are value-initialized stack structs passed by
+            // exclusive `&mut` reference to `IDXGIAdapter3::QueryVideoMemoryInfo`.
+            adapter3
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local)
+                .expect("LOCAL video memory query");
+            adapter3
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut non_local)
+                .expect("NON_LOCAL video memory query");
+        }
+        let snapshot = crate::cardmem::budget_snapshot().expect("live Arc A770 MemoryBudgetSnapshot");
+        assert!(
+            snapshot.physical_vram_bytes >= 15 * 1024 * 1024 * 1024,
+            "expected ~16 GiB dedicated VRAM on Arc A770, got {} B",
+            snapshot.physical_vram_bytes
+        );
+        assert!(snapshot.available_budget_bytes > 8 * 1024 * 1024 * 1024);
+        assert!(snapshot.target_budget_bytes <= snapshot.available_budget_bytes);
+
+        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        unsafe {
+            // SAFETY: `opts` is stack-allocated, value-initialized, and passed with exact size.
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS,
+                    (&raw mut opts).cast(),
+                    size_of_val(&opts) as u32,
+                )
+                .expect("D3D12_OPTIONS query");
+        }
+        assert!(
+            opts.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_1.0,
+            "Arc A770 must support D3D12 tiled/reserved resources (got {:?})",
+            opts.TiledResourcesTier
+        );
+
+        // Exercise real 64 KiB sparse tile reservation, physical heap commitment, GPU write/readback,
+        // and null tile unmapping on the physical Intel Arc A770:
+        const TILE_BYTES: u64 = 64 * 1024;
+        const VIRTUAL_TILES: u32 = 16; // 1 MiB virtual reservation
+        const PHYSICAL_TILES: u32 = 4; // 256 KiB physical heap backing
+
+        // SAFETY:
+        // - Pointer validity & alignment: all D3D12 descriptors, tile coordinates, and region sizes
+        //   are stack-allocated `#[repr(C)]` values passed with matching slice/count lengths.
+        // - Initialization & aliasing: `Map` outputs into a local `void*` copied into an unaliased
+        //   Rust buffer before `Unmap`; GPU writes and reads are serialized by explicit barrier and
+        //   `ID3D12Fence` completion wait.
+        // - Lifetime & ownership: COM objects (`queue`, `reserved`, `tile_heap`, `upload`, `readback`,
+        //   `alloc`, `list`, `fence`) and Win32 `event` outlive GPU execution; `CloseHandle(event)` is
+        //   executed only after `WaitForSingleObject` returns `WAIT_OBJECT_0`.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("direct command queue");
+            let fence: ID3D12Fence = device
+                .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                .expect("fence");
+            let event = CreateEventW(None, false, false, None).expect("Win32 fence event");
+
+            let reserved_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Alignment: TILE_BYTES,
+                Width: TILE_BYTES * u64::from(VIRTUAL_TILES),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+            };
+            let mut reserved: Option<ID3D12Resource> = None;
+            device
+                .CreateReservedResource(
+                    &reserved_desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut reserved,
+                )
+                .expect("CreateReservedResource 1 MiB");
+            let reserved = reserved.unwrap();
+
+            let heap_desc = D3D12_HEAP_DESC {
+                SizeInBytes: TILE_BYTES * u64::from(PHYSICAL_TILES),
+                Properties: D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                Alignment: TILE_BYTES,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            let mut tile_heap: Option<ID3D12Heap> = None;
+            device
+                .CreateHeap(&heap_desc, &mut tile_heap)
+                .expect("CreateHeap 256 KiB physical tiles");
+            let tile_heap = tile_heap.unwrap();
+
+            // Map virtual tiles [2..6) -> physical heap tiles [0..4):
+            let start_coord = D3D12_TILED_RESOURCE_COORDINATE {
+                X: 2,
+                Y: 0,
+                Z: 0,
+                Subresource: 0,
+            };
+            let region_size = D3D12_TILE_REGION_SIZE {
+                NumTiles: PHYSICAL_TILES,
+                UseBox: false.into(),
+                Width: 0,
+                Height: 0,
+                Depth: 0,
+            };
+            let range_flag = D3D12_TILE_RANGE_FLAG_NONE;
+            let heap_start = 0u32;
+            let range_count = PHYSICAL_TILES;
+            queue.UpdateTileMappings(
+                &reserved,
+                1,
+                Some(&start_coord),
+                Some(&region_size),
+                &tile_heap,
+                1,
+                Some(&range_flag),
+                Some(&heap_start),
+                Some(&range_count),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+            queue.Signal(&fence, 1).expect("signal tile map");
+            fence.SetEventOnCompletion(1, event).expect("wait tile map");
+            assert_eq!(WaitForSingleObject(event, 5_000), WAIT_OBJECT_0);
+
+            // Upload 64 bytes into virtual tile 2 (byte offset 2 * 64 KiB) and copy back to verify:
+            let make_committed = |heap_type: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| {
+                let mut res: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: heap_type,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: 256,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut res,
+                    )
+                    .expect("CreateCommittedResource");
+                res.unwrap()
+            };
+            let upload = make_committed(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let readback = make_committed(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+
+            let mut mapped = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut mapped)).expect("Map upload");
+            let pattern: [u32; 16] = std::array::from_fn(|i| 0x56A0_0000u32 | (i as u32));
+            std::ptr::copy_nonoverlapping(pattern.as_ptr(), mapped.cast::<u32>(), pattern.len());
+            upload.Unmap(0, None);
+
+            let alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("command allocator");
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .expect("command list");
+            list.CopyBufferRegion(&reserved, 2 * TILE_BYTES, &upload, 0, 64);
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(reserved.clone())),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    }),
+                },
+            };
+            list.ResourceBarrier(&[barrier]);
+            list.CopyBufferRegion(&readback, 0, &reserved, 2 * TILE_BYTES, 64);
+            list.Close().expect("close copy list");
+            let cmd_list: ID3D12CommandList = list.cast().expect("ID3D12CommandList");
+            queue.ExecuteCommandLists(&[Some(cmd_list)]);
+            queue.Signal(&fence, 2).expect("signal sparse copy");
+            fence.SetEventOnCompletion(2, event).expect("wait sparse copy");
+            assert_eq!(WaitForSingleObject(event, 5_000), WAIT_OBJECT_0);
+
+            let mut rb_ptr = std::ptr::null_mut();
+            let rb_range = D3D12_RANGE { Begin: 0, End: 64 };
+            readback
+                .Map(0, Some(&rb_range), Some(&mut rb_ptr))
+                .expect("Map readback");
+            let mut got = [0u32; 16];
+            std::ptr::copy_nonoverlapping(rb_ptr.cast::<u32>(), got.as_mut_ptr(), got.len());
+            let empty_range = D3D12_RANGE { Begin: 0, End: 0 };
+            readback.Unmap(0, Some(&empty_range));
+            assert_eq!(got, pattern, "sparse tile round-trip mismatch on Arc A770");
+
+            // Unmap tiles back to NULL before releasing `tile_heap`:
+            let null_flag = D3D12_TILE_RANGE_FLAG_NULL;
+            queue.UpdateTileMappings(
+                &reserved,
+                1,
+                Some(&start_coord),
+                Some(&region_size),
+                None,
+                1,
+                Some(&null_flag),
+                None,
+                Some(&range_count),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+            queue.Signal(&fence, 3).expect("signal tile unmap");
+            fence.SetEventOnCompletion(3, event).expect("wait tile unmap");
+            assert_eq!(WaitForSingleObject(event, 5_000), WAIT_OBJECT_0);
+            let _ = CloseHandle(event);
+            assert!(device.GetDeviceRemovedReason().is_ok());
+        }
+
+        eprintln!(
+            "[A770 MEM] physical_mib={} budget_mib={} system_used_mib={} target_mib={} reserve_mib={} non_local_budget_mib={} tiled_tier={:?}",
+            snapshot.physical_vram_bytes >> 20,
+            snapshot.available_budget_bytes >> 20,
+            snapshot.system_used_bytes >> 20,
+            snapshot.target_budget_bytes >> 20,
+            snapshot.reserve_bytes >> 20,
+            non_local.Budget >> 20,
+            opts.TiledResourcesTier,
+        );
+    }
+
+    #[test]
+    fn a770_end_to_end_gfx10_translation_rows16_execution_and_benchmark() {
+        let Ok((device, _adapter, desc)) = intel_test_device() else {
+            eprintln!("skipped: no local Intel hardware D3D12 adapter");
+            return;
+        };
+        let identity = GpuIdentity::new(desc.VendorId, desc.DeviceId);
+        let a770_profile = HostGpuProfile {
+            identity,
+            runtime: GraphicsRuntime::NativeWindowsD3d12,
+            waves: WaveCapabilities::configure(16, 32, None),
+            capabilities: GpuCapabilities::select(identity, GraphicsRuntime::NativeWindowsD3d12),
+        };
+        let baseline_profile = HostGpuProfile {
+            identity,
+            runtime: GraphicsRuntime::NativeWindowsD3d12,
+            waves: WaveCapabilities::configure(32, 32, None),
+            capabilities: GpuCapabilities::default(),
+        };
+
+        // -----------------------------------------------------------------------------------------
+        // Part 1: Real hardware execution of `ROWS16` (2x SIMD16 waves per 32-lane console wave32)
+        // vs. standard Wave32 on a cross-lane `v_mbcnt_lo_u32_b32` shader!
+        //
+        // Body:
+        //   v_mbcnt_lo_u32_b32 v5, -1, 0     ; v5 = console lane index 0..31 across full 32-lane wave
+        //   v_lshlrev_b32 v6, 2, v5          ; v6 = byte offset (lane * 4)
+        //   v_lshlrev_b32 v7, 8, v5          ; v7 = lane << 8
+        //   v_add_nc_u32 v7, v5, v7          ; v7 = (lane << 8) + lane = lane * 257
+        //   v_xor_b32 v0, s0, v7             ; v0 = s0 ^ (lane * 257)
+        //   buffer_store_dword v0, v6, s[8:11], 0 offen
+        // -----------------------------------------------------------------------------------------
+        let rows16_body = [
+            0xD765_0005,
+            0x0201_00C1, // v_mbcnt_lo_u32_b32 v5, -1, 0
+            0x340C_0A82, // v_lshlrev_b32 v6, 2, v5
+            0x340E_0A88, // v_lshlrev_b32 v7, 8, v5
+            0x4A0E_0F05, // v_add_nc_u32 v7, v5, v7 (src0 = v5 = 261 = 0x105, vsrc1 = v7 = 7<<9 = 0xE00 -> 0x0F05)
+            0x3A00_0E00, // v_xor_b32 v0, s0, v7 (src0 = s0 = 0, vsrc1 = v7 = 0xE00)
+            (0x38 << 26) | (0x1C << 18) | (1 << 12),
+            (0x80 << 24) | (2 << 16) | 6, // buffer_store_dword v0, v6, s[8:11], 0 offen
+        ];
+        let rows16_native = make_wave32_compute_program([32, 1, 1], false, &rows16_body);
+
+        // Emit standard Wave32 form:
+        larp_shader::emit::set_rows16_list(None);
+        larp_shader::emit::set_host_rows16(None);
+        let cs_wave32 = larp_shader::with_host_profile(baseline_profile, || {
+            emit_unpromoted(&rows16_native)
+        });
+        assert_eq!(psv_wave_bounds(&cs_wave32.dxil), (32, 32));
+
+        // Emit Intel `ROWS16` 2xSIMD16 form (`EMPTY_CONTAINER` hash is BLAKE3([])):
+        let empty_hash = u64::from_be_bytes(
+            blake3::hash(EMPTY_CONTAINER.raw).as_bytes()[..8]
+                .try_into()
+                .unwrap(),
+        );
+        larp_shader::emit::set_rows16_list(Some(vec![empty_hash]));
+        larp_shader::emit::set_host_rows16(Some(Vec::new()));
+        let cs_rows16 = larp_shader::with_host_profile(a770_profile, || {
+            emit_unpromoted(&rows16_native)
+        });
+        larp_shader::emit::set_rows16_list(None);
+        larp_shader::emit::set_host_rows16(None);
+        assert_eq!(
+            psv_wave_bounds(&cs_rows16.dxil),
+            (16, 16),
+            "ROWS16 must lower Wave32 cross-lane shader to PSV0 WaveSize(16)"
+        );
+
+        // -----------------------------------------------------------------------------------------
+        // Part 2: Benchmark compute kernel exercising Alchemist `precise_fma`, `native_f16_trunc`
+        // (`v_cvt_pkrtz_f16_f32`), and `NARROW_WAVES` (`WaveSize(16)` on an `[8, 8, 1]` group)!
+        //
+        // Uses `with_tgid_x = true` (`s5 = SV_GroupID.x`, `v0 = SV_GroupThreadID.x`, `[64, 1, 1]`):
+        //   global_id = (s5 << 6) + v0
+        //   32 unrolled `v_fma_f32` + `v_cvt_pkrtz_f16_f32` + `v_xor_b32` steps
+        //   stores `uav[global_id % 4096]`
+        // -----------------------------------------------------------------------------------------
+        let mut bench_body = vec![
+            0x8E0C_0605, // s_lshl_b32 s12, s5, 6 (SOP2 s_lshl_b32 opcode 0x1c -> 0x8000_0000 | (0x1c<<23) = 0x8E00_0000 | (12<<16) | ((128+6)<<8) | 5 = 0x8E0C_8605! Wait: use VOP2!)
+        ];
+        bench_body.clear();
+        // Pure VOP2/VOP3 so every operand encoding is crystal-clear:
+        //   v_mov_b32 v5, s5                 ; v5 = GroupID.x
+        //   v_lshlrev_b32 v5, 6, v5          ; v5 = GroupID.x * 64
+        //   v_add_nc_u32 v5, v0, v5          ; v5 = global_thread_id
+        //   v_and_b32 v6, 4095, v5           ; mask index to 0..4095 (literal constant 0xFFF)
+        //   v_lshlrev_b32 v6, 2, v6          ; byte offset = (global_id & 4095) * 4
+        //   v_mov_b32 v7, s1                 ; f32 seed a (e.g. 1.25f32)
+        //   16x unrolled:
+        //     v_fma_f32 v7, v7, 1.0, 0.5     ; precise FMA step
+        //   v_cvt_pkrtz_f16_f32 v8, v7, s2   ; nearest-even f16 pack (`native_f16_trunc` on Intel!)
+        //   v_xor_b32 v8, s0, v8             ; mix integer tag
+        //   buffer_store_dword v8, v6, s[8:11], 0 offen
+        bench_body.extend([
+            0x7E0A_0205, // v_mov_b32 v5, s5
+            0x340A_0A86, // v_lshlrev_b32 v5, 6, v5
+            0x4A0A_0B00, // v_add_nc_u32 v5, v0, v5 (src0 = v0 = 0x100, vsrc1 = v5 = 0xA00 -> 0x0B00)
+            0x360C_0AFF,
+            0x0000_0FFF, // v_and_b32 v6, 0xFFF, v5 (VOP2 opcode 0x1b -> 0x3600_0000 | (6<<17) | (5<<9) | 0xFF)
+            0x340C_0C82, // v_lshlrev_b32 v6, 2, v6
+            0x7E0E_0201, // v_mov_b32 v7, s1
+        ]);
+        for _ in 0..16 {
+            // v_fma_f32 v7, v7, 1.0, 0.5:
+            // VOP3 opcode 0x14b -> word0 = 0xD54B_0007
+            // src0 = v7 (256+7 = 263 = 0x107), src1 = 1.0f32 (242 = 0xF2), src2 = 0.5f32 (240 = 0xF0)
+            bench_body.push(0xD54B_0007);
+            bench_body.push(0x107 | (0xF2 << 9) | (0xF0 << 18));
+        }
+        bench_body.extend([
+            // v_cvt_pkrtz_f16_f32 v8, s2, v7 (low 16b = f16(s2), high 16b = f16(v7))
+            (0x2f << 25) | (8 << 17) | (7 << 9) | 2,
+            // v_xor_b32 v8, s0, v8
+            (0x1d << 25) | (8 << 17) | (8 << 9),
+            // buffer_store_dword v8, v6, s[8:11], 0 offen
+            (0x38 << 26) | (0x1C << 18) | (1 << 12),
+            (0x80 << 24) | (2 << 16) | (8 << 8) | 6,
+        ]);
+        let bench_native = make_wave32_compute_program([64, 1, 1], true, &bench_body);
+
+        let t0_base = std::time::Instant::now();
+        let cs_bench_baseline = larp_shader::with_host_profile(baseline_profile, || {
+            emit_unpromoted(&bench_native)
+        });
+        let translate_base_us = t0_base.elapsed().as_micros();
+
+        // Enable `NARROW_WAVES` for `empty_hash` so we also measure Intel's SIMD16 (`WaveSize(16)`)
+        // + `native_f16_trunc` + `precise_fma` + `heap_first_lane`!
+        larp_shader::emit::set_narrow_waves_list(Some(vec![empty_hash]));
+        larp_shader::emit::set_host_narrow_waves(Some(Vec::new()));
+        let t0_intel = std::time::Instant::now();
+        let cs_bench_intel = larp_shader::with_host_profile(a770_profile, || {
+            emit_unpromoted(&bench_native)
+        });
+        let translate_intel_us = t0_intel.elapsed().as_micros();
+        larp_shader::emit::set_narrow_waves_list(None);
+        larp_shader::emit::set_host_narrow_waves(None);
+
+        assert_eq!(psv_wave_bounds(&cs_bench_intel.dxil), (16, 16));
+        assert_ne!(
+            cs_bench_intel.dxil, cs_bench_baseline.dxil,
+            "Intel SIMD16 + precise_fma + native_f16_trunc lowering must emit distinct DXIL"
+        );
+
+        // -----------------------------------------------------------------------------------------
+        // Part 3: Compile all 4 PSOs on the physical Intel Arc A770, execute, verify exact readback
+        // outputs, and record hardware timestamp counter benchmarks!
+        // -----------------------------------------------------------------------------------------
+        // SAFETY:
+        // - `Host::with_creator` wraps our live `device` with `larp_shader::emit::host::create_pipeline`,
+        //   which synchronously invokes `ID3D12Device::CreateComputePipelineState` on valid borrowed
+        //   descriptors before returning.
+        // - All D3D12 buffers, descriptor heaps, query heaps, command lists, and fences remain alive
+        //   across GPU execution and are synchronized via `ID3D12Fence::SetEventOnCompletion` +
+        //   `WaitForSingleObject(..., 10_000) == WAIT_OBJECT_0` prior to CPU readback or drop.
+        unsafe {
+            let shader_host = larp_shader::emit::host::Host::with_creator(
+                device.clone(),
+                larp_shader::emit::host::create_pipeline,
+            );
+            let pso_t0 = std::time::Instant::now();
+            let (root_w32, pso_w32) = shader_host
+                .compute_pipeline(&cs_wave32)
+                .expect("Arc A770 CreateComputePipelineState (Wave32)");
+            let (root_r16, pso_r16) = shader_host
+                .compute_pipeline(&cs_rows16)
+                .expect("Arc A770 CreateComputePipelineState (ROWS16 SIMD16)");
+            let pso_base_t0 = std::time::Instant::now();
+            let (root_b_base, pso_b_base) = shader_host
+                .compute_pipeline(&cs_bench_baseline)
+                .expect("Arc A770 CreateComputePipelineState (bench baseline)");
+            let pso_base_us = pso_base_t0.elapsed().as_micros();
+            let pso_intel_t0 = std::time::Instant::now();
+            let (root_b_intel, pso_b_intel) = shader_host
+                .compute_pipeline(&cs_bench_intel)
+                .expect("Arc A770 CreateComputePipelineState (bench Intel SIMD16)");
+            let pso_intel_us = pso_intel_t0.elapsed().as_micros();
+            let total_pso_ms = pso_t0.elapsed().as_secs_f64() * 1000.0;
+
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("command queue");
+            let ts_freq = queue.GetTimestampFrequency().expect("GetTimestampFrequency");
+            let alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("allocator");
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .expect("command list");
+            list.Close().expect("initial close");
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            let event = CreateEventW(None, false, false, None).expect("event");
+            let mut fence_val = 0u64;
+
+            let make_buf = |heap_type: D3D12_HEAP_TYPE,
+                            size: u64,
+                            flags: D3D12_RESOURCE_FLAGS,
+                            state: D3D12_RESOURCE_STATES| {
+                let mut res: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: heap_type,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: size,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: flags,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut res,
+                    )
+                    .expect("CreateCommittedResource");
+                res.unwrap()
+            };
+
+            const OUT_ELEMENTS: usize = 4096;
+            const OUT_BYTES: u64 = (OUT_ELEMENTS * 4) as u64;
+            const HEAP_UAV_SLOT: u32 = 3; // Non-zero slot proves real `SLOT_TABLES` (`t252`) lookup!
+
+            let out_buf = make_buf(
+                D3D12_HEAP_TYPE_DEFAULT,
+                OUT_BYTES,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+            );
+            let tables_upload = make_buf(
+                D3D12_HEAP_TYPE_UPLOAD,
+                256,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            let zero_buf = make_buf(
+                D3D12_HEAP_TYPE_UPLOAD,
+                4096,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            let readback_buf = make_buf(
+                D3D12_HEAP_TYPE_READBACK,
+                OUT_BYTES,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            let ts_readback = make_buf(
+                D3D12_HEAP_TYPE_READBACK,
+                64,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+
+            // Populate `SLOT_TABLES` word 0 with `HEAP_UAV_SLOT` (3), and zero `zero_buf`:
+            let mut ptr = std::ptr::null_mut();
+            tables_upload.Map(0, None, Some(&mut ptr)).expect("Map tables");
+            std::ptr::write_bytes(ptr.cast::<u8>(), 0, 256);
+            std::ptr::write(ptr.cast::<u32>(), HEAP_UAV_SLOT);
+            tables_upload.Unmap(0, None);
+
+            zero_buf.Map(0, None, Some(&mut ptr)).expect("Map zero");
+            std::ptr::write_bytes(ptr.cast::<u8>(), 0, 4096);
+            zero_buf.Unmap(0, None);
+
+            // Build shader-visible CBV/SRV/UAV descriptor heap:
+            //   slot 1 -> `SLOT_TABLES` raw SRV (`t252, space1`)
+            //   slot 3 (`HEAP_UAV_SLOT`) -> `out_buf` raw UAV (`ResourceDescriptorHeap[3]`)
+            let desc_heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 8,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .expect("CreateDescriptorHeap");
+            let inc = device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                as usize;
+            let cpu_base = desc_heap.GetCPUDescriptorHandleForHeapStart();
+            let gpu_base = desc_heap.GetGPUDescriptorHandleForHeapStart();
+
+            let srv_tables_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: cpu_base.ptr + inc,
+            };
+            let srv_tables_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: gpu_base.ptr + (inc as u64),
+            };
+            device.CreateShaderResourceView(
+                &tables_upload,
+                Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: 0,
+                            NumElements: 64,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                }),
+                srv_tables_cpu,
+            );
+
+            let uav_out_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: cpu_base.ptr + (HEAP_UAV_SLOT as usize) * inc,
+            };
+            let uav_out_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: gpu_base.ptr + u64::from(HEAP_UAV_SLOT) * (inc as u64),
+            };
+            device.CreateUnorderedAccessView(
+                &out_buf,
+                None,
+                Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: 0,
+                            NumElements: OUT_ELEMENTS as u32,
+                            StructureByteStride: 0,
+                            CounterOffsetInBytes: 0,
+                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        },
+                    },
+                }),
+                uav_out_cpu,
+            );
+
+            let mut ts_heap: Option<ID3D12QueryHeap> = None;
+            device
+                .CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                        Count: 4,
+                        NodeMask: 0,
+                    },
+                    &mut ts_heap,
+                )
+                .expect("CreateQueryHeap TIMESTAMP");
+            let ts_heap = ts_heap.unwrap();
+
+            let bind_shader = |list: &ID3D12GraphicsCommandList,
+                               cs: &larp_shader::emit::HostShader,
+                               root: &ID3D12RootSignature,
+                               pso: &ID3D12PipelineState,
+                               s_regs: [u32; 4]| {
+                list.SetDescriptorHeaps(&[Some(desc_heap.clone())]);
+                list.SetComputeRootSignature(root);
+                list.SetPipelineState(pso);
+                let user_dwords = cs.user_data_dwords().max(1) as usize;
+                let mut root_consts = vec![0u32; user_dwords];
+                for u in &cs.user_data {
+                    let val = match u.root {
+                        RootType::Constants if (u.dword as usize) < s_regs.len() => {
+                            s_regs[u.dword as usize]
+                        }
+                        RootType::Table => 0, // byte offset 0 in `SLOT_TABLES`
+                        _ => 0,
+                    };
+                    root_consts[u.index as usize] = val;
+                }
+                list.SetComputeRoot32BitConstants(
+                    0,
+                    root_consts.len() as u32,
+                    root_consts.as_ptr().cast(),
+                    0,
+                );
+                let mut views: Vec<(u8, u8)> = cs
+                    .root_cbvs
+                    .iter()
+                    .map(|&r| (r, 0))
+                    .chain(cs.root_srvs.iter().map(|&r| (r, 1)))
+                    .chain(cs.root_uavs.iter().map(|&r| (r, 2)))
+                    .collect();
+                views.sort_unstable();
+                views.dedup();
+                for (idx, &(slot, kind)) in views.iter().enumerate() {
+                    let param = (1 + idx) as u32;
+                    if kind == 1 && slot == larp_shader::emit::SLOT_TABLES {
+                        list.SetComputeRootDescriptorTable(param, srv_tables_gpu);
+                    } else if kind == 2 && slot < 64 {
+                        list.SetComputeRootDescriptorTable(param, uav_out_gpu);
+                    } else if kind == 1 {
+                        list.SetComputeRootShaderResourceView(
+                            param,
+                            zero_buf.GetGPUVirtualAddress(),
+                        );
+                    } else if kind == 0 {
+                        list.SetComputeRootConstantBufferView(
+                            param,
+                            zero_buf.GetGPUVirtualAddress(),
+                        );
+                    }
+                }
+            };
+
+            let mut run_and_readback = |cs: &larp_shader::emit::HostShader,
+                                        root: &ID3D12RootSignature,
+                                        pso: &ID3D12PipelineState,
+                                        s_regs: [u32; 4],
+                                        groups_x: u32,
+                                        dispatches: u32,
+                                        read_count: usize|
+             -> (Vec<u32>, f64) {
+                alloc.Reset().expect("alloc reset");
+                list.Reset(&alloc, None).expect("list reset");
+                // Clear `out_buf` via `zero_buf` first so stale values from prior runs can never pass!
+                for chunk in 0..(OUT_BYTES / 4096) {
+                    list.CopyBufferRegion(&out_buf, chunk * 4096, &zero_buf, 0, 4096);
+                }
+                let to_uav = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(out_buf.clone())),
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                            StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        }),
+                    },
+                };
+                list.ResourceBarrier(&[to_uav]);
+
+                bind_shader(&list, cs, root, pso, s_regs);
+                list.EndQuery(&ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                for _ in 0..dispatches {
+                    list.Dispatch(groups_x, 1, 1);
+                }
+                let uav_barrier = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(out_buf.clone())),
+                        }),
+                    },
+                };
+                list.ResourceBarrier(&[uav_barrier]);
+                list.EndQuery(&ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                list.ResolveQueryData(&ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &ts_readback, 0);
+
+                let to_copy = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(out_buf.clone())),
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        }),
+                    },
+                };
+                list.ResourceBarrier(&[to_copy]);
+                list.CopyBufferRegion(&readback_buf, 0, &out_buf, 0, (read_count * 4) as u64);
+                let back_to_common = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(out_buf.clone())),
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            StateAfter: D3D12_RESOURCE_STATE_COMMON,
+                        }),
+                    },
+                };
+                list.ResourceBarrier(&[back_to_common]);
+                list.Close().expect("list close");
+
+                let cmd: ID3D12CommandList = list.cast().expect("ID3D12CommandList");
+                queue.ExecuteCommandLists(&[Some(cmd)]);
+                fence_val += 1;
+                queue.Signal(&fence, fence_val).expect("fence signal");
+                fence
+                    .SetEventOnCompletion(fence_val, event)
+                    .expect("SetEventOnCompletion");
+                assert_eq!(WaitForSingleObject(event, 10_000), WAIT_OBJECT_0);
+
+                let mut rb = std::ptr::null_mut();
+                let range = D3D12_RANGE {
+                    Begin: 0,
+                    End: read_count * 4,
+                };
+                readback_buf
+                    .Map(0, Some(&range), Some(&mut rb))
+                    .expect("Map readback");
+                let mut words = vec![0u32; read_count];
+                std::ptr::copy_nonoverlapping(rb.cast::<u32>(), words.as_mut_ptr(), read_count);
+                readback_buf.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+
+                let mut ts_ptr = std::ptr::null_mut();
+                ts_readback
+                    .Map(0, Some(&D3D12_RANGE { Begin: 0, End: 16 }), Some(&mut ts_ptr))
+                    .expect("Map ts");
+                let t_start = std::ptr::read(ts_ptr.cast::<u64>());
+                let t_end = std::ptr::read(ts_ptr.cast::<u64>().add(1));
+                ts_readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+                let gpu_us = ((t_end.saturating_sub(t_start)) as f64 * 1_000_000.0) / (ts_freq as f64);
+                (words, gpu_us)
+            };
+
+            // 1) Execute `Wave32` vs `ROWS16` (`WaveSize(16)`, 2xSIMD16) and verify all 32 console lanes!
+            let seed = 0xA770_56A0u32;
+            let (out_w32, us_w32) =
+                run_and_readback(&cs_wave32, &root_w32, &pso_w32, [seed, 0, 0, 0], 1, 1, 32);
+            let (out_r16, us_r16) =
+                run_and_readback(&cs_rows16, &root_r16, &pso_r16, [seed, 0, 0, 0], 1, 1, 32);
+            let expected_32: Vec<u32> = (0..32u32).map(|lane| seed ^ (lane * 257)).collect();
+            assert_eq!(out_w32, expected_32, "Wave32 cross-lane mbcnt output mismatch on Arc A770");
+            assert_eq!(
+                out_r16, expected_32,
+                "ROWS16 (2xSIMD16 WaveSize(16)) cross-lane mbcnt output mismatch on Arc A770"
+            );
+
+            // 2) Warmup + Benchmark `cs_bench_baseline` (Wave32, software IEEE f16) vs
+            //    `cs_bench_intel` (Intel Arc A770 SIMD16 `WaveSize(16)` + `native_f16_trunc` + `precise_fma`)!
+            let bench_consts = [
+                0x56A0_8086u32,
+                1.25f32.to_bits(),
+                (-2.75f32).to_bits(),
+                0,
+            ];
+            // Warmup both PSOs on GPU:
+            let _ = run_and_readback(&cs_bench_baseline, &root_b_base, &pso_b_base, bench_consts, 64, 4, 64);
+            let _ = run_and_readback(&cs_bench_intel, &root_b_intel, &pso_b_intel, bench_consts, 64, 4, 64);
+
+            // Timed batch: 256 dispatches x 512 groups x 64 threads = 8,388,608 thread invocations!
+            let (vals_base, gpu_base_us) = run_and_readback(
+                &cs_bench_baseline,
+                &root_b_base,
+                &pso_b_base,
+                bench_consts,
+                512,
+                256,
+                OUT_ELEMENTS,
+            );
+            let (vals_intel, gpu_intel_us) = run_and_readback(
+                &cs_bench_intel,
+                &root_b_intel,
+                &pso_b_intel,
+                bench_consts,
+                512,
+                256,
+                OUT_ELEMENTS,
+            );
+
+            // Verify analytical output: src0 = s2 = -2.75f32 (f16 0xC180 in low 16 bits),
+            // vsrc1 = v7 = 1.25 + 16 * 0.5 = 9.25f32 (f16 0x48A0 in high 16 bits)
+            // -> packed `(0x48A0 << 16) | 0xC180 = 0x48A0_C180`, XOR `0x56A0_8086` = `0x1E00_4106`!
+            let expected_word = 0x48A0_C180u32 ^ 0x56A0_8086u32;
+            assert!(
+                vals_base.iter().all(|&w| w == expected_word),
+                "baseline FMA+f16 output mismatch: got {:#010x}, expected {:#010x}",
+                vals_base[0],
+                expected_word
+            );
+            assert_eq!(
+                vals_intel, vals_base,
+                "Intel SIMD16 + native_f16_trunc + precise_fma output must match IEEE reference bit-for-bit across all 4096 threads"
+            );
+
+            let _ = CloseHandle(event);
+            assert!(device.GetDeviceRemovedReason().is_ok());
+
+            eprintln!(
+                "[A770 BENCH] ts_freq={}Hz total_4pso_ms={:.2} | ROWS16_32lane: wave32_us={:.2} rows16_us={:.2} | \
+                 FMA+F16_8.39M_threads: base_dxil={}B intel_dxil={}B base_trans_us={} intel_trans_us={} \
+                 base_pso_us={} intel_pso_us={} base_gpu_us={:.1} intel_gpu_us={:.1}",
+                ts_freq,
+                total_pso_ms,
+                us_w32,
+                us_r16,
+                cs_bench_baseline.dxil.len(),
+                cs_bench_intel.dxil.len(),
+                translate_base_us,
+                translate_intel_us,
+                pso_base_us,
+                pso_intel_us,
+                gpu_base_us,
+                gpu_intel_us,
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires a D3D12 device with WriteBufferImmediate"]
 fn indirect_budget_only_maps_counters_for_diagnostics() {
@@ -2326,12 +3434,54 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         }
         let (device, selected, desc) = select_device(usage)?;
         let adapter = selected.cast::<IDXGIAdapter3>().ok();
-        let nvidia = desc.VendorId == 0x10de;
-        let amd = desc.VendorId == 0x1002;
+        let identity = larp_shader::GpuIdentity::new(desc.VendorId, desc.DeviceId);
+        let runtime = if on_wine() {
+            larp_shader::GraphicsRuntime::WineVkd3dD3d12
+        } else {
+            larp_shader::GraphicsRuntime::NativeWindowsD3d12
+        };
+        let capabilities = larp_shader::GpuCapabilities::select(identity, runtime);
+        let nvidia = identity.is_nvidia();
+        let amd = identity.is_amd();
         let rdna2 = amd && larp_shader::emit::rdna2_device(desc.DeviceId);
-        // Set these before any worker, heap probe, or translation cache key
-        // is made (vodka-rdna 830c64b, 48f5910). The console DXGI shim
-        // always reports AMD and is not the host's adapter.
+
+        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        let requested_wave = std::env::var("LARP_HOST_WAVE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok());
+        let wave_caps = if device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut o1).cast(),
+                size_of_val(&o1) as u32,
+            )
+            .is_ok()
+        {
+            tracing::info!(
+                min = o1.WaveLaneCountMin,
+                max = o1.WaveLaneCountMax,
+                "host device: wave lanes"
+            );
+            larp_shader::WaveCapabilities::configure(
+                o1.WaveLaneCountMin,
+                o1.WaveLaneCountMax,
+                requested_wave,
+            )
+        } else {
+            larp_shader::WaveCapabilities::default()
+        };
+
+        // Install centralized GPU profile before any worker, heap probe, or
+        // translation cache key is made (vodka-rdna 830c64b, 48f5910).
+        larp_shader::set_host_profile(larp_shader::HostGpuProfile {
+            identity,
+            runtime,
+            waves: wave_caps,
+            capabilities,
+        });
+        if wave_caps.max_lanes != 0 {
+            larp_shader::emit::set_host_max_wave(wave_caps.max_lanes);
+        }
         larp_shader::emit::set_host_nvidia(nvidia);
         larp_shader::emit::set_host_amd(amd);
         larp_shader::emit::set_host_rdna2(rdna2);
@@ -2341,39 +3491,92 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         }
         let description = String::from_utf16_lossy(&desc.Description);
         let name = description.trim_end_matches('\0');
-        let shadow_od = crate::shader_replace::needs_shadow_od(desc.VendorId, on_wine(), name, || {
-            selected.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64)
-        });
+        let raw_driver = selected
+            .CheckInterfaceSupport(&IDXGIDevice::IID)
+            .ok()
+            .map(|v| v as u64);
+        let driver_version = format_driver_version(raw_driver);
+        let shadow_od =
+            crate::shader_replace::needs_shadow_od(desc.VendorId, on_wine(), name, || raw_driver);
+        let initial_budget_mib = adapter
+            .as_ref()
+            .and_then(|a| {
+                let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+                    .ok()
+                    .map(|()| info.Budget >> 20)
+            })
+            .unwrap_or(0);
         tracing::info!(
             name,
-            vendor = format_args!("{:#06x}", desc.VendorId),
-            device = format_args!("{:#06x}", desc.DeviceId),
+            vendor = format_args!("{:#06x}", identity.vendor_id),
+            device = format_args!("{:#06x}", identity.device_id),
+            architecture = identity.architecture_name(),
+            driver = %driver_version,
+            graphics_runtime = runtime.as_str(),
+            api_version = "D3D12 FL 12.0 / SM 6.6+",
             vram_mib = desc.DedicatedVideoMemory >> 20,
+            budget_mib = initial_budget_mib,
+            wave_min = wave_caps.min_lanes,
+            wave_max = wave_caps.max_lanes,
+            wave_selected = wave_caps.selected_lanes,
+            enabled_optimizations = ?capabilities.enabled_names(),
+            disabled_optimizations = ?capabilities.disabled_names(),
+            shader_opt = format_args!("{:#x}", larp_shader::emit::shader_opt()),
             rdna2,
             "host device: selected hardware adapter"
         );
+        if capabilities.intel {
+            let shaders_env = std::env::var("LARP_INTEL_SHADERS").ok();
+            let waves_env = std::env::var("LARP_INTEL_WAVES").ok();
+            let skip_env = std::env::var("LARP_INTEL_SKIP").unwrap_or_default();
+            let narrow = if wave_caps.supports_wave16() {
+                crate::shader_replace::intel_translation_skips(
+                    shaders_env.as_deref(),
+                    &skip_env,
+                )
+            } else {
+                None
+            };
+            let rows = if wave_caps.supports_wave16() {
+                crate::shader_replace::intel_rows(
+                    waves_env.as_deref(),
+                    shaders_env.as_deref(),
+                    &skip_env,
+                )
+            } else {
+                None
+            };
+            larp_shader::emit::set_host_narrow_waves(narrow.clone());
+            larp_shader::emit::set_host_rows16(rows.clone());
+            tracing::info!(
+                alchemist = identity.is_intel_alchemist(),
+                battlemage = identity.is_intel_battlemage(),
+                supports_wave16 = wave_caps.supports_wave16(),
+                narrow_waves = narrow.is_some(),
+                rows16 = rows.is_some(),
+                heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
+                heap_helper_own = larp_shader::emit::heap_helper_own_enabled(),
+                first_lane_once = larp_shader::emit::first_lane_once_enabled(),
+                table_words = larp_shader::emit::table_words_enabled(),
+                masked_operands = larp_shader::emit::masked_operands_enabled(),
+                point_loads = larp_shader::emit::point_loads_enabled(),
+                precise_fma = larp_shader::emit::precise_fma_enabled(),
+                native_f16_trunc = larp_shader::emit::native_f16_trunc_enabled(),
+                offset_guard_base = larp_shader::emit::offset_guard_base_enabled(),
+                rcp_one_step = larp_shader::emit::rcp_one_step(),
+                native_max_min = larp_shader::emit::native_max_min(),
+                geometry_float_cuts = larp_shader::emit::geometry_float_cuts(),
+                mesh_alloc = larp_shader::emit::mesh_alloc_on(),
+                "host device: Intel Arc capability and wave lowering profile active"
+            );
+        }
         if nvidia {
             if usage.needs_streamline(crate::xefg::on()) {
                 crate::streamline::init(&device);
             }
             #[cfg(feature = "aftermath")]
             crate::aftermath::initialize(&device);
-        }
-        // The runtime's background work (the driver compiling shaders again
-        // on the "D3D Background Thread"s, for minutes after pipelines were
-        // made or loaded) is left as it is: while those threads ran, the
-        // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
-        // moment they stopped (one run), but whether
-        // the card is slower with the shaders it then keeps is not known.
-        // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
-        // cross-lane code stays in 32-lane halves translated for waves of 32
-        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-        if device
-            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
-            .is_ok()
-        {
-            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
-            larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -3710,9 +4913,16 @@ impl<T> Spare<T> {
 
     /// Admit chunks in return order. Leave the rest in the caller's vector
     /// so their resources can be freed after unlocking the pool.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn give(&mut self, chunks: &mut Vec<(T, u64)>) {
+        self.give_capped(chunks, SPARE_MOST);
+    }
+
+    fn give_capped(&mut self, chunks: &mut Vec<(T, u64)>, max_bytes: u64) {
         let kept = chunks.extract_if(.., |&mut (_, size)| {
-            if !matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK) || size > SPARE_MOST - self.bytes {
+            if !matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK)
+                || size > max_bytes.saturating_sub(self.bytes)
+            {
                 return false;
             }
             self.bytes += size;
@@ -3725,6 +4935,36 @@ impl<T> Spare<T> {
                 self.full.push(chunk);
             }
         }
+    }
+
+    /// Evicts oldest spare chunks until `self.bytes <= max_bytes`, returning
+    /// evicted `(chunk, size)` pairs for unlocked disposal.
+    fn trim_to(&mut self, max_bytes: u64) -> Vec<(T, u64)> {
+        if self.bytes <= max_bytes {
+            return Vec::new();
+        }
+        let mut removed = Vec::new();
+        let excess = self.bytes - max_bytes;
+        let drop_full = excess.div_ceil(SCRATCH_CHUNK).min(self.full.len() as u64) as usize;
+        if drop_full > 0 {
+            removed.reserve(drop_full);
+            for chunk in self.full.drain(..drop_full) {
+                self.bytes -= SCRATCH_CHUNK;
+                removed.push((chunk, SCRATCH_CHUNK));
+            }
+        }
+        if self.bytes > max_bytes {
+            let excess = self.bytes - max_bytes;
+            let drop_first = excess.div_ceil(SCRATCH_FIRST).min(self.first.len() as u64) as usize;
+            if drop_first > 0 {
+                removed.reserve(drop_first);
+                for chunk in self.first.drain(..drop_first) {
+                    self.bytes -= SCRATCH_FIRST;
+                    removed.push((chunk, SCRATCH_FIRST));
+                }
+            }
+        }
+        removed
     }
 }
 
@@ -3765,15 +5005,26 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 /// without the pool.
 fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     if !chunks.is_empty() {
-        give_chunks_to(chunks, &SPARE, &ALIVE);
+        let cap = crate::ram_pressure::level().scale_bytes(SPARE_MOST);
+        give_chunks_to_capped(chunks, &SPARE, &ALIVE, cap);
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn give_chunks_to<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8]) {
+    give_chunks_to_capped(chunks, pool, alive, SPARE_MOST);
+}
+
+fn give_chunks_to_capped<T>(
+    chunks: &mut Vec<(T, u64)>,
+    pool: &Mutex<Spare<T>>,
+    alive: &[AtomicU64; 8],
+    max_bytes: u64,
+) {
     {
         let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
         let (count, bytes) = (chunks.len(), spare.bytes);
-        spare.give(chunks);
+        spare.give_capped(chunks, max_bytes);
         if chunks.len() != count {
             alive[3].fetch_add((count - chunks.len()) as u64, Ordering::Relaxed);
             alive[4].fetch_add(spare.bytes - bytes, Ordering::Relaxed);
@@ -3792,6 +5043,34 @@ fn give_chunks_to<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: 
     } else {
         chunks.clear();
     }
+}
+
+fn trim_spares_in<T>(pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8], max_bytes: u64) -> usize {
+    let removed = {
+        let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
+        spare.trim_to(max_bytes)
+    };
+    if removed.is_empty() {
+        return 0;
+    }
+    let count = removed.len() as u64;
+    let bytes: u64 = removed.iter().map(|&(_, size)| size).sum();
+    alive[3].fetch_sub(count, Ordering::Relaxed);
+    alive[4].fetch_sub(bytes, Ordering::Relaxed);
+    alive[1].fetch_sub(count, Ordering::Relaxed);
+    alive[2].fetch_sub(bytes, Ordering::Relaxed);
+    drop(removed);
+    count as usize
+}
+
+/// Trims idle command-list scratch spares ([`SPARE`]) down to a pressure-scaled
+/// byte ceiling, dropping evicted buffers outside the pool lock.
+fn trim_pc_spares(level: crate::ram_pressure::RamLevel) {
+    if !level.is_elevated() {
+        return;
+    }
+    let cap = level.scale_bytes(SPARE_MOST);
+    let _ = trim_spares_in(&SPARE, &ALIVE, cap);
 }
 
 #[cfg(test)]
@@ -3916,6 +5195,51 @@ mod scratch_pool_tests {
         assert_eq!(Arc::weak_count(&pool), full as usize);
         for (i, expected) in [(1, full), (2, SPARE_MOST), (3, full), (4, SPARE_MOST)] {
             assert_eq!(alive[i].load(Ordering::Relaxed), expected);
+        }
+    }
+
+    #[test]
+    fn pressure_trim_scales_cap_updates_accounting_and_drops_outside_lock() {
+        use crate::ram_pressure::RamLevel;
+        use std::sync::{Arc, Weak};
+
+        struct Probe(u64, Weak<Mutex<Spare<Probe>>>);
+
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if let Some(pool) = self.1.upgrade() {
+                    assert!(pool.try_lock().is_ok());
+                }
+            }
+        }
+
+        let pool = Arc::new(Mutex::new(Spare::new()));
+        let alive = [const { AtomicU64::new(0) }; 8];
+        let full = SPARE_MOST / SCRATCH_CHUNK;
+        let mut chunks: Vec<_> =
+            (0..full).map(|id| (Probe(id, Arc::downgrade(&pool)), SCRATCH_CHUNK)).collect();
+        alive[1].store(full, Ordering::Relaxed);
+        alive[2].store(SPARE_MOST, Ordering::Relaxed);
+        give_chunks_to(&mut chunks, &pool, &alive);
+
+        let moderate_cap = RamLevel::Moderate.scale_bytes(SPARE_MOST);
+        let evicted = trim_spares_in(&pool, &alive, moderate_cap);
+        assert_eq!(evicted as u64, full / 2);
+        for (i, expected) in [(1, full / 2), (2, moderate_cap), (3, full / 2), (4, moderate_cap)] {
+            assert_eq!(alive[i].load(Ordering::Relaxed), expected);
+        }
+
+        let high_cap = RamLevel::High.scale_bytes(SPARE_MOST);
+        let evicted = trim_spares_in(&pool, &alive, high_cap);
+        assert_eq!(evicted as u64, full / 4);
+        // Most recently returned chunks remain at the top of the stack.
+        assert_eq!(pool.lock().unwrap().full.last().unwrap().0, full - 1);
+
+        let critical_cap = RamLevel::Critical.scale_bytes(SPARE_MOST);
+        let evicted = trim_spares_in(&pool, &alive, critical_cap);
+        assert_eq!(evicted as u64, full / 4);
+        for i in 1..=4 {
+            assert_eq!(alive[i].load(Ordering::Relaxed), 0);
         }
     }
 }
@@ -15871,6 +17195,7 @@ impl Meter {
         crate::nullviews::line(frames);
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
         crate::hostmem::second();
+        crate::ram_pressure::tick();
         crate::heaps::second();
         crate::heapfeed::line(frames);
         crate::shadow::object_direct_line(frames);

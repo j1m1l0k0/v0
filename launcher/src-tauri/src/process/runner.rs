@@ -127,6 +127,14 @@ impl Runner {
         self.check_cancelled()?;
         if kind == Kind::Play {
             let changes = ctx.settings_changes(&config, changes);
+            // An Intel GPU has no NVIDIA stack: never write a saved DLSS
+            // upscaler, frame generator, Reflex or Neural Rendering setting it
+            // would try (and fail) to load.
+            let changes = if crate::hardware::intel() {
+                settings::without_nvidia(&config.paths.data_dir, &changes)?
+            } else {
+                changes
+            };
             settings::save(&config.paths.data_dir, &changes)?;
         }
         let logs = base.join("logs");

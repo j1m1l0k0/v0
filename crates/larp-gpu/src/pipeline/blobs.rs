@@ -919,11 +919,19 @@ fn room_patience() -> Duration {
     if WAITS_FOR_ROOM.get() { ROOM_PATIENCE } else { Duration::ZERO }
 }
 
-/// What the writers' queue may hold: an eighth of the commit headroom
-/// (`crate::host::available_commit_headroom`), between [`QUEUE_FLOOR`] and
-/// [`QUEUE_CAP`]; the cap if the headroom is not known.
+/// What the writers' queue may hold: an eighth of the effective host RAM and
+/// commit headroom (`crate::ram_pressure::effective_headroom`), between
+/// [`QUEUE_FLOOR`] and [`QUEUE_CAP`]; the cap if the headroom is not known.
 fn queue_cap(headroom: Option<u64>) -> u64 {
     headroom.map_or(QUEUE_CAP, |h| (h / 8).clamp(QUEUE_FLOOR, QUEUE_CAP))
+}
+
+fn queue_cap_for_pressure(headroom: Option<u64>, critical: bool) -> u64 {
+    if critical {
+        QUEUE_FLOOR
+    } else {
+        queue_cap(headroom)
+    }
 }
 
 /// Set by [`save_soon`]: the next writer to take a job appends the list of
@@ -994,7 +1002,9 @@ fn ensure_parent_dir(parent: &Path) -> std::io::Result<()> {
 /// [`ROOM_PATIENCE`], none for a title thread) is not kept.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     let len = blob.len() as u64;
-    let cap = queue_cap(crate::host::available_commit_headroom());
+    let critical = crate::ram_pressure::is_critical();
+    let headroom = (!critical).then(crate::ram_pressure::effective_headroom).flatten();
+    let cap = queue_cap_for_pressure(headroom, critical);
     let patience = room_patience();
     let began = Instant::now();
     let room = QUEUED_BYTES.acquire(len, cap, patience);
@@ -1565,6 +1575,9 @@ mod tests {
             assert!(cap >= last && (QUEUE_FLOOR..=QUEUE_CAP).contains(&cap));
             last = cap;
         }
+        assert_eq!(queue_cap_for_pressure(None, true), QUEUE_FLOOR);
+        assert_eq!(queue_cap_for_pressure(Some(64 * GIB), true), QUEUE_FLOOR);
+        assert_eq!(queue_cap_for_pressure(Some(2 * GIB), false), 2 * GIB / 8);
     }
 
     #[test]

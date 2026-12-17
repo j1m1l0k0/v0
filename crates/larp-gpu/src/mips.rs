@@ -484,6 +484,10 @@ fn class_of(len: usize) -> Option<(usize, usize)> {
     (class < POOL_CLASSES).then_some((class, cap))
 }
 
+const fn class_cap(class: usize) -> usize {
+    1usize << (POOL_MIN_SHIFT + class as u32)
+}
+
 /// Blocks given back, by class (their addresses), and their bytes.
 struct Pool {
     free: [Vec<usize>; POOL_CLASSES],
@@ -503,9 +507,9 @@ impl Pool {
     }
 
     /// Keeps the block at `at` of `class` for a later buffer; false (the
-    /// caller frees it) when the pool holds [`POOL_BYTES`] already.
-    fn give(&mut self, class: usize, cap: usize, at: usize) -> bool {
-        if self.bytes + cap > POOL_BYTES {
+    /// caller frees it) when the pool would exceed `limit`.
+    fn give_with_cap(&mut self, class: usize, cap: usize, at: usize, limit: usize) -> bool {
+        if self.bytes.saturating_add(cap) > limit {
             return false;
         }
         let Some(free) = self.free.get_mut(class) else { return false };
@@ -513,9 +517,51 @@ impl Pool {
         self.bytes += cap;
         true
     }
+
+    #[cfg(test)]
+    fn give(&mut self, class: usize, cap: usize, at: usize) -> bool {
+        self.give_with_cap(class, cap, at, POOL_BYTES)
+    }
+
+    /// Pops free blocks (largest classes first) until `self.bytes <= limit`,
+    /// returning `(at, cap)` pairs for the caller to free outside the lock.
+    fn trim_to(&mut self, limit: usize) -> Vec<(usize, usize)> {
+        if self.bytes <= limit {
+            return Vec::new();
+        }
+        let mut evicted = Vec::new();
+        for class in (0..POOL_CLASSES).rev() {
+            let cap = class_cap(class);
+            while self.bytes > limit {
+                let Some(at) = self.free[class].pop() else { break };
+                self.bytes = self.bytes.saturating_sub(cap);
+                evicted.push((at, cap));
+            }
+            if self.bytes <= limit {
+                break;
+            }
+        }
+        evicted
+    }
 }
 
 static POOL: Mutex<Pool> = Mutex::new(Pool::new());
+
+/// Trims pooled mip read buffers down to the pressure-scaled capacity,
+/// deallocating evicted blocks outside [`POOL`]'s lock.
+pub(crate) fn trim_read_pool(level: crate::ram_pressure::RamLevel) {
+    let limit = level.scale_usize(POOL_BYTES);
+    let evicted = {
+        let Ok(mut pool) = POOL.try_lock() else { return };
+        pool.trim_to(limit)
+    };
+    for (at, cap) in evicted {
+        let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
+        // SAFETY: every block in `POOL` was allocated in `Memory::for_read` with
+        // `(cap, MEMORY_ALIGN)` and handed exclusively to `POOL` when dropped.
+        unsafe { std::alloc::dealloc(at as *mut u8, layout) };
+    }
+}
 /// Buffers given a block from the pool, and given one of their own
 /// (diagnostics).
 static POOL_HITS: AtomicU64 = AtomicU64::new(0);
@@ -589,10 +635,15 @@ impl Memory {
 impl Drop for Memory {
     fn drop(&mut self) {
         // No request holds the bytes any more (this was the last reference):
-        // a pooled block goes back for a later buffer.
+        // a pooled block goes back for a later buffer, up to the pressure-scaled cap.
+        let pool_cap = crate::ram_pressure::level().scale_usize(POOL_BYTES);
         if self.pooled
+            && pool_cap >= self.cap
             && let Some((class, cap)) = class_of(self.len)
-            && POOL.lock().unwrap_or_else(|e| e.into_inner()).give(class, cap, self.at as usize)
+            && POOL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .give_with_cap(class, cap, self.at as usize, pool_cap)
         {
             return;
         }
@@ -3183,12 +3234,20 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
 const STAGED_MAX: u64 = 256 << 20;
 static STAGED: AtomicUsize = AtomicUsize::new(0);
 
+fn staged_cap_for(effective_free: Option<u64>, level: crate::ram_pressure::RamLevel) -> usize {
+    if level.is_critical() {
+        return 0;
+    }
+    let max = level.scale_bytes(STAGED_MAX);
+    effective_free.map_or(0, |free| (free / 8).min(max) as usize)
+}
+
 fn staged_cap() -> usize {
-    crate::host::available_physical_ram()
-        .into_iter()
-        .chain(crate::host::available_commit_headroom())
-        .min()
-        .map_or(0, |free| (free / 8).min(STAGED_MAX) as usize)
+    let level = crate::ram_pressure::level();
+    if level.is_critical() {
+        return 0;
+    }
+    staged_cap_for(crate::ram_pressure::effective_headroom(), level)
 }
 
 struct Snapshot(Vec<u8>);
@@ -4434,5 +4493,51 @@ mod read_pool_tests {
         // SAFETY: as above.
         unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
         assert!(next.cap >= next.len);
+    }
+
+    #[test]
+    fn pool_trims_largest_blocks_first_down_to_scaled_ram_pressure_caps() {
+        use crate::ram_pressure::RamLevel;
+        let mut pool = Pool::new();
+        let (c32m, b32m) = class_of(32 << 20).unwrap();
+        let (c64m, b64m) = class_of(64 << 20).unwrap();
+        assert!(pool.give_with_cap(c32m, b32m, 0x1111, POOL_BYTES));
+        assert!(pool.give_with_cap(c32m, b32m, 0x2222, POOL_BYTES));
+        assert!(pool.give_with_cap(c64m, b64m, 0x3333, POOL_BYTES));
+        assert_eq!(pool.bytes, 128 << 20);
+
+        // Normal (128 MiB): nothing evicted.
+        assert!(pool.trim_to(RamLevel::Normal.scale_usize(POOL_BYTES)).is_empty());
+        assert_eq!(pool.bytes, 128 << 20);
+
+        // Moderate (64 MiB): evicts the 64 MiB block first, keeping the two 32 MiB blocks.
+        assert_eq!(pool.trim_to(RamLevel::Moderate.scale_usize(POOL_BYTES)), [(0x3333, b64m)]);
+        assert_eq!(pool.bytes, 64 << 20);
+        assert!(!pool.give_with_cap(c32m, b32m, 0x4444, RamLevel::Moderate.scale_usize(POOL_BYTES)));
+
+        // High (32 MiB): evicts one 32 MiB block LIFO, leaving 32 MiB.
+        assert_eq!(pool.trim_to(RamLevel::High.scale_usize(POOL_BYTES)), [(0x2222, b32m)]);
+        assert_eq!(pool.bytes, 32 << 20);
+
+        // Critical (0): drains all remaining blocks.
+        assert_eq!(pool.trim_to(RamLevel::Critical.scale_usize(POOL_BYTES)), [(0x1111, b32m)]);
+        assert_eq!(pool.bytes, 0);
+
+        // Also exercise `trim_read_pool` against real `Memory::for_read` layouts.
+        let real = super::Memory::for_read(16 << 10);
+        drop(real);
+        super::trim_read_pool(RamLevel::Critical);
+    }
+
+    #[test]
+    fn staged_detile_cap_scales_with_effective_headroom_and_ram_pressure() {
+        use super::{STAGED_MAX, staged_cap_for};
+        use crate::ram_pressure::RamLevel;
+        assert_eq!(staged_cap_for(None, RamLevel::Normal), 0);
+        assert_eq!(staged_cap_for(Some(8 << 30), RamLevel::Normal), STAGED_MAX as usize);
+        assert_eq!(staged_cap_for(Some(1 << 30), RamLevel::Normal), (1 << 30) / 8);
+        assert_eq!(staged_cap_for(Some(8 << 30), RamLevel::Moderate), (STAGED_MAX / 2) as usize);
+        assert_eq!(staged_cap_for(Some(8 << 30), RamLevel::High), (STAGED_MAX / 4) as usize);
+        assert_eq!(staged_cap_for(Some(8 << 30), RamLevel::Critical), 0);
     }
 }

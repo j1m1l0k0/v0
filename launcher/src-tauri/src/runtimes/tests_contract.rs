@@ -46,10 +46,10 @@ fn windows_catalog_is_ordered_and_lookup_accepts_only_exact_package_ids() {
         ("mfg", "mfg", "pinned", "MFGUnlocker.dll"),
     ];
     let temp = tempfile::tempdir().unwrap();
-    let missing = list(None);
+    let missing = list_offering(None, true);
     assert_eq!(
         to_value(&missing).unwrap(),
-        to_value(list(Some(temp.path()))).unwrap()
+        to_value(list_offering(Some(temp.path()), true)).unwrap()
     );
     assert_eq!(missing.len(), expected.len());
     assert_eq!(PACKAGES.len(), expected.len());
@@ -60,7 +60,7 @@ fn windows_catalog_is_ordered_and_lookup_accepts_only_exact_package_ids() {
         assert_eq!(item.missing, names.split_whitespace().collect::<Vec<_>>());
         assert!(item.mismatched.is_empty());
 
-        let package = lookup(id).unwrap();
+        let package = lookup_offering(id, true).unwrap();
         assert_eq!((package.id, package.folder), (id, folder));
         let (url, source) = match package.source {
             Source::Files { base } => (base, "files"),
@@ -81,24 +81,45 @@ fn windows_catalog_is_ordered_and_lookup_accepts_only_exact_package_ids() {
         }
     }
     for id in ["", "all", "SDL", "sdl ", "../sdl", "unknown"] {
-        assert!(lookup(id).is_err(), "{id}");
+        assert!(lookup_offering(id, true).is_err(), "{id}");
+    }
+}
+
+#[test]
+fn an_intel_gpu_disregards_every_nvidia_package() {
+    let intel = list_offering(None, false);
+    let nvidia: Vec<&str> = PACKAGES
+        .iter()
+        .filter(|package| package.nvidia())
+        .map(|package| package.id)
+        .collect();
+    assert!(!nvidia.is_empty());
+    for id in &nvidia {
+        assert!(!intel.iter().any(|package| package.id == *id), "{id}");
+        assert!(lookup_offering(id, false).is_err(), "{id}");
+        assert!(lookup_offering(id, true).is_ok(), "{id}");
+    }
+    for id in ["sdl", "fsr", "xess"] {
+        assert!(lookup_offering(id, false).is_ok(), "{id}");
+        assert!(intel.iter().any(|package| package.id == id), "{id}");
     }
 }
 
 #[cfg(windows)]
 #[test]
 fn nr_packages_are_explicit_only_and_pin_distinct_members() {
-    let signed = lookup("dlss-nr").unwrap();
-    let compat = lookup("dlss-nr-compat").unwrap();
+    let signed = lookup_offering("dlss-nr", true).unwrap();
+    let compat = lookup_offering("dlss-nr-compat", true).unwrap();
     assert_eq!(
         signed.members[0].in_archive,
         "OptiScaler/streamline/nvngx_dlssnr.dll"
     );
     assert_eq!(compat.members[0].in_archive, "nvngx_dlssnr.dll");
     assert_ne!(signed.members[0].sha256, compat.members[0].sha256);
-    assert!(bulk_packages().any(|p| p.id == "dlss"));
+    assert!(bulk_packages(true).any(|p| p.id == "dlss"));
+    assert!(!bulk_packages(false).any(|p| p.nvidia()));
     for package in [signed, compat] {
-        assert!(!bulk_packages().any(|p| p.id == package.id));
+        assert!(!bulk_packages(true).any(|p| p.id == package.id));
         assert_eq!(package.download_limit(), 745_405_590);
         assert!(package.members[0].size_limit() >= 276_162_560);
         let temp = tempfile::tempdir().unwrap();
@@ -112,7 +133,7 @@ fn nr_packages_are_explicit_only_and_pin_distinct_members() {
         let fixture = NamedTempFile::new_in(&dir).unwrap();
         commit(&dir, vec![(&package.members[0], fixture)]).unwrap();
     }
-    let int8 = lookup("dlss-int8").unwrap();
+    let int8 = lookup_offering("dlss-int8", true).unwrap();
     assert_eq!(int8.download_limit(), MAX_DOWNLOAD);
     assert_eq!(int8.members[0].size_limit(), MAX_MEMBER);
 }
@@ -129,7 +150,11 @@ fn nr_packages_reject_shared_directories() {
         detail: "",
         folder: "dlss/.",
         source: NR_ARCHIVE,
-        members: lookup("dlss-nr-compat").unwrap().members,
+        members: PACKAGES
+            .iter()
+            .find(|package| package.id == "dlss-nr-compat")
+            .unwrap()
+            .members,
     };
     fs::create_dir(root.join("dlss")).unwrap();
     let error = prepare_dir(root, &alias).unwrap_err();
@@ -144,7 +169,7 @@ fn nr_archive_installs_only_the_selected_dll() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     for id in ["dlss-nr", "dlss-nr-compat"] {
-        let package = lookup(id).unwrap();
+        let package = lookup_offering(id, true).unwrap();
         let (dir, _guard) = prepare_dir(root, package).unwrap();
         let staged = extract(File::open(&zip).unwrap(), &dir, package).unwrap();
         commit(&dir, staged).unwrap();
@@ -238,10 +263,10 @@ fn folder_actions_resolve_only_known_components_within_the_install() {
     let root = temp.path();
     assert_eq!(component_dir(root, None).unwrap(), root);
     assert_eq!(component_dir(root, Some("sdl")).unwrap(), root);
-    assert_eq!(component_dir(root, Some("dlss")).unwrap(), root);
+    assert_eq!(component_dir(root, Some("xess")).unwrap(), root);
     assert!(component_dir(root, Some("../data")).is_err());
-    fs::create_dir(root.join("dlss")).unwrap();
-    assert_eq!(component_dir(root, Some("dlss")).unwrap(), root.join("dlss"));
+    fs::create_dir(root.join("xess")).unwrap();
+    assert_eq!(component_dir(root, Some("xess")).unwrap(), root.join("xess"));
     #[cfg(target_os = "linux")]
     {
         let other = tempfile::tempdir().unwrap();

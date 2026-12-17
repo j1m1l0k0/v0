@@ -17,6 +17,7 @@
 
 mod submitzones;
 mod submitahead;
+pub mod error;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -104,6 +105,7 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+pub mod ram_pressure;
 pub mod reflex;
 pub mod streamline;
 pub mod regions;
@@ -146,10 +148,16 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+pub use error::{GpuError, GpuResult};
 pub use host::{
     alt_enter, ask_display_mode, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,
     on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
     require_gameplay_device, set_frame_threads, window_input,
+};
+pub use larp_shader::caps::{
+    DEVICE_INTEL_ARC_A770, GpuCapabilities, GpuIdentity, GraphicsRuntime, HostGpuProfile,
+    IntelGeneration, VENDOR_AMD, VENDOR_INTEL, VENDOR_NVIDIA, WaveCapabilities, host_capabilities,
+    host_identity, host_profile, host_wave_capabilities,
 };
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

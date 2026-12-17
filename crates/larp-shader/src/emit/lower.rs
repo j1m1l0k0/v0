@@ -1325,6 +1325,10 @@ struct Lower<'a> {
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
     exchange: Option<(u32, bool, Vec<bool>)>,
+    /// A console wave32 program run as two host waves of 16 (`with_rows`).
+    rows: bool,
+    /// Cached `getDimensions` level-0 queries for `point_load` by `(block, handle)`.
+    point_dims: HashMap<(usize, V), V>,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -3107,7 +3111,17 @@ pub fn bvh_fences_enabled() -> bool {
 /// #151, #636) can otherwise make an address outside the view heap of it and lose the device
 /// (`0x887A0006`). From iceboerg00/larp-amd `5d7f95f`.
 pub fn heap_first_lane_enabled() -> bool {
-    amd_switch("LARP_HEAP_FIRST_LANE")
+    match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
+        Some(s) if s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") => {
+            true
+        }
+        Some(s)
+            if s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") =>
+        {
+            false
+        }
+        _ => crate::host_capabilities().heap_first_lane || amd_switch("LARP_HEAP_FIRST_LANE"),
+    }
 }
 
 /// Tells the translator that the host GPU is NVIDIA (enables opt-in bit-exact NVIDIA
@@ -3220,6 +3234,42 @@ thread_local! {
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_made`].
     static MADE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_rows`].
+    static ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with console wave32 compute programs lowered as two host waves of 16 lanes (`ROWS16`).
+pub(super) fn with_rows<R>(f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&ROWS, true, f)
+}
+
+/// Refusal reason when a wave32 compute program cannot be lowered as two 16-lane rows.
+pub(super) const ROWS_REFUSED: Why = "a program the rows of 16 cannot take";
+
+/// Whether an immediate sampler (`SQ_IMG_SAMP_WORD0-3`) rounds scaled point-sample coordinates.
+fn point_rounds(w: &[u32]) -> bool {
+    w.len() >= 4 && (w[0] >> 27) & 1 == 0 && (w[2] >> 20) & 0xF == 0
+}
+
+/// Half of D3D's least sub-texel step (1/256 of a texel).
+const POINT_HALF_STEP: f32 = 1.0 / 512.0;
+
+/// Returns `Some(max_lod)` for an immediate point-clamp 2D sampler with zero bias/min_lod.
+fn point_load_levels(words: &[u32]) -> Option<f32> {
+    let words = <[u32; 4]>::try_from(words.get(..4)?).ok()?;
+    let s = super::StaticSampler::from_words(words);
+    (s.filter == 0 && s.address[..2] == [3, 3] && s.mip_lod_bias == 0.0 && s.min_lod == 0.0)
+        .then_some(s.max_lod)
+}
+
+/// Whether Battlemage-class float shortcuts are proven for `stage` (`Cs`/`Ps`, plus `Ms`/`Vs`
+/// only when `geometry_float_cuts` is enabled). Never enabled on Intel Arc A770 (`0x56A0`).
+fn float_cuts_proven(stage: HwStage) -> bool {
+    match stage {
+        HwStage::Cs | HwStage::Ps => true,
+        HwStage::Ms | HwStage::Vs => super::geometry_float_cuts(),
+        _ => false,
+    }
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with their first-lane
@@ -3695,6 +3745,7 @@ impl<'a> Lower<'a> {
         let mut exchange_bank_pairs: u8 = 1;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
+        let mut rows = false;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
         let mut alike: Option<super::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
@@ -3891,6 +3942,26 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+            if ROWS.get() {
+                let fits = !x.native.wave64
+                    && console_lanes
+                    && s.lds_dwords == 0
+                    && crate::ir::left(p).is_empty()
+                    && super::by_hash::current_lowering() == Default::default()
+                    && !LOCAL_WAVES.get();
+                if let Some(all) = if fits {
+                    shared.whole_blocks(x.st).map(<[bool]>::to_vec)
+                } else {
+                    None
+                } {
+                    wave = 16;
+                    exchange = Some((s.lds_dwords, group <= 16, all));
+                    s.lds_dwords += 2 * group.div_ceil(32);
+                    halves = Some(s.lds_dwords);
+                    s.lds_dwords += 1;
+                    rows = true;
+                }
+            }
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
@@ -4085,6 +4156,8 @@ impl<'a> Lower<'a> {
             lds_meet,
             lds_left,
             lds_counts: [0; 2],
+            rows,
+            point_dims: HashMap::new(),
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -4562,8 +4635,9 @@ impl<'a> Lower<'a> {
                     let (lo, _) = self.exchange_halves(c, tb);
                     let lo = back(self, lo);
                     let cl = self.console_lane();
-                    let k32 = self.s.m.i32(32);
-                    let upper = self.s.m.cmp(c, pred::IUGE, cl, k32);
+                    let hl = self.half_lanes();
+                    let k_hl = self.s.m.i32(hl);
+                    let upper = self.s.m.cmp(c, pred::IUGE, cl, k_hl);
                     let zero = if float { self.s.m.f32(0) } else { self.s.m.i32(0) };
                     let add = self.s.m.select(c, upper, lo, zero);
                     self.s.m.bin(c, Bin::Add, r, add)
@@ -4709,6 +4783,9 @@ impl<'a> Lower<'a> {
         if self.local {
             return Err("a wave sum of 16-bit floats in a half-wave");
         }
+        if self.rows {
+            return Err(ROWS_REFUSED);
+        }
         // two host waves of 32 that exchange, or one host wave of 64 lanes
         let halves = match (&self.exchange, self.s.wave_size) {
             (Some((_, false, _)), _) => true,
@@ -4793,6 +4870,9 @@ impl<'a> Lower<'a> {
 
     fn run(mut self) -> Result<Lowered, Stop> {
         let p = self.x.p;
+        if ROWS.get() && !self.rows {
+            return Err(unsupported(0, ROWS_REFUSED));
+        }
         self.halves_only = self.places_read_as_halves();
         self.packed_shifts = Self::packed_shifts_enabled();
         if super::abi::unified() {
@@ -5056,6 +5136,9 @@ impl<'a> Lower<'a> {
         let packed_shifts = self.packed_shifts && root_srvs.contains(&super::shader::SLOT_TABLES);
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
+        if self.late_row_possible() && self.s.lds_dwords == 0 {
+            self.s.wave_size = Some(16);
+        }
         let wave_size = self.s.wave_size;
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
@@ -6026,6 +6109,7 @@ impl<'a> Lower<'a> {
                     }
                     xy = self.exchange_halves(at, xy.0);
                 }
+                let xy = self.rows_mask(at, xy);
                 self.ballots.insert(lo, xy);
                 xy
             }
@@ -6250,7 +6334,11 @@ impl<'a> Lower<'a> {
     /// the compare and select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        if self.fast_fp() || host_float_bits() & 1 != 0 {
+        let proven = float_cuts_proven(self.x.native.stage);
+        if self.fast_fp()
+            || host_float_bits() & 1 != 0
+            || (super::native_max_min() && proven)
+        {
             return r;
         }
         let c = self.cur;
@@ -6300,7 +6388,7 @@ impl<'a> Lower<'a> {
     /// is live (default), or [`Self::f16_emulated`] (43 ops) when `LARP_F16_NATIVE=0`.
     fn f16_bits(&mut self, f: V, rtz: bool, kind: &str, exact: bool) -> V {
         let c = self.cur;
-        if self.fast_fp() {
+        if self.fast_fp() || (!rtz && super::native_f16_trunc_enabled()) {
             return self
                 .s
                 .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
@@ -6669,6 +6757,17 @@ impl<'a> Lower<'a> {
     /// to nearest (ported from `larpcity/larp` #3251).
     fn rcp_rounded(&mut self, a: V, r: V) -> V {
         let c = self.cur;
+        if super::rcp_one_step() && float_cuts_proven(self.x.native.stage) {
+            let ab = self.as_int(a);
+            let sign = self.s.m.i32(0x8000_0000);
+            let nb = self.s.m.bin(c, Bin::Xor, ab, sign);
+            let na = self.as_float(nb);
+            let one = self.s.m.f32(1.0f32.to_bits());
+            let e = self.fmad(na, r, one);
+            let y = self.fmad(e, r, r);
+            let ok = self.s.m.cmp(c, pred::OEQ, y, y);
+            return self.s.m.select(c, ok, y, r);
+        }
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let ab = self.as_int(a);
         let r0 = self.as_int(r);
@@ -6946,6 +7045,22 @@ impl<'a> Lower<'a> {
     /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: every thread
     /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
     /// found. Branch-free, in the entry block, which every thread runs.
+    /// Lanes per host half-wave (`32` for wave64 split into 2×32, `16` for wave32 split into 2×16).
+    fn half_lanes(&self) -> u32 {
+        if self.rows { 16 } else { 32 }
+    }
+
+    /// Packs `(lo_16, hi_16)` ballots into `(lo | (hi << 16), 0)` when `self.rows` is active.
+    fn rows_mask(&mut self, at: usize, (lo, hi): (V, V)) -> (V, V) {
+        if !self.rows {
+            return (lo, hi);
+        }
+        let k16 = self.s.m.i32(16);
+        let up = self.s.m.bin(at, Bin::Shl, hi, k16);
+        let both = self.s.m.bin(at, Bin::Or, lo, up);
+        (both, self.s.m.i32(0))
+    }
+
     fn wave_base(&mut self) -> Option<V> {
         let slot = self.halves?;
         if let Some(v) = self.wave_base {
@@ -6960,8 +7075,8 @@ impl<'a> Lower<'a> {
         self.group_sync(e);
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let first = self.s.m.cmp(e, pred::EQ, lane, zero);
-        let k32 = self.s.m.i32(32);
-        let add = self.s.m.select(e, first, k32, zero);
+        let step = self.s.m.i32(self.half_lanes());
+        let add = self.s.m.select(e, first, step, zero);
         let ptr = self.s.m.element(e, lds, k);
         let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
         let base = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
@@ -6986,8 +7101,7 @@ impl<'a> Lower<'a> {
         self.s.m.bin(e, Bin::Add, base, lane)
     }
 
-    /// This thread's console lane (0..63): its relabelled thread index (`thread_id`), whose host
-    /// wave holds a 32-aligned run of console lanes. Without `exchange`: the host lane.
+    /// This thread's console lane (0..63 or 0..31 under `rows`): its relabelled thread index.
     fn console_lane(&mut self) -> V {
         if self.exchange.is_none() {
             return self.lane_index();
@@ -6998,8 +7112,9 @@ impl<'a> Lower<'a> {
         let (e, i32t) = (self.s.entry, self.s.t.i32);
         let f = self.console_thread();
         let _ = i32t;
-        let k63 = self.s.m.i32(63);
-        let cl = self.s.m.bin(e, Bin::And, f, k63);
+        let hl_mask = 2 * self.half_lanes() - 1;
+        let mask_val = self.s.m.i32(hl_mask);
+        let cl = self.s.m.bin(e, Bin::And, f, mask_val);
         self.s.flags |= flags::WAVE_OPS;
         self.clane = Some(cl);
         cl
@@ -7066,8 +7181,8 @@ impl<'a> Lower<'a> {
         }
         let pair = self.exchange_bank_base(at, slot);
         let cl = self.console_lane();
-        let five = self.s.m.i32(5);
-        let half = self.s.m.bin(at, Bin::LShr, cl, five);
+        let half_shift = self.s.m.i32(self.half_lanes().trailing_zeros());
+        let half = self.s.m.bin(at, Bin::LShr, cl, half_shift);
         let index = self.s.m.bin(at, Bin::Add, pair, half);
         let lds = self.s.lds();
         let ptr = self.s.m.element(at, lds, index);
@@ -7110,8 +7225,8 @@ impl<'a> Lower<'a> {
         if self.local {
             // each host wave on its own: its half holds `mine`, the other nothing
             let cl = self.console_lane();
-            let (k32, z) = (self.s.m.i32(32), self.s.m.i32(0));
-            let upper = self.s.m.cmp(at, pred::IUGE, cl, k32);
+            let (k_hl, z) = (self.s.m.i32(self.half_lanes()), self.s.m.i32(0));
+            let upper = self.s.m.cmp(at, pred::IUGE, cl, k_hl);
             let lo = self.s.m.select(at, upper, z, mine);
             let hi = self.s.m.select(at, upper, mine, z);
             return (lo, hi);
@@ -7119,8 +7234,8 @@ impl<'a> Lower<'a> {
         // the dwords of this thread's console wave in the active bank: its half's, then both
         let pair = self.exchange_bank_base(at, slot);
         let cl = self.console_lane();
-        let five = self.s.m.i32(5);
-        let half = self.s.m.bin(at, Bin::LShr, cl, five);
+        let half_shift = self.s.m.i32(self.half_lanes().trailing_zeros());
+        let half = self.s.m.bin(at, Bin::LShr, cl, half_shift);
         let index = self.s.m.bin(at, Bin::Add, pair, half);
         let lds = self.s.lds();
         let ptr = self.s.m.element(at, lds, index);
@@ -7168,8 +7283,8 @@ impl<'a> Lower<'a> {
         }
         let pair = self.exchange_bank_base(at, slot);
         let cl = self.console_lane();
-        let five = self.s.m.i32(5);
-        let half = self.s.m.bin(at, Bin::LShr, cl, five);
+        let half_shift = self.s.m.i32(self.half_lanes().trailing_zeros());
+        let half = self.s.m.bin(at, Bin::LShr, cl, half_shift);
         let two = self.s.m.i32(2);
         let half2 = self.s.m.bin(at, Bin::Add, half, two);
         let idx0 = self.s.m.bin(at, Bin::Add, pair, half);
@@ -7218,8 +7333,8 @@ impl<'a> Lower<'a> {
         }
         let e = self.s.entry;
         let thread = self.console_thread();
-        let six = self.s.m.i32(6);
-        let wave = self.s.m.bin(e, Bin::LShr, thread, six);
+        let wave_shift = self.s.m.i32(self.half_lanes().trailing_zeros() + 1);
+        let wave = self.s.m.bin(e, Bin::LShr, thread, wave_shift);
         let shift = self.s.m.i32(match self.exchange_bank_pairs {
             4 => 3,
             2 => 2,
@@ -7959,8 +8074,107 @@ impl<'a> Lower<'a> {
     /// flat id is the wave's first lane's, rounded down to the wave size,
     /// plus the lane index. (A bijection while each host wave holds a
     /// wave-aligned run of flat ids, as the console's waves do.)
+    fn point_load(&mut self, h: V, cs: &[V], grads: Option<(&[V], f32)>, rounds: bool) -> V {
+        let c = self.cur;
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let iu = self.s.m.undef(i32t);
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let zero = self.s.m.f32(0);
+        let one = self.s.m.f32(1.0f32.to_bits());
+        let base = self.s.m.i32(0);
+        let d0 = match self.point_dims.get(&(c, h)) {
+            Some(&d) => d,
+            None => {
+                let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, base]);
+                self.point_dims.insert((c, h), d);
+                d
+            }
+        };
+        let mut size = [iu; 2];
+        for (k, slot) in size.iter_mut().enumerate() {
+            *slot = self.s.m.extract(c, d0, k as u32);
+        }
+        let level = match grads {
+            Some((g, highest)) if highest > 0.0 => {
+                let mut longer = zero;
+                for axis in [0, 3] {
+                    let mut sum = zero;
+                    for k in 0..2 {
+                        let n = self.s.m.cast(c, Cast::UiToFp, size[k], f32t);
+                        let x = self.s.m.bin(c, Bin::Mul, g[axis + k], n);
+                        let sq = self.s.m.bin(c, Bin::Mul, x, x);
+                        sum = self.s.m.bin(c, Bin::Add, sum, sq);
+                    }
+                    longer = self.binary(35, longer, sum);
+                }
+                let lod = self.unary(23, longer);
+                let half = self.s.m.f32(0.5f32.to_bits());
+                let lod = self.s.m.bin(c, Bin::Mul, lod, half);
+                let lod = self.binary(35, lod, zero);
+                let highest = self.s.m.f32(highest.to_bits());
+                let lod = self.binary(36, lod, highest);
+                let lod = self.unary(26, lod);
+                let level = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
+                let levels = self.s.m.extract(c, d0, 3);
+                let k1 = self.s.m.i32(1);
+                let last = self.s.m.bin(c, Bin::Sub, levels, k1);
+                let level = self
+                    .s
+                    .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[level, last]);
+                for n in &mut size {
+                    let shifted = self.s.m.bin(c, Bin::LShr, *n, level);
+                    *n = self
+                        .s
+                        .op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[shifted, k1]);
+                }
+                level
+            }
+            _ => base,
+        };
+        let mut at = [iu; 2];
+        for (k, slot) in at.iter_mut().enumerate() {
+            let n = self.s.m.cast(c, Cast::UiToFp, size[k], f32t);
+            let last = self.s.m.bin(c, Bin::Sub, n, one);
+            let t = self.s.m.bin(c, Bin::Mul, cs[k], n);
+            let t = if rounds {
+                let half_step = self.s.m.f32(POINT_HALF_STEP.to_bits());
+                self.s.m.bin(c, Bin::Add, t, half_step)
+            } else {
+                t
+            };
+            let t = self.unary(27, t);
+            let t = self.binary(35, t, zero);
+            let t = self.binary(36, t, last);
+            *slot = self.s.m.cast(c, Cast::FpToSi, t, i32t);
+        }
+        let ret = self.s.t.res_ret;
+        self.s.op(
+            c,
+            "textureLoad.f32",
+            Attr::ReadOnly,
+            ret,
+            66,
+            &[h, level, at[0], at[1], iu, iu, iu, iu],
+        )
+    }
+
+    fn late_row_possible(&self) -> bool {
+        self.s.wave_size.is_none()
+            && self.s.threads.is_some()
+            && self.s.mesh.is_none()
+            && super::by_hash::narrow_waves()
+    }
+
+    fn late_row(&self) -> bool {
+        self.late_row_possible()
+            && self
+                .s
+                .threads
+                .is_some_and(|t| t[0] % 16 != 0 && t.iter().product::<u32>() % 16 == 0)
+    }
+
     fn thread_id(&mut self, c: u8) -> Val {
-        if !self.console_lanes && !self.s.flat_group() {
+        if !self.console_lanes && !self.s.flat_group() && !self.late_row() {
             return self.compute_id("threadIdInGroup.i32", 95, c);
         }
         let [x, y, _] = self.s.threads.expect("compute");
@@ -8637,6 +8851,9 @@ impl<'a> Lower<'a> {
                 self.write(inst, Reg::V(reg), r, guard);
                 return Ok(());
             }
+            if self.rows && !quad {
+                return Err(ROWS_REFUSED);
+            }
             let lane = self.lane_index();
             let k = |l: &mut Self, v: u32| l.s.m.i32(v);
             let src = if offset & 0x8000 != 0 {
@@ -8678,6 +8895,9 @@ impl<'a> Lower<'a> {
             // host (it left through a branch, not a guard) is read as the
             // host gives it; the console reads 0.
             self.cross_lane(false)?;
+            if self.rows {
+                return Err(ROWS_REFUSED);
+            }
             let at = self.vgprs(inst, addr.as_ref().ok_or("a permute address")?, 1)?[0];
             let x = self.vgprs(inst, data.first().ok_or("a permute source")?, 1)?[0];
             let o = self.s.m.i32(offset);
@@ -13345,7 +13565,8 @@ impl<'a> Lower<'a> {
         if let Some((rows, banks)) = masks {
             // Row (16 lanes) and bank (4 lanes of a row) write masks.
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
+            let row_lane = if self.rows { self.console_lane() } else { lane };
+            let ri = self.s.m.bin(c, Bin::LShr, row_lane, four);
             let ri = self.s.m.bin(c, Bin::And, ri, three);
             let bi = self.s.m.bin(c, Bin::LShr, lane, two);
             let bi = self.s.m.bin(c, Bin::And, bi, three);
@@ -13889,6 +14110,9 @@ impl<'a> Lower<'a> {
                 // gives it (the console keeps vdst unless op_sel's fetch
                 // inactive bit is set).
                 self.cross_lane(false)?;
+                if self.rows && name == "v_permlanex16_b32" {
+                    return Err(ROWS_REFUSED);
+                }
                 let x = s(self, 0)?;
                 let (s1, s2) = (s(self, 1)?, s(self, 2)?);
                 let i32t = self.s.t.i32;
@@ -16448,6 +16672,24 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+            let point_levels = match ss {
+                Source::Constant(words)
+                    if kind == 2
+                        && !offset_word
+                        && !has_cl
+                        && shs.len() == 1
+                        && super::point_loads_enabled() =>
+                {
+                    point_load_levels(words)
+                }
+                _ => None,
+            };
+            let level_zero = op == 62
+                && point_levels.is_some()
+                && (name == "image_sample_lz"
+                    || addr_packed(self, coord_base, coords)
+                        .is_ok_and(|x| self.s.m.int_value(x) == Some(0)));
+            let rounds = matches!(ss, Source::Constant(w) if point_rounds(w));
             let mut args = vec![h, sh];
             args.extend(&cs);
             let clamp = if has_cl {
@@ -16468,8 +16710,9 @@ impl<'a> Lower<'a> {
                     l.as_float(bias)
                 })
             };
+            let mut loaded = None;
             // The operation and its opcode, or none where the reads are made here (a gather at a
-            // level).
+            // level, or a point sample lowered to a texel load).
             let call: Option<(&'static str, u32)> = match op {
                 // A compute program: the console runs it in whole-quad mode and its sampler takes
                 // the derivatives from the lanes of each quad (lanes 4k..4k+3, in the order top
@@ -16505,10 +16748,15 @@ impl<'a> Lower<'a> {
                         g[k] = dx;
                         g[3 + k] = dy;
                     }
-                    args.extend(&os);
-                    args.extend(g);
-                    args.push(clamp);
-                    Some(("sampleGrad.f32", 63))
+                    if let Some(levels) = point_levels {
+                        loaded = Some(self.point_load(h, &cs, Some((&g, levels)), rounds));
+                        None
+                    } else {
+                        args.extend(&os);
+                        args.extend(g);
+                        args.push(clamp);
+                        Some(("sampleGrad.f32", 63))
+                    }
                 }
                 // A vertex or mesh program has no derivatives.
                 // shortcut: such a sample reads level 0 (a bias: that level).
@@ -16580,10 +16828,15 @@ impl<'a> Lower<'a> {
                         let y = addr_packed(self, first + deriv_regs, k)?;
                         g[3 + k] = to_float(self, y);
                     }
-                    args.extend(&os);
-                    args.extend(g);
-                    args.push(clamp);
-                    Some(("sampleGrad.f32", 63))
+                    if let Some(levels) = point_levels {
+                        loaded = Some(self.point_load(h, &cs, Some((&g, levels)), rounds));
+                        None
+                    } else {
+                        args.extend(&os);
+                        args.extend(g);
+                        args.push(clamp);
+                        Some(("sampleGrad.f32", 63))
+                    }
                 }
                 64 | 65 => {
                     let reference = addr_u32(self, first - 1)?;
@@ -16597,6 +16850,10 @@ impl<'a> Lower<'a> {
                         "sampleCmpLevelZero.f32"
                     };
                     Some((name, op))
+                }
+                62 if level_zero => {
+                    loaded = Some(self.point_load(h, &cs, None, rounds));
+                    None
                 }
                 62 => {
                     let lod = if name == "image_sample_l" {
@@ -16700,7 +16957,7 @@ impl<'a> Lower<'a> {
                     }
                     rs
                 }
-                None => Vec::new(),
+                None => loaded.into_iter().collect(),
             }
         } else {
             let mut cs = [iu; 3];

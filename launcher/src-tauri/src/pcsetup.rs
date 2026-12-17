@@ -535,6 +535,21 @@ mod tests {
     }
 
     #[test]
+    fn arc_is_a_supported_gpu_not_a_caution() {
+        let facts = Facts {
+            vendor: 0x8086,
+            gpu: "Intel(R) Arc(TM) A770 Graphics".into(),
+            vram_gb: 16.,
+            ..Facts::default()
+        };
+        let check = check_gpu(&facts);
+        assert_eq!(check.status, Status::Ok);
+        assert!(check.fix.is_none());
+        assert!(check_driver(&facts).is_none());
+        assert!(check_nvprofile(&facts, Path::new("vodka.exe"), Path::new("")).is_none());
+    }
+
+    #[test]
     fn radeon_does_not_offer_nvidia_fixes() {
         let facts = Facts {
             vendor: 0x1002,

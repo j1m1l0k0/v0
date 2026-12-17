@@ -359,6 +359,34 @@ pub(crate) fn hash_amd_settings(hash: &mut blake3::Hasher) {
             hash.update(&[0]);
         }
     }
+    hash_gpu_profile_settings(hash);
+}
+
+/// Hashes centralized hardware capability policy and physical wave limits into
+/// both the translated shader cache and the warm pipeline manifest. Only emits
+/// extra bytes when an Intel or wave-16 capability profile is active so
+/// existing non-Intel cache keys stay deterministic.
+pub(crate) fn hash_gpu_profile_settings(hash: &mut blake3::Hasher) {
+    let caps = larp_shader::host_capabilities();
+    let waves = larp_shader::host_wave_capabilities();
+    let wave16 = larp_shader::emit::host_wave16_cache_bytes();
+    if caps.intel || waves.supports_wave16() || wave16.is_some() {
+        hash.update(b"gpu_caps_v1:");
+        hash.update(&caps.to_cache_bytes());
+        hash.update(&waves.min_lanes.to_le_bytes());
+        hash.update(&waves.max_lanes.to_le_bytes());
+        hash.update(&waves.selected_lanes.to_le_bytes());
+        match wave16.as_deref() {
+            Some(bytes) => {
+                hash.update(&[1]);
+                hash.update(&(bytes.len() as u64).to_le_bytes());
+                hash.update(bytes);
+            }
+            None => {
+                hash.update(&[0]);
+            }
+        }
+    }
 }
 
 fn build() -> &'static [u8; 32] {

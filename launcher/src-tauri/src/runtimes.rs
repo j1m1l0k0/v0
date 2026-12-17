@@ -74,6 +74,23 @@ impl Package {
         matches!(self.id, "dlss-nr" | "dlss-nr-compat")
     }
 
+    /// NVIDIA's NGX/Streamline stack: DLSS, Ray Reconstruction, Frame Warp,
+    /// Neural Rendering, the INT8 accelerator, Frame Generation and the
+    /// MFG-Unlocker. None of it runs on an Intel GPU.
+    fn nvidia(&self) -> bool {
+        matches!(
+            self.id,
+            "dlss"
+                | "dlss-rr"
+                | "dlss-latewarp"
+                | "dlss-nr"
+                | "dlss-nr-compat"
+                | "dlss-int8"
+                | "streamline"
+                | "mfg"
+        )
+    }
+
     fn download_limit(&self) -> u64 {
         if self.is_nr() {
             NR_ARCHIVE_SIZE
@@ -81,6 +98,13 @@ impl Package {
             MAX_DOWNLOAD
         }
     }
+}
+
+/// Whether this host may offer the package at all. On an Intel GPU the NVIDIA
+/// runtimes are disregarded even when already installed: they are never
+/// listed, installed, imported or opened.
+fn offered(package: &Package, nvidia: bool) -> bool {
+    crate::platform::runtime_allowed(package.id) && (nvidia || !package.nvidia())
 }
 
 const PACKAGES: &[Package] = &[
@@ -490,9 +514,15 @@ fn status(root: &Path, package: &Package) -> Status {
 }
 
 pub fn list(root: Option<&Path>) -> Vec<Status> {
+    list_offering(root, !crate::hardware::intel())
+}
+
+/// The catalog with NVIDIA's packages offered only when `nvidia` holds.
+/// Pure so tests pin the policy instead of the machine's GPU.
+fn list_offering(root: Option<&Path>, nvidia: bool) -> Vec<Status> {
     PACKAGES
         .iter()
-        .filter(|p| crate::platform::runtime_allowed(p.id))
+        .filter(|p| offered(p, nvidia))
         .map(|package| {
             if let Some(root) = root {
                 status(root, package)
@@ -644,10 +674,20 @@ fn commit(dir: &Path, staged: Staged<'_>) -> Result<()> {
 }
 
 fn lookup(id: &str) -> Result<&'static Package> {
-    PACKAGES
+    lookup_offering(id, !crate::hardware::intel())
+}
+
+fn lookup_offering(id: &str, nvidia: bool) -> Result<&'static Package> {
+    let package = PACKAGES
         .iter()
-        .find(|package| package.id == id && crate::platform::runtime_allowed(id))
-        .context("Unknown runtime package")
+        .find(|package| package.id == id && crate::platform::runtime_allowed(id));
+    match package {
+        Some(package) if !nvidia && package.nvidia() => {
+            bail!("NVIDIA runtimes are unavailable on Intel GPUs")
+        }
+        Some(package) => Ok(package),
+        None => bail!("Unknown runtime package"),
+    }
 }
 
 // IPC accepts package IDs only. Resolve the existing directory again here,
@@ -760,10 +800,10 @@ fn install_one(
     commit(&dir, staged)
 }
 
-fn bulk_packages() -> impl Iterator<Item = &'static Package> {
+fn bulk_packages(nvidia: bool) -> impl Iterator<Item = &'static Package> {
     PACKAGES
         .iter()
-        .filter(|p| !p.is_nr() && crate::platform::runtime_allowed(p.id))
+        .filter(move |p| !p.is_nr() && offered(p, nvidia))
 }
 
 pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
@@ -783,7 +823,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
         return Ok(());
     }
     let mut errors = Vec::new();
-    for package in bulk_packages() {
+    for package in bulk_packages(!crate::hardware::intel()) {
         let current = status(root, package);
         if current.status.needs_bulk_install()
             && let Err(error) = install_one(app, &client, root, package, &current)

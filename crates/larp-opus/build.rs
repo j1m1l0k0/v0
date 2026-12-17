@@ -100,16 +100,23 @@ fn main() {
                 .define("OPUS_X86_MAY_HAVE_AVX2", None);
         }
     };
+    // Compile `common` (`larp_opus`) BEFORE the ISA-specialized archives (`larp_opus_sse41`,
+    // `larp_opus_avx2`) so single-pass GNU `ld` sees the RTCD dispatch tables (`x86_celt_map.o`,
+    // `x86_silk_map.o`) before the SSE4.1/AVX2 archives that satisfy their undefined symbols.
+    let compile_sse41 = !sse41.is_empty() && !(msvc && !cc::Build::new().get_compiler().is_like_clang_cl());
+    if !sse41.is_empty() && !compile_sse41 {
+        common.extend(sse41.drain(..));
+    }
+    let mut b = cc::Build::new();
+    setup(&mut b);
+    b.files(&common).compile("larp_opus");
+
     // MSVC accepts these intrinsics directly. clang-cl (including cargo-xwin)
     // needs the same per-file target feature as clang, even on an MSVC target.
-    if !sse41.is_empty() {
+    if compile_sse41 {
         let mut b = cc::Build::new();
         setup(&mut b);
-        if msvc && !b.get_compiler().is_like_clang_cl() {
-            common.extend(sse41);
-        } else {
-            b.flag("-msse4.1").files(&sse41).compile("larp_opus_sse41");
-        }
+        b.flag("-msse4.1").files(&sse41).compile("larp_opus_sse41");
     }
     if !avx2.is_empty() {
         let mut b = cc::Build::new();
@@ -121,7 +128,4 @@ fn main() {
         }
         b.files(&avx2).compile("larp_opus_avx2");
     }
-    let mut b = cc::Build::new();
-    setup(&mut b);
-    b.files(&common).compile("larp_opus");
 }

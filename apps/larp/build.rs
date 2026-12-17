@@ -36,6 +36,17 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+    } else if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu")
+    {
+        let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+        let def = out_dir.join("agility.def");
+        std::fs::write(
+            &def,
+            "EXPORTS\n    D3D12SDKVersion DATA\n    D3D12SDKPath DATA\n",
+        )
+        .expect("write agility.def");
+        println!("cargo:rustc-link-arg-bins={}", def.display());
     }
     replacements();
     build_id();

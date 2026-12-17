@@ -14,7 +14,7 @@ VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`
 
 ## Requirements
 
-- **NVIDIA GeForce RTX** is the tested Windows configuration. **AMD Radeon RDNA 2 and newer** support is experimental. Start with FSR and leave NVIDIA features off. GPUs without mesh shaders may show missing objects. Intel graphics remain unverified.
+- **NVIDIA GeForce RTX** and **Intel Arc A770 (`0x8086:0x56A0`, 16 GB VRAM, Xe-HPG / Alchemist)** are verified Windows Direct3D 12 configurations. **AMD Radeon RDNA 2 and newer** support is experimental (start with FSR and leave NVIDIA features off). On Intel Arc GPUs, the launcher automatically disables NVIDIA-only features/runtimes and requires **AMD FidelityFX (FSR)** plus **Intel XeSS** (for XeSS Super Resolution and XeSS Frame Generation). GPUs without mesh shaders may show missing objects.
 - Selected Radeon RX 7000 cards enable the car glass shader by default. RX 6000, RX 9000 and unrecognized Radeon devices skip it because some drivers hang or crash during compilation. Car windows may appear dark or flicker when it is skipped. Set `LARP_AMD_GLASS_PREPASS=0` before starting the launcher to disable the shader on other Radeon cards.
 - Windows 10 or 11 x64 and an x86-64-v3 CPU with AVX2. For experimental Linux support, see the [Linux guide](linux/README.md).
 - A Direct3D 12 GPU and driver with enhanced barriers, Shader Model 6.6, Resource Binding Tier 3 for direct descriptor indexing, and support for 32-lane waves. Hardware ray tracing requires DXR. The benchmark below used an RTX 3070 and the Series S preset. Other GPUs, drivers, and the Series X preset may behave differently. [Direct3D 12 descriptor indexing requirements](https://microsoft.github.io/DirectX-Specs/d3d/HLSL_SM_6_6_DynamicResources.html#device-capability).
@@ -95,13 +95,13 @@ On either profile, DLSS at 1920×1080 uses 1920×1080 for DLAA, 1280×720 for Qu
 
 Choose **Performance overlay size** in **Graphics** or **F10 → Picture** to resize the F9 panel from 75% to 200%. The panel shrinks to fit smaller windows. The default is 100%. An explicit `LARP_PANEL_SCALE` value such as `125%` overrides the saved size.
 
-**XeSS frame generation** — Install **Intel XeSS** under **Runtimes**, set **Frame generation** to **2x**, then select **XeSS** as the **Frame generator** on NVIDIA or AMD. Restart the game. You can keep DLSS as your upscaler. This selects Intel’s swap chain and skips MFG Unlocker. It does not load a separate XeSS engine from an external SM86 pack.
+**XeSS Super Resolution & Frame Generation** — Install **Intel XeSS** under **Runtimes**. On **Intel Arc** GPUs (`0x8086`, such as Arc A770), the launcher requires **FSR** and **Intel XeSS**, automatically disables NVIDIA-only runtimes/options, and supports **XeSS Super Resolution** plus **XeSS Frame Generation (2×–4×)**. On **NVIDIA or AMD**, set **Frame generation** to **2x** and select **XeSS** as the **Frame generator** (NVIDIA GPUs can keep DLSS as the upscaler). Restart the game after changing frame generators. This selects Intel’s swap chain and skips MFG Unlocker; it does not load a separate XeSS engine from an external SM86 pack.
 
 FSR is also available for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). The benchmark figures below count native rendered frames with frame generation disabled.
 
 ### PC Setup
 
-The launcher's **PC Setup** page checks the usual causes of crashes and low frame rates: pagefile, NVIDIA shader cache profile, which GPU runs `vodka.exe` on PCs with two GPUs, hardware-accelerated GPU scheduling, driver version, game files, controller remappers, overlays, RAM and disk space, plus settings for your card's VRAM. **Apply all recommended** fixes them in one go (pagefile and GPU scheduling ask for administrator approval and a restart). Coming from LarpCity? The same page finds your LarpCity saves and imports them, backing up VODKA's own saves first.
+The launcher's **PC Setup** page checks the usual causes of crashes and low frame rates: pagefile, GPU vendor validation (NVIDIA RTX, Intel Arc, and AMD Radeon, plus NVIDIA shader cache profile on GeForce cards), which GPU runs `vodka.exe` on PCs with two GPUs, hardware-accelerated GPU scheduling, driver version, game files, controller remappers, overlays, RAM and disk space, plus settings for your card's VRAM. **Apply all recommended** fixes them in one go (pagefile and GPU scheduling ask for administrator approval and a restart). Coming from LarpCity? The same page finds your LarpCity saves and imports them, backing up VODKA's own saves first.
 
 ### Mods
 
@@ -208,9 +208,9 @@ Choose **Settings → Advanced → Shader preparation**. **Full** is the launche
 
 For a repeatable GPU crash, enable **Settings → Advanced → GPU crash details** before launching again. This adds diagnostic overhead. Turn it off after collecting the log. Command-line users can set `LARP_D3D12_DRED=hw` for hardware breadcrumbs on supported devices.
 
-Keep the shader cache when updating. The first launch can take longer while VODKA refreshes the pipeline manifest. It loads previously used pipelines and shadow casters while there is enough free RAM and Windows commit space.
+Keep the shader cache when updating. The first launch can take longer while VODKA refreshes the pipeline manifest. It loads previously used pipelines and shadow casters while there is enough free RAM and Windows commit space. During both loading screens and gameplay, the built-in RAM & commit pressure controller (`larp_gpu::ram_pressure`) tracks `min(avail_phys, avail_commit)` across four tiers (`Normal`, `Moderate < 4 GiB`, `High < 2 GiB`, `Critical < 1 GiB`), automatically scaling and trimming spare D3D12 upload/readback heaps, stream pager warm pools, mip/snapshot buffers, DirectStorage caches, and `mimalloc` arenas before pagefile thrashing or commit exhaustion occurs.
 
-The log reports frame intervals of 65 ms or more after startup. Search for `hitch: frame interval` and `DLSS frame generation: paused`. Times are in milliseconds. The preparation, wait and presentation counters can overlap, so adding them can overstate the delay.
+The log reports frame intervals of 65 ms or more after startup. Search for `hitch: frame interval`, `ram_pressure` (in `card memory summary`), and `DLSS frame generation: paused`. Times are in milliseconds. The preparation, wait and presentation counters can overlap, so adding them can overstate the delay.
 
 Each hitch report shows the time and volume of data copied from the game's memory during preparation (`copies_ms`, `copies_mb`). `copyback_ms` measures time spent comparing and copying results back, and `copyback_mb` counts the data that changed. Both pairs measure activity between consecutive presents. Worker activity can cross frame boundaries, so compare several reports from the same view before attributing a slowdown to copying or streaming.
 
@@ -219,7 +219,8 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | Variable | Effect |
 | --- | --- |
 | `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
-| `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU copies when free system memory drops below 768 MiB. Off by default. Host copies may take more memory and run slower. |
+| `LARP_RAM_FLOOR_MB=512` | Reserve an extra safety margin (in MiB) subtracted from `min(avail_phys, avail_commit)` when evaluating dynamic RAM/commit pressure tiers (`Moderate`/`High`/`Critical`). Default `0`. |
+| `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU card mirrors when effective host memory headroom drops below 768 MiB (also gated automatically when `ram_pressure` enters `High`/`Critical`). Off by default. |
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
 | `LARP_THIN_PRIORITY=normal-unthrottled` | Keep translator threads at normal priority while requesting the same Windows power policy as the default demand mode. Use this to test priority inheritance separately from power throttling. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
@@ -235,7 +236,7 @@ Scheduling, pipeline retention and long-frame diagnostics incorporate work from 
 
 ## Build from source
 
-Install Rust via rustup, Visual Studio Build Tools with the C++ x64 workload and Windows SDK, and an x64 DirectX Shader Compiler. This checkout specifies its Rust toolchain in `rust-toolchain.toml`. Set `DXC` to select a specific compiler. The launcher also needs Node.js 24, pnpm 11 and WebView2. Install NSIS for the Windows installer.
+Install Rust via rustup, either Visual Studio Build Tools (C++ x64 workload + Windows SDK for `x86_64-pc-windows-msvc`) or WinLibs MinGW-w64 UCRT (`x86_64-pc-windows-gnu`, using `--locked`), and an x64 DirectX Shader Compiler (`dxc.exe`). This checkout specifies its Rust toolchain in `rust-toolchain.toml`. Set `DXC` to select a specific compiler binary. The launcher also needs Node.js 24, pnpm 11 and WebView2. Install NSIS for the Windows installer.
 
 Run checks from the repository root in PowerShell. The launcher check installs the locked dependencies and builds the web UI before compiling the Tauri tests. These checks do not require game files.
 

@@ -787,8 +787,21 @@ impl Drop for Kept {
     }
 }
 
+#[inline]
+const fn queue_budget(level: larp_gpu::ram_pressure::RamLevel) -> u64 {
+    level.scale_usize(QUEUE_BYTES as usize) as u64
+}
+
 impl Store {
     fn keep(&'static self, bytes: &[u8]) -> Option<Kept> {
+        self.keep_for_level(bytes, larp_gpu::ram_pressure::level())
+    }
+
+    fn keep_for_level(
+        &'static self,
+        bytes: &[u8],
+        level: larp_gpu::ram_pressure::RamLevel,
+    ) -> Option<Kept> {
         if !self.writing.load(Acquire) {
             return None;
         }
@@ -796,10 +809,15 @@ impl Store {
             self.over_cap.fetch_add(1, Relaxed);
             return None;
         }
+        let budget = queue_budget(level);
+        if budget == 0 {
+            self.dropped.fetch_add(1, Relaxed);
+            return None;
+        }
         // A rejected reservation must never consume another producer's room.
         let n = bytes.len() as u64;
         let reserved = self.pending.fetch_update(Relaxed, Relaxed, |used| {
-            used.checked_add(n).filter(|&total| total <= QUEUE_BYTES)
+            used.checked_add(n).filter(|&total| total <= budget)
         });
         if reserved.is_err() {
             self.dropped.fetch_add(1, Relaxed);
@@ -816,6 +834,47 @@ impl Store {
         data.extend_from_slice(bytes);
         Some(Kept { data, store: self })
     }
+
+    fn trim_queue_to(&self, target_bytes: usize, shrink: bool) -> usize {
+        let mut drained = Vec::new();
+        {
+            let Ok(mut queue) = self.queue.try_lock() else {
+                return 0;
+            };
+            if target_bytes == 0 {
+                drained.extend(queue.drain(..));
+            } else {
+                let mut queued: usize = queue.iter().map(|e| e.bytes.data.len()).sum();
+                while queued > target_bytes {
+                    let Some(entry) = queue.pop_back() else {
+                        break;
+                    };
+                    queued = queued.saturating_sub(entry.bytes.data.len());
+                    drained.push(entry);
+                }
+            }
+            if shrink {
+                queue.shrink_to_fit();
+            }
+        }
+        let freed: usize = drained.iter().map(|e| e.bytes.data.len()).sum();
+        if !drained.is_empty() {
+            self.dropped.fetch_add(drained.len() as u64, Relaxed);
+        }
+        drop(drained);
+        freed
+    }
+}
+
+pub(super) fn trim(level: larp_gpu::ram_pressure::RamLevel) {
+    if !level.is_low() {
+        return;
+    }
+    let Some(store) = STORE.get() else {
+        return;
+    };
+    let target = level.scale_usize(QUEUE_BYTES as usize);
+    store.trim_queue_to(target, level.is_critical());
 }
 
 impl Wanted<'_> {
@@ -1479,4 +1538,85 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pressure_scales_queue_admission_and_draining_keeps_pending_consistent() {
+        use larp_gpu::ram_pressure::RamLevel;
+
+        static LOCAL: LazyLock<Store> = LazyLock::new(|| Store::new(Path::new(""), u64::MAX));
+        let store = &*LOCAL;
+        let file = fake_file("G:\\data\\pressure.rpf");
+        let wanted = |offset, len| Wanted {
+            key: fake_key(&file, offset, len),
+            file: &file,
+        };
+
+        assert_eq!(queue_budget(RamLevel::Normal), 256 << 20);
+        assert_eq!(queue_budget(RamLevel::Moderate), 128 << 20);
+        assert_eq!(queue_budget(RamLevel::High), 64 << 20);
+        assert_eq!(queue_budget(RamLevel::Critical), 0);
+
+        // Critical skips optional disk-cache queueing completely without charging bytes.
+        assert!(store.keep_for_level(&[0xAB; 16], RamLevel::Critical).is_none());
+        assert!(store.keep_for_level(&[], RamLevel::Critical).is_none());
+        assert_eq!(store.pending.load(Relaxed), 0);
+        assert_eq!(store.dropped.load(Relaxed), 2);
+
+        // Moderate (128 MiB) and High (64 MiB) enforce scaled admission ceilings.
+        let moderate_cap = queue_budget(RamLevel::Moderate);
+        store.pending.store(moderate_cap - 4, Relaxed);
+        assert!(store.keep_for_level(&[1; 8], RamLevel::Moderate).is_none());
+        assert!(store.keep_for_level(&[1; 4], RamLevel::High).is_none());
+        let exact_mod = store
+            .keep_for_level(&[1; 4], RamLevel::Moderate)
+            .expect("fits Moderate cap");
+        assert_eq!(store.pending.load(Relaxed), moderate_cap);
+        let normal_room = store
+            .keep_for_level(&[2; 8], RamLevel::Normal)
+            .expect("Normal still has headroom above Moderate");
+        assert_eq!(store.pending.load(Relaxed), moderate_cap + 8);
+        drop((exact_mod, normal_room));
+        assert_eq!(
+            store.pending.fetch_sub(moderate_cap - 4, Relaxed),
+            moderate_cap - 4
+        );
+        assert_eq!(store.pending.load(Relaxed), 0);
+
+        // Queue 4 entries (4096 B) plus 1 unqueued in-flight Kept (512 B) and verify
+        // partial and critical draining preserve exact store.pending accounting.
+        for i in 0..4u64 {
+            let kept = store
+                .keep_for_level(&[i as u8; 1024], RamLevel::Normal)
+                .expect("admitted");
+            wanted(i * 1024, 1024).put(kept);
+        }
+        let in_flight = store
+            .keep_for_level(&[9; 512], RamLevel::Normal)
+            .expect("in-flight kept");
+        assert_eq!(store.queue.lock().unwrap().len(), 4);
+        assert_eq!(store.pending.load(Relaxed), 4096 + 512);
+
+        let freed_partial = store.trim_queue_to(2048, false);
+        assert_eq!(freed_partial, 2048);
+        {
+            let q = store.queue.lock().unwrap();
+            assert_eq!(q.len(), 2);
+            assert_eq!(q[0].bytes.data[0], 0);
+            assert_eq!(q[1].bytes.data[0], 1);
+        }
+        assert_eq!(store.pending.load(Relaxed), 2048 + 512);
+
+        let freed_critical = store.trim_queue_to(
+            RamLevel::Critical.scale_usize(QUEUE_BYTES as usize),
+            true,
+        );
+        assert_eq!(freed_critical, 2048);
+        {
+            let q = store.queue.lock().unwrap();
+            assert!(q.is_empty());
+            assert_eq!(q.capacity(), 0);
+        }
+        assert_eq!(store.pending.load(Relaxed), 512);
+        drop(in_flight);
+        assert_eq!(store.pending.load(Relaxed), 0);
+    }
 }

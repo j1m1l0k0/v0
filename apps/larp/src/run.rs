@@ -62,6 +62,7 @@ pub fn run(
     // physical memory: one run's memory map).
     drop(prepared);
     drop(original);
+    crate::collect_allocator(true);
     larp_hle::runtime::set_main_image(image.base());
     larp_hle::runtime::set_image_path(image.base(), exe);
     larp_hle::modules::kernel::set_title_args(exe, title_args);
@@ -259,6 +260,8 @@ pub fn run(
     let _pad_release = PadReleaseGuard;
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
+    larp_hle::modules::dstorage::register_ram_pressure();
+    larp_gpu::ram_pressure::on_trim(crate::on_ram_pressure_trim);
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     larp_loader::report_crashes();

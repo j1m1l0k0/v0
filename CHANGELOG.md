@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased (vodka-ng) - Intel Arc A770 native D3D12 support, launcher Intel GPU policy & Dynamic RAM Pressure Controller
+
+**Upgrading from v0.7.2–v0.7.5?** Keep your existing shader cache. Non-Intel shader translation and PSO cache formats remain **100% compatible with v0.7.2–v0.7.5** (`v072_cache_compat` verified), while Intel hardware/wave capability bits participate deterministically in Intel shader cache keys.
+
+### Intel Arc A770 (`0x8086:0x56A0`) native Windows D3D12 support
+- **Centralized GPU capability policy (`crates/larp-shader/src/caps.rs`):** Decouple PCI hardware identity (`GpuIdentity`, `IntelGeneration::{Alchemist, Battlemage, Other}`) and execution wave support (`WaveCapabilities`) from derived shader/runtime capabilities (`GpuCapabilities`) under `#![forbid(unsafe_code)]`. Gate off Battlemage-only optimizations (`rcp_one_step`, `native_max_min`, `geometry_float_cuts`, `mesh_alloc`) on Alchemist (`0x56A0`) while enabling verified Xe-HPG paths (`heap_first_lane`, `table_words`, `masked_operands`, `point_loads`, `precise_fma`, `native_f16_trunc`, `offset_guard_base`).
+- **SIMD16/SIMD32 wave lowering & PSV0 replacement safety:** Add Intel wave/bitcode lowering passes (`emit/by_hash/narrow_waves.rs`, `emit/by_hash/rows16.rs`, `emit/bitcode/masked.rs`) and enforce strict PSV0, root-signature, and resource-binding validation on replacement shaders with automatic fallback to translated shaders.
+- **Launcher Intel GPU governance & PC Setup check:** Recognize Intel (`0x8086`) as `Status::Ok` (green status indicator) in Windows PC Setup, automatically disable and disregard all NVIDIA-only features and runtimes (`dlss`, `dlss-rr`, `dlss-nr`, `dlss-nr-compat`, `dlss-latewarp`, `streamline`, `mfg-unlocker`, `reflex`, `frame_warp`) when running on Intel GPUs, and require **FSR** + **Intel XeSS / XeFG** runtimes.
+
+### Dynamic host RAM & Windows commit pressure controller (`larp_gpu::ram_pressure`)
+- **Unified physical + commit state machine:** Track `effective_headroom = min(ullAvailPhys, ullAvailPageFile)` (less optional `LARP_RAM_FLOOR_MB`) in a lock-free `250 ms` atomic cache ticked every `500 ms` across both `Present` (`Meter::frame`) and `Host::submit` (`host::sweep`, staying active during long loading screens). Implement 4 hysteresis tiers (`Normal >= 4 GiB`, `Moderate < 4 GiB`, `High < 2 GiB`, `Critical < 1 GiB`) with single-sample `Critical` escalation, 2-sample `Moderate`/`High` debounce, `+1 GiB` recovery deadbands, and exponential bounce backoff.
+- **GPU & streaming memory reclamation (`larp-gpu`):** Scale `UPLOAD_SPARES` (`4 -> 1 -> 0`), retire idle/empty `Kind::ReadBack` and `Kind::Shared` D3D12 heaps, shorten `staging` idle retention and safely unpin completed `self.current` upload arenas, and trim `host::SPARE`, `shadow` CPU snapshots, `mips::POOL` (128 MiB largest-first), and oversized `heapfeed` scratch `Vec`s outside locks via `try_lock()`. Unify `pager` warm pool caps on `effective_headroom`, scale `reclaim_kept` batches (`16` / `64` / `256` pages), halt `elastic_tick` growth under low RAM (stepping down immediately at `Critical`), clamp `pipeline::blobs` writer queue to `16 MiB` at `Critical`, extend `cardmem::may_place` up to `f.target()` under low host RAM, and log `ram_pressure` in the 30-second `cardmem` summary. Preserve `sweepfree.rs` 64-submission fence lag and live `xmem`/`copyback` mappings intact.
+- **DirectStorage & `mimalloc` reclamation (`larp-hle`, `apps/larp`):** Scale DirectStorage `inflate_cache` shard budgets, `store` BCPack writer queue admission, and worker TLS `Scratch` retention by `RamLevel`; drain unwritten `store` queue entries and drop DirectStorage staging boost back to the title's requested `32 MiB` floor under `High`/`Critical` (restoring at `Normal`); bind `mi_collect` to reclaim `~230 MiB` of temporary PE buffers immediately after `larp_loader::load` and run rate-limited soft/forced `mimalloc` arena purges on `High`/`Critical` transitions.
+
+### Build & toolchain
+- **Windows GNU (`x86_64-pc-windows-gnu`) parity:** Add `agility.def` import-library generation in `apps/larp/build.rs` and MinGW compiler flag compatibility in `crates/larp-opus/build.rs` so full `--release --locked` Fat-LTO builds succeed on WinLibs MinGW-w64 UCRT as well as MSVC.
+
 ## 0.7.5 - 1-click Reflex 2 Frame Warp runtime installer
 
 **Upgrading from v0.7.2, v0.7.3, or v0.7.4?** Keep your existing shader cache. v0.7.5 preserves **100% of existing CPU VSH5 shader translations and cached PSO blobs** with **zero full shader rebuild**.

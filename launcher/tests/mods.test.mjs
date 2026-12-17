@@ -64,7 +64,13 @@ test('only recommend packages needed by the selected GPU and features', () => {
   const plan = (vendorId, overrides) => runtimePlan(packages, { vendorId }, { ...settings, ...overrides }).recommended.map(p => p.id)
   assert.deepEqual(plan(0x1002), ['agility', 'sdl', 'fsr'])
   assert.deepEqual(plan(0x1002, { upscaler: 'dlss', generator: 'dlss', generation: '2x', unlocker: true, frameWarp: 'on' }), ['agility', 'sdl', 'fsr'])
-  assert.deepEqual(plan(0x8086, { upscaler: 'xess' }), ['agility', 'sdl', 'xess'])
+  // An Intel GPU has no NVIDIA stack: FSR and XeSS/XeFG are mandatory and the
+  // NVIDIA runtimes are never recommended, even when DLSS is selected.
+  assert.deepEqual(plan(0x8086, { upscaler: 'xess' }), ['agility', 'sdl', 'fsr', 'xess'])
+  assert.deepEqual(plan(0x8086, { upscaler: 'dlss', generator: 'dlss', generation: '2x', unlocker: true, frameWarp: 'on' }),
+    ['agility', 'sdl', 'fsr', 'xess'])
+  const intel = runtimePlan(packages, { vendorId: 0x8086 }, settings)
+  assert.deepEqual(intel.optional, [])
   assert.deepEqual(plan(0x10de, { upscaler: 'off' }), ['agility', 'sdl'])
   assert.deepEqual(plan(0x10de, { rr: 'on', int8: true, frameWarp: 'on', generation: '3x', unlocker: true }),
     ['agility', 'sdl', 'dlss', 'dlss-int8', 'dlss-rr', 'dlss-latewarp', 'streamline', 'mfg'])

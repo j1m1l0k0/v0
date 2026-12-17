@@ -355,6 +355,30 @@ pub(super) enum Rule {
 
 const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
 
+/// Compute programs without cross-lane requirements or LDS that declare `[WaveSize(16)]`
+/// on Intel SIMD16 hosts to relieve SIMD32 GRF spills (`set_host_narrow_waves`).
+pub(super) const NARROW_WAVES: &[u64] = include!("by_hash/narrow_waves.rs");
+
+pub(super) fn narrow_waves() -> bool {
+    narrow_waves_of(current_hash())
+}
+
+fn narrow_waves_of(h: u64) -> bool {
+    super::host_narrow_waves(h, NARROW_WAVES)
+}
+
+/// Console wave32 compute programs lowered as two host waves of 16 lanes (`with_rows`)
+/// on Intel SIMD16 hosts (`set_host_rows16`).
+pub(super) const ROWS16: &[u64] = include!("by_hash/rows16.rs");
+
+pub(super) fn rows16() -> bool {
+    rows16_of(current_hash())
+}
+
+fn rows16_of(h: u64) -> bool {
+    super::host_rows16(h, ROWS16)
+}
+
 /// Optimization profile selected for a single program by hash (`PROFILES` or
 /// `LARP_SHADER_PROFILES`), trading cross-block CSE, hoisting, and
 /// rematerialization against Wave32 register pressure and occupancy.
@@ -970,6 +994,14 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     if stripped_gone_of(h) {
         f.u64(6);
+        any = true;
+    }
+    if narrow_waves_of(h) {
+        f.u64(18);
+        any = true;
+    }
+    if rows16_of(h) {
+        f.u64(20);
         any = true;
     }
     any |= feed_water_fallback(&mut f, h);

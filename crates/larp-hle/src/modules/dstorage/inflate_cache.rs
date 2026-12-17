@@ -66,6 +66,52 @@ impl Shard {
         self.used += cost;
         self.data.insert(key, (value, false));
     }
+
+    fn trim_to_into(
+        &mut self,
+        target_bytes: usize,
+        shrink_containers: bool,
+        evicted: &mut Vec<Arc<Vec<u8>>>,
+    ) -> usize {
+        let mut freed = 0usize;
+        while self.used > target_bytes || (target_bytes == 0 && !self.order.is_empty()) {
+            let Some(old) = self.order.pop_front() else {
+                self.used = 0;
+                break;
+            };
+            if target_bytes > 0
+                && let Some((_, referenced)) = self.data.get_mut(&old)
+                && std::mem::take(referenced)
+            {
+                self.order.push_back(old);
+                continue;
+            }
+            if let Some((old_val, _)) = self.data.remove(&old) {
+                let cap = old_val.capacity();
+                self.used = self.used.saturating_sub(cap);
+                freed += cap;
+                evicted.push(old_val);
+            }
+        }
+        if target_bytes == 0 && !self.data.is_empty() {
+            for (_, (old_val, _)) in self.data.drain() {
+                freed += old_val.capacity();
+                evicted.push(old_val);
+            }
+            self.used = 0;
+        }
+        if shrink_containers {
+            self.data.shrink_to_fit();
+            self.order.shrink_to_fit();
+        }
+        freed
+    }
+
+    #[cfg(test)]
+    fn trim_to(&mut self, target_bytes: usize, shrink_containers: bool) -> usize {
+        let mut evicted = Vec::new();
+        self.trim_to_into(target_bytes, shrink_containers, &mut evicted)
+    }
 }
 
 fn budget_mb(ram: Option<u64>) -> usize {
@@ -77,7 +123,7 @@ fn budget_mb(ram: Option<u64>) -> usize {
     }
 }
 
-fn budget() -> usize {
+fn base_shard_budget() -> usize {
     #[cfg(test)]
     if let Some(limit) = tests::LIMIT.get() {
         return limit;
@@ -94,8 +140,14 @@ fn budget() -> usize {
     })
 }
 
+#[inline]
+fn effective_shard_budget(level: larp_gpu::ram_pressure::RamLevel) -> usize {
+    level.scale_usize(base_shard_budget())
+}
+
+static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
+
 fn shard(key: &Key) -> &'static Mutex<Shard> {
-    static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
     let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
     let seed = match key.source {
         Source::File {
@@ -104,6 +156,21 @@ fn shard(key: &Key) -> &'static Mutex<Shard> {
         Source::Memory(bytes) => u64::from_le_bytes(bytes[..8].try_into().unwrap()),
     };
     &shards[(seed.wrapping_mul(0x9e3779b97f4a7c15) >> 60) as usize]
+}
+
+pub(super) fn trim(level: larp_gpu::ram_pressure::RamLevel) {
+    let Some(shards) = CACHE.get() else {
+        return;
+    };
+    let target = effective_shard_budget(level);
+    let shrink = level.is_low();
+    let mut evicted = Vec::new();
+    for bucket in shards {
+        if let Ok(mut shard) = bucket.try_lock() {
+            shard.trim_to_into(target, shrink, &mut evicted);
+        }
+        evicted.clear();
+    }
 }
 
 fn count(hit: bool, size: usize, memory: bool) {
@@ -165,7 +232,10 @@ impl Entry<'_> {
 /// handle. A new open always receives a fresh generation, even at the same
 /// path and object address. Memory sources can be overwritten between reads.
 pub(super) fn serve(request: &Request) -> Option<Result<Entry<'_>, HRESULT>> {
-    serve_with_limit(request, budget())
+    serve_with_limit(
+        request,
+        effective_shard_budget(larp_gpu::ram_pressure::level()),
+    )
 }
 
 fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>, HRESULT>> {
@@ -852,5 +922,61 @@ pub(super) mod tests {
         }
         assert_ne!(original, other);
         assert_ne!(original, key(2));
+    }
+
+    #[test]
+    fn trim_to_respects_second_chance_on_partial_budgets_and_flushes_referenced_on_critical() {
+        use larp_gpu::ram_pressure::RamLevel;
+
+        LIMIT.set(Some(64));
+        assert_eq!(effective_shard_budget(RamLevel::Normal), 64);
+        assert_eq!(effective_shard_budget(RamLevel::Moderate), 32);
+        assert_eq!(effective_shard_budget(RamLevel::High), 16);
+        assert_eq!(effective_shard_budget(RamLevel::Critical), 0);
+        LIMIT.set(None);
+
+        let mut cache = Shard::default();
+        for i in 0..4 {
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 32);
+        }
+        assert_eq!(cache.used, 32);
+
+        // Mark keys 0 and 2 hot (referenced = true); Moderate (50% = 16 B) must evict cold 1 and 3.
+        assert!(cache.get(&key(0)).is_some());
+        assert!(cache.get(&key(2)).is_some());
+        let evicted = cache.trim_to(RamLevel::Moderate.scale_usize(32), false);
+        assert_eq!(evicted, 16);
+        assert_eq!(cache.used, 16);
+        assert_eq!(cache.order.len(), 2);
+        assert!(!cache.data.contains_key(&key(1)));
+        assert!(!cache.data.contains_key(&key(3)));
+        assert!(cache.data.contains_key(&key(0)));
+        assert!(cache.data.contains_key(&key(2)));
+
+        // Re-touch key 0; High (25% = 8 B, shrink_containers = true) evicts key 2 and keeps key 0.
+        assert!(cache.get(&key(0)).is_some());
+        let evicted = cache.trim_to(RamLevel::High.scale_usize(32), true);
+        assert_eq!(evicted, 8);
+        assert_eq!(cache.used, 8);
+        assert_eq!(cache.order.len(), 1);
+        assert!(cache.data.contains_key(&key(0)));
+        assert!(!cache.data.contains_key(&key(2)));
+
+        // Insert key 4 and touch both keys so every live entry has referenced == true.
+        // Critical (target_bytes == 0, shrink_containers = true) must flush all entries in one pass.
+        cache.insert(key(4), Arc::new(vec![4; 8]), 16);
+        assert!(cache.get(&key(0)).is_some());
+        let in_flight = cache.get(&key(4)).unwrap();
+        assert_eq!(cache.used, 16);
+
+        let evicted = cache.trim_to(RamLevel::Critical.scale_usize(32), true);
+        assert_eq!(evicted, 16);
+        assert_eq!(cache.used, 0);
+        assert!(cache.order.is_empty());
+        assert!(cache.data.is_empty());
+        assert_eq!(cache.order.capacity(), 0);
+        assert_eq!(cache.data.capacity(), 0);
+        // An already-cloned Arc held by an in-flight worker stays intact.
+        assert_eq!(in_flight.as_slice(), &[4; 8]);
     }
 }

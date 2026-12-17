@@ -218,6 +218,13 @@ struct File {
     tuavs: Vec<(u8, u8, u32, u8)>,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
+    /// Optional Intel-specific variant (`<shader-replace>/intel/<hash>.<stage>.dxil`).
+    intel: Option<Box<File>>,
+    /// True when this entry exists only under `intel/` with no portable file beside it;
+    /// non-Intel adapters skip it and use the normal translation.
+    intel_only: bool,
+    /// True when this `File` itself came from `intel/`.
+    is_intel_variant: bool,
 }
 
 impl File {
@@ -353,6 +360,209 @@ fn face_rig_supported(amd: bool, wine: bool, wave: u32, null: u32, heap_view: u3
     amd && wine && wave == 64 && null == 999_999 && heap_view == 606_783
 }
 
+/// Whether `LARP_INTEL_SHADERS` / `LARP_SHADER_REPLACE` names an explicit off value.
+fn off_value(value: &str) -> bool {
+    let value = value.trim();
+    ["0", "off", "none", "false"]
+        .iter()
+        .any(|off| value.eq_ignore_ascii_case(off))
+}
+
+/// Whether `intel/` replacement variants are enabled (`LARP_INTEL_SHADERS` overrides host vendor).
+pub(crate) fn intel_set_wanted(env: Option<&str>, host_is_intel: bool) -> bool {
+    match env.map(str::trim) {
+        Some(v) if off_value(v) => false,
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => {
+            true
+        }
+        _ => host_is_intel,
+    }
+}
+
+/// Parses `LARP_INTEL_SKIP` into valid 16-digit lowercase hex shader hashes and rejected tokens.
+pub(crate) fn intel_skips(value: &str) -> (Vec<u64>, Vec<&str>) {
+    let (mut hashes, mut invalid) = (Vec::new(), Vec::new());
+    for word in value
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|w| !w.is_empty())
+    {
+        if word.len() == 16
+            && word.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Ok(h) = u64::from_str_radix(word, 16)
+        {
+            hashes.push(h);
+            continue;
+        }
+        invalid.push(word);
+    }
+    (hashes, invalid)
+}
+
+/// Skipped 64-bit hashes for `larp_shader::emit::set_host_narrow_waves`, or `None` when
+/// `LARP_INTEL_SHADERS` turns Intel shader forms off.
+pub(crate) fn intel_translation_skips(shaders: Option<&str>, skip: &str) -> Option<Vec<u64>> {
+    if shaders.is_some_and(off_value) {
+        return None;
+    }
+    Some(intel_skips(skip).0)
+}
+
+/// Skipped 64-bit hashes for `larp_shader::emit::set_host_rows16`, or `None` when
+/// `LARP_INTEL_WAVES` or `LARP_INTEL_SHADERS` is off.
+pub(crate) fn intel_rows(
+    waves: Option<&str>,
+    shaders: Option<&str>,
+    skip: &str,
+) -> Option<Vec<u64>> {
+    if waves.is_some_and(off_value) {
+        return None;
+    }
+    intel_translation_skips(shaders, skip)
+}
+
+fn intel_skipped(hash: ReplacementHash) -> bool {
+    static SKIPS: OnceLock<Vec<u64>> = OnceLock::new();
+    SKIPS
+        .get_or_init(|| {
+            let value = std::env::var("LARP_INTEL_SKIP").unwrap_or_default();
+            let (hashes, other) = intel_skips(&value);
+            for word in other {
+                tracing::warn!(
+                    word,
+                    "LARP_INTEL_SKIP: expects 16-digit shader hashes, ignoring invalid token"
+                );
+            }
+            hashes
+        })
+        .contains(&hash.0)
+}
+
+/// An `intel/` hand-written form verified bit-identical to the translation on a fixed interface.
+struct HandForm {
+    hash: u64,
+    switch: &'static str,
+    user: &'static [(u32, RootType)],
+    absent: &'static [RootType],
+    srvs: &'static [u8],
+    halves: Option<(u32, &'static [u32])>,
+}
+
+const HAND_FORMS: [HandForm; 2] = [
+    HandForm {
+        hash: 0xeae3_498e_6553_afa8,
+        switch: "LARP_HAND_EAE3",
+        user: &[
+            (4, RootType::Table),
+            (5, RootType::Table),
+            (6, RootType::Other(USER_GROUP_BASE)),
+        ],
+        absent: &[],
+        srvs: &[SLOT_TABLES, SLOT_SHIFTS],
+        halves: None,
+    },
+    HandForm {
+        hash: 0xf842_5d3c_03df_62a0,
+        switch: "LARP_HAND_F842",
+        user: &[(4, RootType::Table)],
+        absent: &[RootType::Other(USER_GROUP_BASE)],
+        srvs: &[SLOT_TABLES],
+        halves: Some((4, &[0, 8, 16])),
+    },
+];
+
+fn hand_form(hash: ReplacementHash) -> Option<&'static HandForm> {
+    HAND_FORMS.iter().find(|h| h.hash == hash.0)
+}
+
+fn hand_switch_on(value: Option<&str>) -> bool {
+    value.is_none_or(|v| !off_value(v))
+}
+
+fn hand_form_wanted(hash: ReplacementHash) -> bool {
+    let Some(h) = hand_form(hash) else {
+        return true;
+    };
+    hand_switch_on(std::env::var(h.switch).ok().as_deref())
+}
+
+/// Validates that `host`'s translated binding interface matches the exact layout
+/// expected by an Intel hand-written replacement (`larc-a770` `hand_check`).
+fn hand_check(h: &HandForm, host: &HostShader) -> Result<(), String> {
+    if host.user_data_dwords() < 8 {
+        return Err(format!(
+            "{} user-data dwords, the form declares 8",
+            host.user_data_dwords()
+        ));
+    }
+    for &(index, root) in h.user {
+        match host.user_data.iter().find(|u| u.index == index) {
+            Some(u) if u.root == root => {}
+            Some(u) => {
+                return Err(format!(
+                    "user-data dword {index} is {:?}, the form reads it as {root:?}",
+                    u.root
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "no user-data dword {index}, the form reads it as {root:?}"
+                ));
+            }
+        }
+    }
+    for root in h.absent {
+        if let Some(u) = host.user_data.iter().find(|u| u.root == *root) {
+            return Err(format!(
+                "user-data dword {} is {root:?}, which the form does not read",
+                u.index
+            ));
+        }
+    }
+    for s in h.srvs {
+        if !host.root_srvs.contains(s) {
+            return Err(format!("no root SRV t{s} space1, which the form reads"));
+        }
+    }
+    match h.halves {
+        None if !host.half_views.is_empty() => Err(format!(
+            "half places {:?}, the form reads none",
+            host.half_views
+        )),
+        None => Ok(()),
+        Some((index, dwords)) => {
+            let Some(slot) = host
+                .user_data
+                .iter()
+                .find(|u| u.index == index)
+                .map(|u| u.slot)
+            else {
+                return Err(format!("no user-data dword {index} for the half places"));
+            };
+            match dwords.iter().find(|&&d| {
+                !host
+                    .half_views
+                    .iter()
+                    .any(|&(s, p)| s == slot && p / 8 == d / 8)
+            }) {
+                Some(d) => Err(format!(
+                    "table dword {d} is not a half place ({:?}); the form reads it as one",
+                    host.half_views
+                )),
+                None => Ok(()),
+            }
+        }
+    }
+}
+
+fn intel_in_use(hash: ReplacementHash) -> bool {
+    !intel_skipped(hash)
+        && hand_form_wanted(hash)
+        && intel_set_wanted(
+            std::env::var("LARP_INTEL_SHADERS").ok().as_deref(),
+            larp_shader::host_capabilities().intel,
+        )
+}
+
 // #939 (ly05010419, LarpCity #5603): only bypass the Blackwell workaround
 // for the known structured -O3 build (DXC 1.8.2502.11, cs_6_6, -Qstrip_reflect).
 // load() validates the container and recalculates this digest. Older packs,
@@ -478,7 +688,16 @@ impl Replacements {
     /// must agree. A missing or refused sidecar never falls back to -O3.
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
         let base = self.files.get(&key)?;
-        if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
+        if base.intel_only && !intel_in_use(key.0) {
+            return None;
+        }
+        let chosen = if let Some(intel_var) = base.intel.as_deref().filter(|_| intel_in_use(key.0))
+        {
+            intel_var
+        } else {
+            base
+        };
+        if chosen.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
             return None;
         }
         if key == FACE_RIG && !face_rig_supported(
@@ -490,8 +709,8 @@ impl Replacements {
         ) {
             return None;
         }
-        if !self.needs_sidecar(key, use_od) {
-            return Some(base);
+        if !self.needs_sidecar(key, use_od) || chosen.is_intel_variant {
+            return Some(chosen);
         }
         self.shadow_od
             .get_or_init(|| {
@@ -833,6 +1052,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         );
         false
     });
+    attach_intel_variants(dir, &mut files, &mut refused);
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -1222,8 +1442,69 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
         tsrv_shift_dword: None,
         tuavs: Vec::new(),
         interface: None,
+        intel: None,
+        intel_only: false,
+        is_intel_variant: false,
     };
     Ok(((hash, stage), file))
+}
+
+/// Loads optional Intel-specific DXIL replacements from `<dir>/intel/` (never bundled by default,
+/// validated through the exact same container, stage, `RTS0`, `PSV0`, and sidecar checks).
+fn attach_intel_variants(
+    dir: &Path,
+    files: &mut HashMap<ReplacementKey, File>,
+    refused: &mut u64,
+) {
+    let intel_dir = dir.join("intel");
+    let Ok(entries) = std::fs::read_dir(&intel_dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "dxil"))
+        .collect();
+    paths.sort();
+    for path in paths {
+        match load_file(&path, false) {
+            Ok((key, mut variant)) => {
+                variant.is_intel_variant = true;
+                if let Some(base) = files.get_mut(&key) {
+                    variant.views.clone_from(&base.views);
+                    variant.heap = base.heap;
+                    variant.interface.clone_from(&base.interface);
+                    if let Err(why) = variant.validate_sidecars(false) {
+                        *refused += 1;
+                        tracing::warn!(
+                            file = %path.display(),
+                            "Intel shader replacement variant refused: {why}; portable replacement or translation is used"
+                        );
+                        continue;
+                    }
+                    base.intel = Some(Box::new(variant));
+                } else {
+                    variant.intel_only = true;
+                    if let Err(why) = variant.validate_sidecars(false) {
+                        *refused += 1;
+                        tracing::warn!(
+                            file = %path.display(),
+                            "Intel-only shader replacement refused: {why}; translation is used"
+                        );
+                        continue;
+                    }
+                    files.insert(key, variant);
+                }
+            }
+            Err(why) => {
+                *refused += 1;
+                tracing::warn!(
+                    file = %path.display(),
+                    "Intel shader replacement refused: {why}; translation is used"
+                );
+            }
+        }
+    }
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -1511,12 +1792,32 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         );
         return None;
     }
+    let parsed_hash = ReplacementHash::parse(hash);
+    let hand = parsed_hash
+        .and_then(hand_form)
+        .filter(|_| file.is_intel_variant || file.intel_only);
+    if let Some(h) = hand
+        && let Err(why) = hand_check(h, &with)
+    {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            switch = h.switch,
+            "Intel hand-form replacement refused: {why}; the translation is used"
+        );
+        return None;
+    }
+    let keep_halves = hand.is_some_and(|h| h.halves.is_some());
     *host = with;
     host.dxil = file.bytes.clone();
     // The replacement's own code says how it reads its views: no place is
-    // shown an unsigned twin for it (`crate::halves`).
-    host.half_views.clear();
-    host.half_accesses = 0;
+    // shown an unsigned twin for it (`crate::halves`), except a verified hand
+    // form that explicitly reads half places through those unsigned twins.
+    if !keep_halves {
+        host.half_views.clear();
+        host.half_accesses = 0;
+    }
     // And it takes every entry of its tables as a view's slot alone: none
     // is named by its bytes' place for it
     // (`larp_shader::emit::BYTES_IN_HEAP`).
@@ -1878,7 +2179,142 @@ mod tests {
             tsrv_shift_dword: None,
             tuavs: Vec::new(),
             interface: None,
+            intel: None,
+            intel_only: false,
+            is_intel_variant: false,
         }
+    }
+
+    #[test]
+    fn intel_switches_skips_and_hand_form_interface_checks_work() {
+        use super::{
+            HostShader, HwStage, RootType, SLOT_SHIFTS, SLOT_TABLES, USER_GROUP_BASE, UserData,
+        };
+        assert!(super::intel_set_wanted(None, true));
+        assert!(!super::intel_set_wanted(None, false));
+        assert!(super::intel_set_wanted(Some("1"), false));
+        assert!(!super::intel_set_wanted(Some("0"), true));
+        assert!(!super::intel_set_wanted(Some("off"), true));
+
+        let (skips, bad) = super::intel_skips("c7feccae4e01e454, invalid_token 8bbcbda6008eaa37");
+        assert_eq!(skips, vec![0xc7fe_ccae_4e01_e454, 0x8bbc_bda6_008e_aa37]);
+        assert_eq!(bad, vec!["invalid_token"]);
+
+        assert_eq!(
+            super::intel_translation_skips(Some("0"), "c7feccae4e01e454"),
+            None
+        );
+        assert_eq!(
+            super::intel_rows(Some("0"), Some("1"), "c7feccae4e01e454"),
+            None
+        );
+        assert_eq!(
+            super::intel_rows(None, Some("1"), "c7feccae4e01e454"),
+            Some(vec![0xc7fe_ccae_4e01_e454])
+        );
+
+        let eae3 = super::hand_form(ReplacementHash(0xeae3_498e_6553_afa8)).unwrap();
+        let mut host = HostShader {
+            stage: HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: vec![
+                UserData {
+                    index: 4,
+                    slot: 0,
+                    root: RootType::Table,
+                    dword: 0,
+                },
+                UserData {
+                    index: 5,
+                    slot: 1,
+                    root: RootType::Table,
+                    dword: 0,
+                },
+                UserData {
+                    index: 6,
+                    slot: 0,
+                    root: RootType::Other(USER_GROUP_BASE),
+                    dword: 0,
+                },
+                UserData {
+                    index: 7,
+                    slot: 0,
+                    root: RootType::Constants,
+                    dword: 0,
+                },
+            ],
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: vec![SLOT_TABLES, SLOT_SHIFTS],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
+        };
+        assert!(super::hand_check(eae3, &host).is_ok());
+        // Missing required root SRV must refuse the hand form so normal translation runs:
+        host.root_srvs.pop();
+        assert!(super::hand_check(eae3, &host).is_err());
+    }
+
+    #[test]
+    fn intel_only_replacements_are_isolated_from_non_intel_adapters() {
+        use std::collections::HashMap;
+        let key = (ReplacementHash(0x1d44_a723_bdeb_bf27), "compute");
+        let mut intel_only_file = test_file(0x77);
+        intel_only_file.intel_only = true;
+        intel_only_file.is_intel_variant = true;
+
+        let empty = Replacements {
+            files: HashMap::new(),
+            shadow_od: OnceLock::new(),
+        };
+        let with_intel_only = Replacements {
+            files: [(key, intel_only_file)].into(),
+            shadow_od: OnceLock::new(),
+        };
+
+        let nv_profile = larp_shader::HostGpuProfile {
+            identity: larp_shader::GpuIdentity::new(larp_shader::VENDOR_NVIDIA, 0x2484),
+            runtime: larp_shader::GraphicsRuntime::NativeWindowsD3d12,
+            waves: larp_shader::WaveCapabilities::configure(32, 32, None),
+            capabilities: larp_shader::GpuCapabilities::select(
+                larp_shader::GpuIdentity::new(larp_shader::VENDOR_NVIDIA, 0x2484),
+                larp_shader::GraphicsRuntime::NativeWindowsD3d12,
+            ),
+        };
+        larp_shader::with_host_profile(nv_profile, || {
+            assert!(with_intel_only.active(key, false).is_none());
+            assert_eq!(with_intel_only.identity(false), empty.identity(false));
+        });
+
+        let a770_id =
+            larp_shader::GpuIdentity::new(larp_shader::VENDOR_INTEL, larp_shader::DEVICE_INTEL_ARC_A770);
+        let a770_profile = larp_shader::HostGpuProfile {
+            identity: a770_id,
+            runtime: larp_shader::GraphicsRuntime::NativeWindowsD3d12,
+            waves: larp_shader::WaveCapabilities::configure(16, 32, None),
+            capabilities: larp_shader::GpuCapabilities::select(
+                a770_id,
+                larp_shader::GraphicsRuntime::NativeWindowsD3d12,
+            ),
+        };
+        larp_shader::with_host_profile(a770_profile, || {
+            assert_eq!(with_intel_only.active(key, false).unwrap().bytes, [0x77]);
+            assert_ne!(with_intel_only.identity(false), empty.identity(false));
+        });
     }
 
     #[test]
@@ -2120,6 +2556,9 @@ mod tests {
             tsrvs: Vec::new(),
             tsrv_shift_dword: None,
             tuavs,
+            intel: None,
+            intel_only: false,
+            is_intel_variant: false,
         };
         let mut promoted_file = make_file("2dc364df5d3278b8.compute.dxil", vec![(128, 0, 0)], Vec::new());
         let plain_file = make_file("1111222233334444.compute.dxil", Vec::new(), Vec::new());

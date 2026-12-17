@@ -83,8 +83,23 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+        self.expired_after(finished, now, IDLE_MS)
+    }
+
+    fn expired_after(&mut self, finished: u64, now: u64, idle_ms: u64) -> bool {
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms
+    }
+}
+
+fn trim_policy(level: crate::ram_pressure::RamLevel) -> (usize, u64) {
+    use crate::ram_pressure::RamLevel;
+    match level {
+        RamLevel::Normal => (MAX_IDLE_ARENAS, IDLE_MS),
+        RamLevel::Moderate => (MAX_IDLE_ARENAS / 2, IDLE_MS / 2),
+        RamLevel::High => (0, 1_000),
+        RamLevel::Critical => (0, 0),
     }
 }
 
@@ -168,21 +183,39 @@ impl<B> Staging<B> {
         }
     }
 
-    /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
-    /// Keeps the current arena ready for the next cut. The caller drops the
-    /// returned buffers outside its lock.
+    /// Takes spare arenas beyond the pressure-scaled idle limit or idle timeout.
+    /// Under `High` or `Critical` pressure, also unpins `self.current` once all
+    /// cuts are submitted, its fence has completed, and it has been idle for
+    /// `idle_ms`. The caller drops the returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
+        self.trim_with_level(finished, now, crate::ram_pressure::level())
+    }
+
+    fn trim_with_level(
+        &mut self,
+        finished: u64,
+        now: u64,
+        level: crate::ram_pressure::RamLevel,
+    ) -> Vec<B> {
+        let (max_idle, idle_ms) = trim_policy(level);
         let mut idle = 0usize;
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
             if Some(i) == self.current {
+                if let Some(arena) = slot.as_mut()
+                    && arena.usage.expired_after(finished, now, idle_ms)
+                    && level.is_low()
+                {
+                    self.current = None;
+                    released.push(slot.take().unwrap().buffer);
+                }
                 continue;
             }
             let Some(arena) = slot.as_mut() else {
                 continue;
             };
             if arena.usage.reusable(finished) {
-                if arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
+                if arena.usage.expired_after(finished, now, idle_ms) || idle >= max_idle {
                     released.push(slot.take().unwrap().buffer);
                 } else {
                     idle += 1;
@@ -192,7 +225,7 @@ impl<B> Staging<B> {
         while self.arenas.last().is_some_and(Option::is_none) {
             self.arenas.pop();
         }
-        if self.arenas.is_empty() && self.arenas.capacity() > MAX_IDLE_ARENAS {
+        if self.arenas.is_empty() && (self.arenas.capacity() > MAX_IDLE_ARENAS || level.is_low()) {
             self.arenas.shrink_to_fit();
         }
         released
@@ -496,5 +529,75 @@ mod tests {
         assert_eq!(staging.arenas.len(), 9);
         assert!(staging.arenas[0].is_none());
         assert!(staging.arenas[4].is_none());
+    }
+
+    #[test]
+    fn pressure_trim_scales_spares_and_unpins_completed_idle_current_only_when_safe() {
+        use crate::ram_pressure::RamLevel;
+
+        let make_arena = |id: usize, waiting: u32, sent_in: u64, idle_since: Option<u64>| {
+            Some(Arena {
+                buffer: id,
+                data: std::ptr::null_mut(),
+                used: ARENA / 2,
+                usage: Usage { waiting, sent_in, idle_since },
+            })
+        };
+
+        // Moderate caps non-current idle spares to 2 and shortens idle timeout to 2,500 ms,
+        // while keeping `current` pinned.
+        let mut staging = Staging {
+            arenas: vec![
+                make_arena(0, 0, 5, Some(1_000)),
+                make_arena(1, 0, 5, Some(1_000)),
+                make_arena(2, 0, 5, Some(1_000)),
+                make_arena(3, 0, 5, Some(1_000)),
+            ],
+            current: Some(0),
+            name: "moderate test",
+            made: |_, _| {},
+        };
+        assert_eq!(staging.trim_with_level(5, 2_000, RamLevel::Moderate), vec![3]);
+        assert_eq!(staging.current, Some(0));
+        assert_eq!(staging.trim_with_level(5, 3_500, RamLevel::Moderate), vec![1, 2]);
+        assert_eq!(staging.current, Some(0));
+
+        // High drops all non-current reusable arenas immediately, but never unpins `current`
+        // while a cut piece is waiting (`waiting > 0`) or GPU work is in flight (`sent_in > finished`).
+        let mut high = Staging {
+            arenas: vec![
+                make_arena(10, 1, 5, None),
+                make_arena(11, 0, 5, Some(1_000)),
+            ],
+            current: Some(0),
+            name: "high test",
+            made: |_, _| {},
+        };
+        assert_eq!(high.trim_with_level(5, 1_100, RamLevel::High), vec![11]);
+        assert_eq!(high.current, Some(0));
+        // Even Critical must not unpin `current` while `waiting > 0` or `sent_in > finished`.
+        assert!(high.trim_with_level(5, 5_000, RamLevel::Critical).is_empty());
+        high.taken(Some(0), 8);
+        assert!(high.trim_with_level(7, 5_000, RamLevel::Critical).is_empty());
+        assert_eq!(high.current, Some(0));
+
+        // Once fence 8 finishes: High waits 1,000 ms before unpinning `current`.
+        assert!(high.trim_with_level(8, 5_000, RamLevel::High).is_empty());
+        assert_eq!(high.current, Some(0));
+        assert!(high.trim_with_level(8, 5_999, RamLevel::High).is_empty());
+        assert_eq!(high.trim_with_level(8, 6_000, RamLevel::High), vec![10]);
+        assert_eq!(high.current, None);
+        assert!(high.arenas.is_empty());
+
+        // Critical unpins completed `current` immediately (0 ms idle timeout).
+        let mut critical = Staging {
+            arenas: vec![make_arena(20, 0, 9, None)],
+            current: Some(0),
+            name: "critical test",
+            made: |_, _| {},
+        };
+        assert_eq!(critical.trim_with_level(9, 100, RamLevel::Critical), vec![20]);
+        assert_eq!(critical.current, None);
+        assert!(critical.arenas.is_empty());
     }
 }

@@ -811,22 +811,44 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Releases idle upload arenas of the feed and of its shards ([`shards`]).
+fn shrink_idle_vec<T>(v: &mut Vec<T>, high_cap: usize, critical: bool) {
+    if critical {
+        v.shrink_to_fit();
+    } else if v.capacity() > high_cap {
+        v.shrink_to(high_cap);
+    }
+}
+
+/// Releases idle upload arenas of the feed and of its shards ([`shards`]),
+/// and under `High` / `Critical` RAM pressure shrinks oversized scratch vectors.
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let mut released = match FEED.try_lock() {
-        Ok(mut feed) => feed.staging.trim(finished, now).len(),
-        Err(_) => return,
-    };
+    let level = crate::ram_pressure::level();
+    let low = level.is_low();
+    let critical = level.is_critical();
+    let mut released = Vec::new();
+    if let Ok(mut feed) = FEED.try_lock() {
+        released.extend(feed.staging.trim(finished, now));
+        if low {
+            feed.trim_idle_buffers(critical);
+        }
+    }
     for shard in shards() {
         if let Ok(mut shard) = shard.try_lock() {
-            released += shard.staging.trim(finished, now).len();
+            released.extend(shard.staging.trim(finished, now));
+            if low {
+                shard.trim_idle_buffers(critical);
+            }
         }
     }
     if let Ok(mut sc) = SUBMIT_COALESCE.try_lock() {
-        released += sc.staging.trim(finished, now).len();
+        released.extend(sc.staging.trim(finished, now));
+        if low {
+            sc.trim_idle_buffers(critical);
+        }
     }
-    if released != 0 {
-        tracing::debug!(arenas = released, "fed graphics heap: released idle upload arenas");
+    if !released.is_empty() {
+        tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
+        drop(released);
     }
 }
 
@@ -970,6 +992,19 @@ impl Feed {
             self.pending_min_at = self.pending_min_at.min(w.at);
             self.pending_max_end = self.pending_max_end.max(w.at + u64::from(w.len));
         }
+    }
+
+    fn trim_idle_buffers(&mut self, critical: bool) {
+        if self.pending_small.is_empty() {
+            self.scratch.clear();
+        }
+        shrink_idle_vec(&mut self.pending_small, 1_024, critical);
+        shrink_idle_vec(&mut self.scratch, 64 << 10, critical);
+        self.coalesced_blocks.clear();
+        shrink_idle_vec(&mut self.coalesced_blocks, 1_024, critical);
+        self.block_buf.clear();
+        shrink_idle_vec(&mut self.block_buf, 16 << 10, critical);
+        shrink_idle_vec(&mut self.queued, 256, critical);
     }
 
     /// Flushes `pending_small` into `self.queued` as coalesced sequential
@@ -1288,6 +1323,17 @@ struct Shard {
     counts: [u64; 2 * EVENTS + 6],
 }
 
+impl Shard {
+    fn trim_idle_buffers(&mut self, critical: bool) {
+        if self.pending_small.is_empty() {
+            self.scratch.clear();
+        }
+        shrink_idle_vec(&mut self.pending_small, 512, critical);
+        shrink_idle_vec(&mut self.scratch, 64 << 10, critical);
+        shrink_idle_vec(&mut self.queued, 256, critical);
+    }
+}
+
 /// Submitter-side coalescer for sharded small writes (`written_sharded`).
 /// Lives behind its own mutex so coalescing, gap bridging, and upload-staging
 /// bursts run completely outside `FEED` and all 8 `Shard` locks.
@@ -1303,6 +1349,33 @@ struct SubmitCoalescer {
     queued_spans: Vec<(u64, u64, u64)>,
     cards_own_gen: u64,
     cards_own: Option<Arc<Vec<(usize, usize)>>>,
+}
+
+impl SubmitCoalescer {
+    fn trim_idle_buffers(&mut self, critical: bool) {
+        self.writes.clear();
+        shrink_idle_vec(&mut self.writes, 1_024, critical);
+        self.overlap_writes.clear();
+        shrink_idle_vec(&mut self.overlap_writes, 256, critical);
+        for buf in &mut self.scratch_pool {
+            buf.clear();
+            shrink_idle_vec(buf, 64 << 10, critical);
+        }
+        if critical {
+            self.scratch_pool.clear();
+            self.scratch_pool.shrink_to_fit();
+        }
+        self.blocks.clear();
+        shrink_idle_vec(&mut self.blocks, 1_024, critical);
+        self.block_buf.clear();
+        shrink_idle_vec(&mut self.block_buf, 16 << 10, critical);
+        self.skip_ranges.clear();
+        shrink_idle_vec(&mut self.skip_ranges, 256, critical);
+        self.conflict_seqs.clear();
+        shrink_idle_vec(&mut self.conflict_seqs, 256, critical);
+        self.queued_spans.clear();
+        shrink_idle_vec(&mut self.queued_spans, 256, critical);
+    }
 }
 
 static SUBMIT_COALESCE: Mutex<SubmitCoalescer> = Mutex::new(SubmitCoalescer {
@@ -5108,5 +5181,90 @@ mod tests {
         let mut multi = vec![(10, 1), (30, 3)];
         merge_in_seq(&mut multi, [vec![(20, 2)], vec![(5, 0), (25, 4)]], |x| x.0);
         assert_eq!(multi, [(5, 0), (10, 1), (20, 2), (25, 4), (30, 3)]);
+    }
+
+    #[test]
+    fn pressure_trim_shrinks_oversized_coalescer_and_shard_buffers_preserving_live_entries() {
+        let mut feed_state = Feed {
+            heap: None,
+            before_fill: 0,
+            direct: 0,
+            queued: Vec::with_capacity(4_096),
+            pending_small: Vec::with_capacity(65_536),
+            pending_min_at: 0,
+            pending_max_end: 4,
+            coalesced_blocks: Vec::with_capacity(65_536),
+            scratch: Vec::with_capacity(SCRATCH_CAP),
+            block_buf: Vec::with_capacity(MAX_SPAN_BYTES as usize),
+            staging: Staging::new("feed trim test", |_, _| {}),
+            cards_own: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            regions: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            model: None,
+            #[cfg(feature = "diagnostics")]
+            follow: Follow::new(),
+        };
+        feed_state.scratch.extend_from_slice(&[0xAB; 4]);
+        feed_state.pending_small.push(SmallWrite { at: 0, scratch_off: 0, len: 4 });
+        feed_state.trim_idle_buffers(false);
+        assert!(feed_state.pending_small.capacity() <= 2_048);
+        assert!(feed_state.coalesced_blocks.capacity() <= 2_048);
+        assert!(feed_state.scratch.capacity() <= 128 << 10);
+        assert_eq!(&feed_state.scratch[..], &[0xAB; 4]);
+        feed_state.pending_small.clear();
+        feed_state.trim_idle_buffers(true);
+        assert_eq!(feed_state.pending_small.capacity(), 0);
+        assert_eq!(feed_state.coalesced_blocks.capacity(), 0);
+        assert_eq!(feed_state.scratch.capacity(), 0);
+        assert_eq!(feed_state.block_buf.capacity(), 0);
+
+        let mut shard = Shard {
+            staging: Staging::new("shard trim test", |_, _| {}),
+            queued: Vec::with_capacity(4_096),
+            pending_small: Vec::with_capacity(16_384),
+            scratch: Vec::with_capacity(SHARD_SCRATCH_CAP),
+            pending_min_at: 16,
+            pending_max_end: 24,
+            counts: [0; 2 * EVENTS + 6],
+        };
+        shard.scratch.extend_from_slice(&[0x5Au8; 8]);
+        shard.pending_small.push(ShardedSmallWrite { at: 16, seq: 1, scratch_off: 0, len: 8, shard: 0 });
+
+        shard.trim_idle_buffers(false);
+        assert!(shard.pending_small.capacity() <= 1_024);
+        assert!(shard.scratch.capacity() <= 128 << 10);
+        assert_eq!(shard.pending_small.len(), 1);
+        assert_eq!(&shard.scratch[..], &[0x5Au8; 8]);
+
+        shard.pending_small.clear();
+        shard.trim_idle_buffers(true);
+        assert_eq!(shard.pending_small.capacity(), 0);
+        assert_eq!(shard.scratch.capacity(), 0);
+        assert_eq!(shard.queued.capacity(), 0);
+
+        let mut sc = SubmitCoalescer {
+            staging: Staging::new("sc trim test", |_, _| {}),
+            writes: Vec::with_capacity(65_536),
+            overlap_writes: Vec::with_capacity(16_384),
+            scratch_pool: (0..4).map(|_| Vec::with_capacity(SHARD_SCRATCH_CAP)).collect(),
+            blocks: Vec::with_capacity(65_536),
+            block_buf: Vec::with_capacity(MAX_SPAN_BYTES as usize),
+            skip_ranges: Vec::with_capacity(4_096),
+            conflict_seqs: Vec::with_capacity(4_096),
+            queued_spans: Vec::with_capacity(4_096),
+            cards_own_gen: 0,
+            cards_own: None,
+        };
+        sc.trim_idle_buffers(false);
+        assert!(sc.writes.capacity() <= 2_048);
+        assert!(sc.blocks.capacity() <= 2_048);
+        assert!(sc.scratch_pool.iter().all(|b| b.capacity() <= 128 << 10));
+
+        sc.trim_idle_buffers(true);
+        assert_eq!(sc.writes.capacity(), 0);
+        assert_eq!(sc.blocks.capacity(), 0);
+        assert_eq!(sc.scratch_pool.capacity(), 0);
+        assert_eq!(sc.block_buf.capacity(), 0);
     }
 }

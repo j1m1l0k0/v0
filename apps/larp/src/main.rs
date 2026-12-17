@@ -57,6 +57,7 @@ unsafe extern "C" {
     // Exported by the mimalloc library the `mimalloc` crate links (without
     // its `extended` feature the binding is not re-exported).
     fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+    fn mi_collect(force: bool);
 }
 
 /// Sets mimalloc's defaults (DarlingLucia / MiniXS tuning above). Defaults
@@ -68,6 +69,85 @@ fn tune_allocator() {
     unsafe {
         mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
         mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+    }
+}
+
+/// Minimum interval between forced process-wide mimalloc arena purges while
+/// sustained at [`larp_gpu::ram_pressure::RamLevel::Critical`].
+const FORCE_COLLECT_COOLDOWN_MS: u64 = 5_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CollectAction {
+    None,
+    Soft,
+    Force,
+}
+
+fn decide_allocator_collect(
+    previous: larp_gpu::ram_pressure::RamLevel,
+    current: larp_gpu::ram_pressure::RamLevel,
+    last_force_ms: u64,
+    now_ms: u64,
+) -> (CollectAction, u64) {
+    use larp_gpu::ram_pressure::RamLevel;
+    match current {
+        RamLevel::Normal | RamLevel::Moderate => (CollectAction::None, last_force_ms),
+        RamLevel::High => {
+            if current > previous {
+                (CollectAction::Soft, last_force_ms)
+            } else {
+                (CollectAction::None, last_force_ms)
+            }
+        }
+        RamLevel::Critical => {
+            if current > previous
+                || last_force_ms == 0
+                || now_ms.saturating_sub(last_force_ms) >= FORCE_COLLECT_COOLDOWN_MS
+            {
+                (CollectAction::Force, now_ms)
+            } else {
+                (CollectAction::None, last_force_ms)
+            }
+        }
+    }
+}
+
+fn allocator_clock_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    // Offset by 1 so 0 strictly means "never forced".
+    (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64).saturating_add(1)
+}
+
+pub(crate) fn collect_allocator(force: bool) {
+    #[cfg(windows)]
+    // SAFETY: `mi_collect` is thread-safe and exported by the linked mimalloc v3 global allocator.
+    unsafe {
+        mi_collect(force);
+    }
+    #[cfg(not(windows))]
+    let _ = force;
+}
+
+pub(crate) fn on_ram_pressure_trim(level: larp_gpu::ram_pressure::RamLevel) {
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+    static LAST_FORCE_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_LEVEL: AtomicU8 =
+        AtomicU8::new(larp_gpu::ram_pressure::RamLevel::Normal.as_u8());
+
+    let previous = larp_gpu::ram_pressure::RamLevel::from_u8(
+        LAST_LEVEL.swap(level.as_u8(), Relaxed),
+    );
+    let now_ms = allocator_clock_ms();
+    let last_force_ms = LAST_FORCE_MS.load(Relaxed);
+    let (action, next_force_ms) =
+        decide_allocator_collect(previous, level, last_force_ms, now_ms);
+    if next_force_ms != last_force_ms {
+        LAST_FORCE_MS.store(next_force_ms, Relaxed);
+    }
+    match action {
+        CollectAction::None => {}
+        CollectAction::Soft => collect_allocator(false),
+        CollectAction::Force => collect_allocator(true),
     }
 }
 
@@ -401,5 +481,70 @@ mod tests {
         let text = help.to_string();
         assert!(text.split_whitespace().any(|word| word == "nvprofile"), "{text}");
         assert!(text.contains("nv-profile"), "{text}");
+    }
+
+    #[test]
+    fn allocator_collect_triggers_on_upward_pressure_and_critical_cooldown() {
+        use larp_gpu::ram_pressure::RamLevel;
+
+        // Normal and Moderate never collect.
+        assert_eq!(
+            decide_allocator_collect(RamLevel::Normal, RamLevel::Normal, 0, 1_000),
+            (CollectAction::None, 0)
+        );
+        assert_eq!(
+            decide_allocator_collect(RamLevel::Normal, RamLevel::Moderate, 0, 1_000),
+            (CollectAction::None, 0)
+        );
+        assert_eq!(
+            decide_allocator_collect(RamLevel::Moderate, RamLevel::Moderate, 0, 2_000),
+            (CollectAction::None, 0)
+        );
+
+        // Transitioning upward into High does a soft purge once; sustained High does nothing.
+        assert_eq!(
+            decide_allocator_collect(RamLevel::Moderate, RamLevel::High, 0, 3_000),
+            (CollectAction::Soft, 0)
+        );
+        assert_eq!(
+            decide_allocator_collect(RamLevel::High, RamLevel::High, 0, 4_000),
+            (CollectAction::None, 0)
+        );
+
+        // Transitioning upward into Critical forces collection and records timestamp.
+        let (act, last) = decide_allocator_collect(RamLevel::High, RamLevel::Critical, 0, 4_500);
+        assert_eq!((act, last), (CollectAction::Force, 4_500));
+
+        // Sustained Critical respects the 5_000 ms cooldown.
+        assert_eq!(
+            decide_allocator_collect(RamLevel::Critical, RamLevel::Critical, last, 5_500),
+            (CollectAction::None, 4_500)
+        );
+        assert_eq!(
+            decide_allocator_collect(RamLevel::Critical, RamLevel::Critical, last, 9_499),
+            (CollectAction::None, 4_500)
+        );
+        let (act, last) =
+            decide_allocator_collect(RamLevel::Critical, RamLevel::Critical, last, 9_500);
+        assert_eq!((act, last), (CollectAction::Force, 9_500));
+
+        // Stepping down from Critical -> High -> Moderate -> Normal does not re-collect,
+        // while a fresh upward transition into Critical forces again immediately.
+        assert_eq!(
+            decide_allocator_collect(RamLevel::Critical, RamLevel::High, last, 10_500),
+            (CollectAction::None, 9_500)
+        );
+        assert_eq!(
+            decide_allocator_collect(RamLevel::High, RamLevel::Moderate, last, 11_500),
+            (CollectAction::None, 9_500)
+        );
+        assert_eq!(
+            decide_allocator_collect(RamLevel::Moderate, RamLevel::Normal, last, 12_500),
+            (CollectAction::None, 9_500)
+        );
+        assert_eq!(
+            decide_allocator_collect(RamLevel::High, RamLevel::Critical, last, 11_000),
+            (CollectAction::Force, 11_000)
+        );
     }
 }

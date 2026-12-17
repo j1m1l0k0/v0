@@ -559,6 +559,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         committed_mb,
         pc_ram_free_mb,
         pc_commit_free_mb,
+        ram_pressure = crate::ram_pressure::level().as_str(),
         free_in_layer_heaps_mb = free,
         card_mb = mb(f.used),
         budget_mb = mb(f.budget),
@@ -625,18 +626,24 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
+    let host_ram_low = crate::ram_pressure::is_low() || crate::heaps::low_ram();
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
     let Some(f) = look.figures else { return true };
-    if bytes > placement_room_since(f, look.placed, upscaler_on()) {
+    if bytes > placement_room_since_for(f, look.placed, upscaler_on(), host_ram_low) {
         return false;
     }
     look.placed += bytes;
     true
 }
 
+#[cfg(test)]
 fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
-    placement_cap(f.budget, upscaler).saturating_sub(f.used.saturating_add(placed))
+    placement_room_since_for(f, placed, upscaler, false)
+}
+
+fn placement_room_since_for(f: Figures, placed: u64, upscaler: bool, host_ram_low: bool) -> u64 {
+    placement_cap_for(f, upscaler, host_ram_low).saturating_sub(f.used.saturating_add(placed))
 }
 
 /// What the copies leave on a card under [`SHARE_UNDER`] for Ray
@@ -655,6 +662,24 @@ const UPSCALER_ROOM: u64 = 512 << 20;
 fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     let cap = budget / 10 * 8;
     if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
+}
+
+/// Under `High`/`Critical` host RAM or commit pressure, allow `Placeable`
+/// copies to use remaining safe VRAM headroom up to [`Figures::target`]
+/// (preserving [`UPSCALER_ROOM`] on `<` [`SHARE_UNDER`] cards) rather than
+/// spilling optional `L0` buffers into an already starved host commit charge.
+fn placement_cap_for(f: Figures, upscaler: bool, host_ram_low: bool) -> u64 {
+    let normal = placement_cap(f.budget, upscaler);
+    if host_ram_low {
+        let ceiling = if upscaler && f.budget < SHARE_UNDER {
+            f.target().saturating_sub(UPSCALER_ROOM)
+        } else {
+            f.target()
+        };
+        normal.max(ceiling).min(f.target())
+    } else {
+        normal
+    }
 }
 
 /// Whether Ray Reconstruction or frame generation is on, so takes card
@@ -676,9 +701,10 @@ pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
 }
 
 fn placement_room() -> u64 {
+    let host_ram_low = crate::ram_pressure::is_low() || crate::heaps::low_ram();
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
-    look.figures.map_or(0, |f| placement_room_since(f, look.placed, upscaler_on()))
+    look.figures.map_or(0, |f| placement_room_since_for(f, look.placed, upscaler_on(), host_ram_low))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -738,10 +764,150 @@ pub(crate) const PLACED_SMALL_SAVED: usize = 8;
 const COUNTS: usize = 9;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+/// Cumulative bytes of kept mip cache textures evicted since startup (monotonic, never reset by [`line`]).
+static TOTAL_EVICTED_MIP_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Counts `n` of `what` (one of the constants above).
 pub(crate) fn add(what: usize, n: u64) {
     COUNT[what].fetch_add(n, Relaxed);
+    if what == KEPT_DROPPED_BYTES {
+        TOTAL_EVICTED_MIP_BYTES.fetch_add(n, Relaxed);
+    }
+}
+
+/// Centralized GPU memory budget snapshot distinguishing physical VRAM,
+/// OS/WDDM available budget, target budget margin, allocated & resident pools,
+/// sparse virtual reservation vs. physical commitment, evicted cache bytes,
+/// and host staging memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MemoryBudgetSnapshot {
+    /// Physical dedicated VRAM on the adapter (e.g. ~16 GiB on Intel Arc A770).
+    pub physical_vram_bytes: u64,
+    /// Available memory budget reported by DXGI (or clamped by `--card-budget`).
+    pub available_budget_bytes: u64,
+    /// Unclamped OS/WDDM budget reported by DXGI (`QueryVideoMemoryInfo`).
+    pub system_budget_bytes: u64,
+    /// Target ceiling after safety margin for driver, display, and runtime overhead.
+    pub target_budget_bytes: u64,
+    /// Streaming heap free-space reserve held near target.
+    pub reserve_bytes: u64,
+    /// Total process local VRAM usage as counted by DXGI.
+    pub system_used_bytes: u64,
+    /// Total device-local memory tracked across `hostmem` pools + layer heaps.
+    pub allocated_card_bytes: u64,
+    /// Resident D3D12MA streamed-texture heap bytes (`texheap`).
+    pub resident_texheap_bytes: u64,
+    /// Reserved virtual address space across D3D12 sparse/reserved buffers (`sparse`).
+    pub reserved_virtual_bytes: u64,
+    /// Physically backed 64 KiB tile chunks mapped into sparse buffers (`sparse`).
+    pub sparse_resident_bytes: u64,
+    /// Cumulative bytes of cached mip resources evicted under budget pressure.
+    pub evicted_mip_bytes: u64,
+    /// Host/system staging, upload, and readback allocations (`Place::Host`).
+    pub host_staging_bytes: u64,
+}
+
+impl MemoryBudgetSnapshot {
+    /// Pure constructor for unit-testing budget invariants without a live device.
+    pub(crate) fn from_parts(
+        physical_vram_bytes: u64,
+        figures: Figures,
+        allocated_card_bytes: u64,
+        resident_texheap_bytes: u64,
+        sparse_virtual_and_physical: [u64; 2],
+        evicted_mip_bytes: u64,
+        host_staging_bytes: u64,
+    ) -> Self {
+        Self {
+            physical_vram_bytes,
+            available_budget_bytes: figures.budget,
+            system_budget_bytes: figures.system,
+            target_budget_bytes: figures.target(),
+            reserve_bytes: figures.reserve(),
+            system_used_bytes: figures.used,
+            allocated_card_bytes,
+            resident_texheap_bytes,
+            reserved_virtual_bytes: sparse_virtual_and_physical[0],
+            sparse_resident_bytes: sparse_virtual_and_physical[1],
+            evicted_mip_bytes,
+            host_staging_bytes,
+        }
+    }
+}
+
+/// Samples the current centralized GPU memory budget snapshot if the host device is active.
+pub fn budget_snapshot() -> Option<MemoryBudgetSnapshot> {
+    let host = crate::host::host()?;
+    let figures = figures()?;
+    let account = crate::hostmem::now();
+    let texheap_bytes = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    let sparse = crate::sparse::totals();
+    Some(MemoryBudgetSnapshot::from_parts(
+        host.adapter_memory(),
+        figures,
+        account.total(crate::hostmem::Place::Card),
+        texheap_bytes,
+        sparse,
+        TOTAL_EVICTED_MIP_BYTES.load(Relaxed),
+        account.total(crate::hostmem::Place::Pc),
+    ))
+}
+
+#[cfg(test)]
+mod a770_budget_tests {
+    use super::*;
+
+    #[test]
+    fn arc_a770_16gb_budget_accounts_for_wddm_and_driver_overhead() {
+        // Intel Arc A770 has 16 GiB physical VRAM, while Windows WDDM typically
+        // grants ~14.5-15.2 GiB after display/driver/compositor allocations.
+        let physical_16gb = 16u64 << 30;
+        let wddm_budget = (14u64 << 30) + (512u64 << 20); // 14.5 GiB
+        let f = Figures {
+            budget: wddm_budget,
+            system: wddm_budget,
+            used: 6u64 << 30,
+        };
+        let snap = MemoryBudgetSnapshot::from_parts(
+            physical_16gb,
+            f,
+            5u64 << 30,
+            2u64 << 30,
+            [1024 << 20, 192 << 20], // 1 GiB reserved VA, only 192 MiB physically resident
+            64 << 20,
+            256 << 20,
+        );
+
+        assert!(snap.available_budget_bytes < snap.physical_vram_bytes);
+        assert!(snap.target_budget_bytes < snap.available_budget_bytes);
+        assert!(
+            snap.available_budget_bytes - snap.target_budget_bytes >= MARGIN_LEAST,
+            "target must leave at least 160 MiB driver/runtime margin"
+        );
+        // Virtual reservation is tracked separately from physical residency:
+        assert_eq!(snap.reserved_virtual_bytes, 1024 << 20);
+        assert_eq!(snap.sparse_resident_bytes, 192 << 20);
+        assert!(snap.sparse_resident_bytes < snap.reserved_virtual_bytes);
+        assert!(!f.over_budget());
+        assert_eq!(f.pressure_floor(), 0);
+    }
+
+    #[test]
+    fn budget_pressure_engages_before_exhausting_available_vram() {
+        let budget = 14u64 << 30;
+        let mut f = Figures {
+            budget,
+            system: budget,
+            used: 0,
+        };
+        f.used = f.target() + (16 << 20);
+        assert!(!f.over_budget());
+        assert_eq!(f.pressure_floor(), CARD_OVER_MOST);
+
+        f.used = budget + (1 << 20);
+        assert!(f.over_budget());
+        assert_eq!(f.pressure_floor(), MOST_PRESSURE);
+    }
 }
 
 /// The budget's part of the account's line (`crate::hostmem` `line`), with
@@ -871,6 +1037,34 @@ mod tests {
             assert_eq!(placement_cap(budget, true), budget / 10 * 8, "budget {} MB", budget >> 20);
             assert_eq!(placement_cap(budget, false), budget / 10 * 8);
         }
+    }
+
+    #[test]
+    fn low_host_ram_extends_card_placement_up_to_target_without_exceeding_it() {
+        // 16 GiB Arc A770 (WDDM budget ~14.5 GiB, >= SHARE_UNDER): uses up to target() when host RAM is low.
+        let a770_budget = 14 * GIB + (512 << 20);
+        let a770 = Figures { budget: a770_budget, system: a770_budget, used: 12 * GIB };
+        for upscaler in [false, true] {
+            assert_eq!(placement_cap_for(a770, upscaler, false), placement_cap(a770_budget, upscaler));
+            assert_eq!(placement_room_since_for(a770, 0, upscaler, false), 0, "12 GiB > 80% of 14.5 GiB");
+            assert_eq!(placement_cap_for(a770, upscaler, true), a770.target());
+            assert_eq!(placement_room_since_for(a770, 0, upscaler, true), a770.target() - 12 * GIB);
+            assert!(placement_cap_for(a770, upscaler, true) <= a770.target());
+        }
+
+        // < 10 GiB card (7.1 GiB budget) preserves UPSCALER_ROOM below target() when upscaler is active.
+        let small = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 6 * GIB };
+        assert_eq!(placement_cap_for(small, false, false), placement_cap(EIGHT_GB_BUDGET, false));
+        assert_eq!(placement_cap_for(small, true, false), placement_cap(EIGHT_GB_BUDGET, true));
+        assert_eq!(placement_cap_for(small, false, true), small.target());
+        assert_eq!(placement_cap_for(small, true, true), small.target() - UPSCALER_ROOM);
+        assert!(placement_cap_for(small, true, true) > placement_cap_for(small, true, false));
+        assert!(placement_cap_for(small, true, true) <= small.target());
+
+        // Tiny synthetic budgets never exceed target() under low host RAM.
+        let tiny = Figures { budget: 512 << 20, system: 512 << 20, used: 0 };
+        assert!(placement_cap_for(tiny, false, true) <= tiny.target());
+        assert!(placement_cap_for(tiny, true, true) <= tiny.target());
     }
 
     #[test]
