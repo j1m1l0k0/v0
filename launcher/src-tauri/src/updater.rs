@@ -530,7 +530,7 @@ fn shader_inventory(file: File) -> Result<BTreeSet<PathBuf>> {
     let mut names = BTreeSet::new();
     for i in 0..archive.len() {
         let member = archive.by_index_raw(i)?;
-        let name = member.name().replace('\\', "/");
+        let name = member.name()?.replace('\\', "/");
         let name = name.trim_start_matches("./");
         if member.is_dir() || !name.starts_with("shader-replace/") {
             continue;
@@ -1143,7 +1143,7 @@ mod tests {
             writer.write_all(b"complete").unwrap();
         }
         let mut zip = ZipArchive::new(writer.finish().unwrap()).unwrap();
-        let offset = zip.by_index(2).unwrap().data_start();
+        let offset = zip.by_index(2).unwrap().data_start().unwrap();
         let mut file = zip.into_inner();
         file.seek(SeekFrom::Start(offset)).unwrap();
         file.write_all(b"partial").unwrap();
