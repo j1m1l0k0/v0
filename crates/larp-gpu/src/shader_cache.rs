@@ -16,14 +16,18 @@
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Once, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, CacheKey, ShaderFeatures, VfsShaderCache};
 use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
+
+use crate::shader_progress::{self, Stage};
 
 static CACHE: ShaderCache = ShaderCache::new();
 
@@ -721,6 +725,20 @@ fn read_shader(path: &Path, key: &CacheKey) -> Option<HostShader> {
     read_entry(path, key).map(|(shader, _)| shader)
 }
 
+thread_local! {
+    /// The buffer the pack's entries are read into: `get_into` overwrites it,
+    /// so repeated lookups on one thread reuse its allocation instead of
+    /// asking the allocator for a fresh `Vec` each time. Its contents never
+    /// outlive the lookup: `decode` copies what it keeps.
+    static READ_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The thread's read buffer's capacity, for the reuse test.
+#[cfg(test)]
+fn read_buffer_capacity() -> usize {
+    READ_BUFFER.with_borrow(|bytes| bytes.capacity())
+}
+
 /// One shader cache entry, in whichever cache holds it.
 impl Disk {
     /// The pack's key of a translation: the entry-file key's 32 bytes
@@ -760,14 +778,17 @@ impl Disk {
             Disk::Files(cache) => read_shader(&cache.path_for(key), key),
             Disk::Pack { cache, legacy } => {
                 let at = Self::pack_key(key);
-                let stored = match cache.get(at, ShaderFeatures::all()) {
-                    Ok(stored) => stored,
-                    Err(e) => {
-                        tracing::debug!(error = %e, "shader cache: the pack could not be read");
-                        None
+                let stored = READ_BUFFER.with_borrow_mut(|bytes| {
+                    match cache.get_into(at, ShaderFeatures::all(), bytes) {
+                        Ok(()) => decode(key, bytes.as_slice()),
+                        Err(e) => {
+                            bytes.clear();
+                            tracing::debug!(error = %e, "shader cache: the pack could not be read");
+                            None
+                        }
                     }
-                };
-                if let Some(shader) = stored.as_deref().and_then(|bytes| decode(key, bytes)) {
+                });
+                if let Some(shader) = stored {
                     return Some(shader);
                 }
                 let (shader, bytes) = read_entry(&legacy.as_ref()?.path_for(key), key)?;
@@ -797,6 +818,84 @@ impl Disk {
     }
 }
 
+/// One translation in flight: the callers that missed the same key wait for
+/// it instead of translating it again.
+#[derive(Default)]
+struct Flight {
+    done: Mutex<bool>,
+    wake: Condvar,
+}
+
+/// One cache instance (its address) and one key: two [`ShaderCache`]s in one
+/// process - the tests build several - never wait for each other's flights.
+type FlightKey = (usize, [u8; 32]);
+
+fn flights() -> &'static Mutex<HashMap<FlightKey, Arc<Flight>>> {
+    static FLIGHTS: OnceLock<Mutex<HashMap<FlightKey, Arc<Flight>>>> = OnceLock::new();
+    FLIGHTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Which part of a flight a caller got: the first one leads it, the others
+/// wait for the leader and then look the cache up again.
+enum Role {
+    Leader(Leader),
+    Follower(Arc<Flight>),
+}
+
+/// The leader's guard of its flight: dropping it - also while a panic
+/// unwinds - wakes the waiters and forgets the flight, so no waiter hangs and
+/// none waits forever.
+struct Leader {
+    key: FlightKey,
+}
+
+impl Drop for Leader {
+    fn drop(&mut self) {
+        // The map lock is taken alone, never while holding a waiter's lock.
+        let flight = {
+            let mut flights = flights().lock().unwrap_or_else(|e| e.into_inner());
+            flights.remove(&self.key)
+        };
+        if let Some(flight) = flight {
+            let mut done = flight.done.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            flight.wake.notify_all();
+        }
+    }
+}
+
+/// Joins the flight of `key` of the cache instance at `owner`: the first
+/// caller leads it, the others follow.
+fn join(owner: usize, key: &[u8; 32]) -> Role {
+    let key = (owner, *key);
+    let mut flights = flights().lock().unwrap_or_else(|e| e.into_inner());
+    match flights.get(&key) {
+        Some(flight) => Role::Follower(Arc::clone(flight)),
+        None => {
+            flights.insert(key, Arc::new(Flight::default()));
+            Role::Leader(Leader { key })
+        }
+    }
+}
+
+/// Waits until the flight ends: no busy wait, and a leader that failed or
+/// panicked wakes its waiters too (its [`Leader`] guard).
+fn wait(flight: &Flight) {
+    let mut done = flight.done.lock().unwrap_or_else(|e| e.into_inner());
+    while !*done {
+        done = flight.wake.wait(done).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Ends a translation's progress with its outcome.
+fn settle<T>(progress: shader_progress::Translation, out: Result<T, String>) -> Result<T, String> {
+    match &out {
+        Ok(_) => progress.finish(),
+        Err(_) => progress.fail(),
+    }
+    out
+}
+
 impl ShaderCache {
     fn cached_dxil(&self, key: impl FnOnce() -> CacheKey) -> Option<Vec<u8>> {
         let cache = self.disk.get()?;
@@ -806,43 +905,85 @@ impl ShaderCache {
         cache.read(&key, false).map(|shader| shader.dxil)
     }
 
+    /// Re-entering this for the same key and cache from the same thread (for
+    /// example from inside `translate`) is not supported: the caller would
+    /// wait for its own flight forever.
     fn cached(
         &self,
         container: &[u8],
         key: impl FnOnce() -> CacheKey,
         translate: impl FnOnce(&[u8]) -> Result<HostShader, String>,
     ) -> Result<HostShader, String> {
+        let progress = shader_progress::begin(container.len());
+        progress.stage(Stage::Lookup);
         let Some(cache) = self.disk.get() else {
-            return translate(container);
+            progress.stage(Stage::Translation);
+            return settle(progress, translate(container));
         };
         let key = key();
-        if let Some(shader) = cache.read(&key, true) {
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(at = %cache.place(&key), "shader cache: from the cache");
-            return Ok(shader);
+        let owner = cache as *const Disk as usize;
+        // Identical translations in flight at once share one: the first
+        // caller translates and stores, the others wait for it and look the
+        // cache up again (a leader that failed wakes them too; one of them
+        // then leads). Every caller's lookup is counted.
+        let mut missed = false;
+        loop {
+            if let Some(shader) = cache.read(&key, true) {
+                // The counters are a partition of the lookups: a follower
+                // that already counted its miss must not add a hit on top
+                // when it reads the translation it waited for.
+                if !missed {
+                    progress.cache_hit();
+                }
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                tracing::trace!(at = %cache.place(&key), "shader cache: from the cache");
+                progress.finish();
+                return Ok(shader);
+            }
+            if !missed {
+                missed = true;
+                progress.cache_miss();
+            }
+            match join(owner, key.as_bytes()) {
+                Role::Follower(flight) => wait(&flight),
+                Role::Leader(leader) => {
+                    progress.stage(Stage::Translation);
+                    // Adapted from Whiskey v0.1.1 by @frizzynero (nerofrizzy), GPL-3.0-or-later.
+                    // A write error must never make the runtime's OnceLock retain a failed
+                    // translation, or keep offline preparation from checking the pipeline.
+                    let shader = match translate(container) {
+                        Ok(shader) => shader,
+                        Err(e) => {
+                            progress.fail();
+                            return Err(e);
+                        }
+                    };
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    progress.stage(Stage::Encode);
+                    let bytes = {
+                        let _zone = larp_tracy::zone!("shader cache: encode");
+                        encode(&key, &shader)
+                    };
+                    progress.stage(Stage::Store);
+                    if let Err(error) = cache.store(&key, &bytes) {
+                        self.store_failures.fetch_add(1, Ordering::Relaxed);
+                        self.warn_write.call_once(|| {
+                            tracing::warn!(
+                                at = %cache.place(&key),
+                                %error,
+                                "shader cache: write failed, using the translation in memory"
+                            );
+                        });
+                    } else {
+                        progress.stored(bytes.len());
+                        tracing::trace!(at = %cache.place(&key), "shader cache: translated and cached");
+                    }
+                    drop(leader);
+                    progress.finish();
+                    return Ok(shader);
+                }
+            }
         }
-        // Adapted from Whiskey v0.1.1 by @frizzynero (nerofrizzy), GPL-3.0-or-later.
-        // A write error must never make the runtime's OnceLock retain a failed
-        // translation, or keep offline preparation from checking the pipeline.
-        let shader = translate(container)?;
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        let bytes = {
-            let _zone = larp_tracy::zone!("shader cache: encode");
-            encode(&key, &shader)
-        };
-        if let Err(error) = cache.store(&key, &bytes) {
-            self.store_failures.fetch_add(1, Ordering::Relaxed);
-            self.warn_write.call_once(|| {
-                tracing::warn!(
-                    at = %cache.place(&key),
-                    %error,
-                    "shader cache: write failed, using the translation in memory"
-                );
-            });
-        } else {
-            tracing::trace!(at = %cache.place(&key), "shader cache: translated and cached");
-        }
-        Ok(shader)
     }
 }
 
@@ -1515,24 +1656,234 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_misses_return_whole_shaders_and_leave_one_readable_entry() {
-        let fixture = Fixture::new("writers");
-        // Both callers must have missed before either can publish.
-        let translated = std::sync::Barrier::new(2);
+    fn concurrent_misses_of_one_key_translate_once_and_every_caller_gets_it() {
+        // Single-flight: the callers that miss a key while another translates
+        // it wait for that translation instead of making their own.
+        let before = quiesce();
+        let fixture = Fixture::packed("writers");
+        let calls = AtomicU64::new(0);
+        let entered = AtomicU64::new(0);
+        let start = std::sync::Barrier::new(8);
         std::thread::scope(|scope| {
-            for _ in 0..2 {
+            for _ in 0..8 {
                 scope.spawn(|| {
-                    let result = fixture.load(|| {
-                        translated.wait();
-                        Ok(shader())
-                    });
+                    start.wait();
+                    let result = fixture.cache.cached(
+                        b"container",
+                        || {
+                            entered.fetch_add(1, Ordering::Relaxed);
+                            Fixture::key()
+                        },
+                        |bytes| {
+                            assert_eq!(bytes, b"container");
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            // Keep the flight open until every caller has
+                            // looked the key up: the others must join it.
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(10);
+                            while entered.load(Ordering::Relaxed) < 8 {
+                                assert!(
+                                    std::time::Instant::now() < deadline,
+                                    "the callers never arrived"
+                                );
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                            // And until the last of them has joined it.
+                            std::thread::sleep(std::time::Duration::from_millis(30));
+                            Ok(shader())
+                        },
+                    );
                     assert_eq!(result.unwrap(), shader());
                 });
             }
         });
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "one translation per key");
         assert_eq!(fixture.load(|| panic!("expected a hit")).unwrap(), shader());
-        let shard = fixture.path.parent().unwrap();
-        assert_eq!(std::fs::read_dir(shard).unwrap().count(), 1);
+
+        // Eight callers, one translation: the counters partition the
+        // lookups. A follower that counted its miss must not count the hit
+        // it later reads, or hits + misses would exceed completed.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let after = quiesce();
+            let hits = after.cache_hits - before.cache_hits;
+            let misses = after.cache_misses - before.cache_misses;
+            let completed = after.completed - before.completed;
+            let failures = after.failures - before.failures;
+            if hits + misses <= completed + failures {
+                break;
+            }
+            // The snapshot's loads are not atomic: another test may have
+            // counted a miss between them. Wait for it to finish rather than
+            // reading a torn state, and fail only if the excess is permanent.
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{hits} hits + {misses} misses over {completed} completed + {failures} failures"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_panicking_leader_wakes_its_followers_and_one_takes_over() {
+        let fixture = Arc::new(Fixture::packed("leader-panic"));
+        let calls = Arc::new(AtomicU64::new(0));
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let leader = {
+            let fixture = Arc::clone(&fixture);
+            let calls = Arc::clone(&calls);
+            let entered = Arc::clone(&entered);
+            std::thread::spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    fixture.cache.cached(b"container", Fixture::key, |_| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        entered.wait();
+                        // Give the follower time to join the flight.
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        panic!("translation exploded");
+                    })
+                }));
+                assert!(outcome.is_err(), "the panic unwinds through cached");
+            })
+        };
+        let follower = {
+            let fixture = Arc::clone(&fixture);
+            let calls = Arc::clone(&calls);
+            let entered = Arc::clone(&entered);
+            std::thread::spawn(move || {
+                entered.wait();
+                let result = fixture.cache.cached(b"container", Fixture::key, |_| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(shader())
+                });
+                done_tx.send(result).unwrap();
+            })
+        };
+        let result = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the follower wakes after the leader's panic");
+        assert_eq!(result.unwrap(), shader());
+        leader.join().unwrap();
+        follower.join().unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2, "the follower retranslated");
+    }
+
+    #[test]
+    fn a_failed_store_wakes_followers_that_translate_again() {
+        let fixture = Arc::new(Fixture::new("store-failure-flight"));
+        // Block the entry's publication: its shard path is a regular file.
+        std::fs::write(fixture.path.parent().unwrap(), b"blocked").unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let leader = {
+            let fixture = Arc::clone(&fixture);
+            let calls = Arc::clone(&calls);
+            let entered = Arc::clone(&entered);
+            std::thread::spawn(move || {
+                let result = fixture.cache.cached(b"container", Fixture::key, |_| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    entered.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    Ok(shader())
+                });
+                assert_eq!(result.unwrap(), shader());
+            })
+        };
+        let follower = {
+            let fixture = Arc::clone(&fixture);
+            let calls = Arc::clone(&calls);
+            let entered = Arc::clone(&entered);
+            std::thread::spawn(move || {
+                entered.wait();
+                let result = fixture.cache.cached(b"container", Fixture::key, |_| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(shader())
+                });
+                done_tx.send(result).unwrap();
+            })
+        };
+        let result = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a follower never hangs on a failed store");
+        assert_eq!(result.unwrap(), shader());
+        leader.join().unwrap();
+        follower.join().unwrap();
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            2,
+            "the failed store left nothing to hit, so the follower translated"
+        );
+        assert!(fixture.failures() >= 1, "the store failure was counted");
+    }
+
+    #[test]
+    fn independent_cache_instances_do_not_share_flights() {
+        let first = Arc::new(Fixture::new("flight-a"));
+        let second = Arc::new(Fixture::new("flight-b"));
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let first_thread = {
+            let first = Arc::clone(&first);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            std::thread::spawn(move || {
+                first
+                    .cache
+                    .cached(b"container", Fixture::key, |_| {
+                        entered.wait();
+                        release.wait();
+                        Ok(shader())
+                    })
+                    .unwrap()
+            })
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let second_thread = {
+            let second = Arc::clone(&second);
+            let entered = Arc::clone(&entered);
+            std::thread::spawn(move || {
+                entered.wait();
+                let started = std::time::Instant::now();
+                let result = second
+                    .cache
+                    .cached(b"container", Fixture::key, |_| Ok(shader()));
+                done_tx.send((result, started.elapsed())).unwrap();
+            })
+        };
+        // The first instance's flight stays open until `release`: the second
+        // instance must translate without waiting for it.
+        let (result, elapsed) =
+            match done_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(done) => done,
+                Err(_) => {
+                    release.wait();
+                    panic!("the second cache waited for the first cache's flight");
+                }
+            };
+        assert_eq!(result.unwrap(), shader());
+        assert!(elapsed < std::time::Duration::from_secs(2));
+        release.wait();
+        first_thread.join().unwrap();
+        second_thread.join().unwrap();
+    }
+
+    #[test]
+    fn different_keys_translate_independently() {
+        let fixture = Fixture::new("independent");
+        let calls = AtomicU64::new(0);
+        for rules in [[7u8; 32], [8u8; 32]] {
+            let key = || cache_key(variant_id(Variant::Base), &[3; 32], true, false, &rules, b"container");
+            let result = fixture.cache.cached(b"container", key, |_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(shader())
+            });
+            assert_eq!(result.unwrap(), shader());
+            // Each key is cached on its own: asking again is a hit.
+            assert_eq!(fixture.cache.cached(b"container", key, |_| panic!("expected a hit")).unwrap(), shader());
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -1686,5 +2037,140 @@ mod tests {
         assert_eq!(fixture.cache.hits.load(Ordering::Relaxed), 0);
         assert_eq!(fixture.cache.misses.load(Ordering::Relaxed), 0);
         assert!(legacy.is_file());
+    }
+
+    /// Waits (bounded) until no lookup is active, then reads the snapshot:
+    /// the other tests of this binary translate at the same time.
+    fn quiesce() -> shader_progress::Snapshot {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let snapshot = shader_progress::snapshot();
+            if snapshot.active == 0 {
+                return snapshot;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "lookups never went idle: {snapshot:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn progress_counts_a_lookup_from_begin_to_finish() {
+        let before = shader_progress::snapshot();
+        let translation = shader_progress::begin(128);
+        assert!(shader_progress::snapshot().active >= 1);
+        translation.stage(Stage::Lookup);
+        translation.cache_miss();
+        translation.stage(Stage::Translation);
+        // Our guard is active, so a stage is reported whatever the others do.
+        assert_ne!(shader_progress::snapshot().stage, Stage::Idle);
+        translation.stage(Stage::Encode);
+        translation.stored(64);
+        translation.stage(Stage::Store);
+        translation.finish();
+        let after = quiesce();
+        assert_eq!(after.active, 0);
+        assert_eq!(after.stage, Stage::Idle);
+        assert!(after.completed > before.completed);
+        assert!(after.cache_misses > before.cache_misses);
+        assert!(after.bytes_in >= before.bytes_in + 128);
+        assert!(after.bytes_out >= before.bytes_out + 64);
+        assert!(after.translate_nanos >= before.translate_nanos);
+        // The counters only ever grow.
+        for (earlier, later) in [
+            (before.completed, after.completed),
+            (before.cache_hits, after.cache_hits),
+            (before.cache_misses, after.cache_misses),
+            (before.failures, after.failures),
+            (before.bytes_in, after.bytes_in),
+            (before.bytes_out, after.bytes_out),
+            (before.translate_nanos, after.translate_nanos),
+        ] {
+            assert!(earlier <= later);
+        }
+    }
+
+    #[test]
+    fn progress_counts_failures_and_unfinished_lookups() {
+        let before = quiesce();
+        // A guard dropped unfinished (an early return, a panic) is a failure.
+        let translation = shader_progress::begin(16);
+        translation.stage(Stage::Translation);
+        drop(translation);
+        // And so is one that says it failed.
+        let failed = shader_progress::begin(8);
+        failed.stage(Stage::Lookup);
+        failed.fail();
+        let after = quiesce();
+        assert_eq!(after.active, 0);
+        assert_eq!(after.stage, Stage::Idle);
+        assert!(after.failures >= before.failures + 2);
+        assert!(after.completed >= before.completed);
+    }
+
+    #[test]
+    fn progress_is_consistent_after_concurrent_workers() {
+        let before = quiesce();
+        let workers = 8;
+        let rounds = 16;
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    for _ in 0..rounds {
+                        let translation = shader_progress::begin(32);
+                        translation.stage(Stage::Translation);
+                        translation.cache_miss();
+                        translation.finish();
+                        let abandoned = shader_progress::begin(8);
+                        abandoned.stage(Stage::Lookup);
+                        drop(abandoned);
+                    }
+                });
+            }
+        });
+        let after = quiesce();
+        let finished = (workers * rounds) as u64;
+        assert_eq!(after.active, 0);
+        assert_eq!(after.stage, Stage::Idle);
+        assert!(after.completed >= before.completed + finished);
+        assert!(after.failures >= before.failures + finished);
+        assert!(after.bytes_in >= before.bytes_in + finished * 40);
+    }
+
+    #[test]
+    fn the_pack_read_reuses_its_thread_buffer() {
+        let fixture = Fixture::packed("reuse");
+        let key = Fixture::key();
+        let entry = encode(&key, &shader());
+        fixture
+            .pack()
+            .insert(Disk::pack_key(&key), ShaderFeatures::all(), entry.clone())
+            .unwrap();
+        assert_eq!(fixture.cache.cached_dxil(Fixture::key), Some(shader().dxil));
+        let first = read_buffer_capacity();
+        assert!(first >= entry.len(), "the buffer holds the entry it read");
+
+        // A larger entry grows it, and reads after it keep that capacity.
+        let mut larger = shader();
+        larger.dxil = vec![9; 8192];
+        let other = cache_key(variant_id(Variant::Quad), &[5; 32], true, false, &[9; 32], b"container");
+        let larger_entry = encode(&other, &larger);
+        assert!(larger_entry.len() > entry.len());
+        fixture
+            .pack()
+            .insert(Disk::pack_key(&other), ShaderFeatures::all(), larger_entry.clone())
+            .unwrap();
+        assert_eq!(fixture.cache.cached_dxil(|| other), Some(larger.dxil.clone()));
+        let grown = read_buffer_capacity();
+        assert!(grown >= larger_entry.len());
+        assert!(grown > first);
+
+        // Repeated reads decode the same entry every time.
+        for _ in 0..3 {
+            assert_eq!(fixture.cache.cached_dxil(|| other), Some(larger.dxil.clone()));
+            assert!(read_buffer_capacity() >= grown);
+        }
     }
 }

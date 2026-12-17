@@ -22,6 +22,7 @@ bitflags.workspace = true
 crossbeam-channel.workspace = true
 bytemuck.workspace = true
 dashmap.workspace = true
+zlib-rs.workspace = true
 
 [lints]
 workspace = true

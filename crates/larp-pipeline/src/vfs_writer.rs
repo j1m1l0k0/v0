@@ -16,6 +16,10 @@
 //! `<pak>.lock`, so a second process (or handle) fails with
 //! [`VfsError::Busy`] instead of interleaving appends. Readers do not take
 //! the lock: they only map and validate the footer.
+//!
+//! The queue between the foreground and the writer is bounded twice: by the
+//! [`COMMAND_CAPACITY`] commands of the channel and by [`MAX_QUEUED_BYTES`]
+//! payload bytes, so a burst of large blobs cannot queue gigabytes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::collections::btree_map::Entry;
@@ -23,7 +27,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
@@ -31,7 +35,7 @@ use thiserror::Error;
 
 use crate::pak_format::{
     COMPRESSION_LZ4, COMPRESSION_NONE, FOOTER_SIZE, PakEntry, PakError, PakFooter, align_up_64,
-    find_latest_footer, open_toc, serialize_toc,
+    find_latest_footer, open_toc, payload_crc32, serialize_toc,
 };
 
 /// Commands the writer thread consumes.
@@ -125,6 +129,116 @@ pub const VACUUM_DEAD_RATIO_DIVISOR: u64 = 4;
 /// How many commands may queue between the foreground and the writer.
 const COMMAND_CAPACITY: usize = 1024;
 
+/// How many payload bytes may queue between the foreground and the writer.
+///
+/// The command channel alone bounds the queue by [`COMMAND_CAPACITY`]
+/// commands; with multi-megabyte pipeline blobs that is still gigabytes of
+/// resident memory, so the queued payload bytes are bounded too.
+pub const MAX_QUEUED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Why a reservation of the [`ByteBudget`] was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BudgetError {
+    /// The budget is momentarily exhausted: wait for the writer to drain.
+    Full,
+    /// The writer is gone: waiting would never succeed.
+    Closed,
+}
+
+/// State of a [`ByteBudget`], shared between the foreground handles and the
+/// writer thread.
+#[derive(Debug, Default)]
+struct BudgetState {
+    /// Bytes reserved by queued (or about to be queued) writes.
+    used: u64,
+    /// Set when the writer stopped: waiters give up instead of waiting for
+    /// a drain that will never come.
+    closed: bool,
+}
+
+/// Bounds the payload bytes queued between the foreground and the writer.
+///
+/// A write reserves its payload size before sending its command; the writer
+/// releases it when it consumes the command. A reservation that could never
+/// fit (a single payload larger than the whole budget) is admitted while
+/// nothing else is queued: refusing it would block the writer forever on a
+/// command it can never receive.
+struct ByteBudget {
+    state: Mutex<BudgetState>,
+    condvar: Condvar,
+    max: u64,
+}
+
+impl ByteBudget {
+    fn new(max: u64) -> Self {
+        ByteBudget {
+            state: Mutex::new(BudgetState::default()),
+            condvar: Condvar::new(),
+            max,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BudgetState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether `bytes` fits now: empty always accepts one payload.
+    fn fits(state: &BudgetState, max: u64, bytes: u64) -> bool {
+        bytes == 0 || state.used == 0 || state.used.saturating_add(bytes) <= max
+    }
+
+    /// Blocks until `bytes` fit, then reserves them; `Err` once the budget
+    /// is closed (the writer stopped).
+    fn reserve(&self, bytes: u64) -> Result<(), BudgetError> {
+        let mut state = self.lock();
+        loop {
+            if state.closed {
+                return Err(BudgetError::Closed);
+            }
+            if Self::fits(&state, self.max, bytes) {
+                state.used += bytes;
+                return Ok(());
+            }
+            state = self
+                .condvar
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    /// Reserves `bytes` without waiting.
+    fn try_reserve(&self, bytes: u64) -> Result<(), BudgetError> {
+        let mut state = self.lock();
+        if state.closed {
+            return Err(BudgetError::Closed);
+        }
+        if !Self::fits(&state, self.max, bytes) {
+            return Err(BudgetError::Full);
+        }
+        state.used += bytes;
+        Ok(())
+    }
+
+    /// Releases a reservation: the command carrying those bytes was consumed
+    /// (or failed to be sent).
+    fn release(&self, bytes: u64) {
+        let mut state = self.lock();
+        state.used = state.used.saturating_sub(bytes);
+        drop(state);
+        self.condvar.notify_all();
+    }
+
+    /// Wakes every blocked write: the writer is gone, nothing will drain.
+    fn close(&self) {
+        let mut state = self.lock();
+        state.closed = true;
+        drop(state);
+        self.condvar.notify_all();
+    }
+}
+
 /// Handle to the writer thread.
 ///
 /// The API the reader and the tests use:
@@ -146,6 +260,8 @@ pub struct VfsWriter {
     _lock: File,
     /// Commands to the writer thread.
     pub(crate) tx: Sender<WriterCommand>,
+    /// Payload-byte budget of the queue, shared with the writer thread.
+    budget: Arc<ByteBudget>,
     /// Bumped on every atomic vacuum, so mapped readers remap.
     pub(crate) generation: Arc<AtomicU64>,
     /// Counters shared with the writer thread.
@@ -165,6 +281,14 @@ impl VfsWriter {
     /// An existing file is scanned for the newest valid footer and its TOC is
     /// loaded, later entries for the same key replacing earlier ones.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, VfsError> {
+        Self::open_with_budget(path, MAX_QUEUED_BYTES)
+    }
+
+    /// [`Self::open`] with an explicit payload-byte budget of the queue.
+    fn open_with_budget(
+        path: impl Into<PathBuf>,
+        max_queued_bytes: u64,
+    ) -> Result<Self, VfsError> {
         let path = path.into();
         larp_core::ensure_outside_repo(&path)?;
         if let Some(parent) = path.parent()
@@ -196,6 +320,7 @@ impl VfsWriter {
             ..WriterStats::default()
         }));
         let (tx, rx) = crossbeam_channel::bounded(COMMAND_CAPACITY);
+        let budget = Arc::new(ByteBudget::new(max_queued_bytes));
         let worker = Worker {
             path: path.clone(),
             file,
@@ -205,6 +330,7 @@ impl VfsWriter {
             pending: Vec::new(),
             generation: Arc::clone(&generation),
             stats: Arc::clone(&stats),
+            budget: Arc::clone(&budget),
         };
         let join = std::thread::Builder::new()
             .name("vfs-writer".to_owned())
@@ -213,6 +339,7 @@ impl VfsWriter {
             path,
             _lock: lock,
             tx,
+            budget,
             generation,
             stats,
             join: Some(join),
@@ -241,29 +368,54 @@ impl VfsWriter {
 
     /// Queues one payload; it reaches the disk at the next batch flush.
     ///
-    /// Blocks while the command channel is full (the writer is the only
-    /// consumer, so this is backpressure, not a deadlock).
+    /// Blocks while the command channel is full or the queued payload bytes
+    /// exceed [`MAX_QUEUED_BYTES`] (the writer is the only consumer, so this
+    /// is backpressure, not a deadlock); returns an error once the writer is
+    /// gone, including when a shutdown wakes the wait.
     pub fn write(&self, entry: PakWrite) -> Result<(), VfsError> {
-        self.tx
-            .send(WriterCommand::Write(entry))
-            .map_err(|_| self.worker_gone())?;
+        let bytes = entry.payload.len() as u64;
+        match self.budget.reserve(bytes) {
+            Ok(()) => {}
+            // The writer stopped while this write was waiting: it was woken
+            // by the shutdown, not drained.
+            Err(BudgetError::Closed) => return Err(VfsError::Stopped),
+            Err(BudgetError::Full) => unreachable!("reserve only returns once it fits"),
+        }
+        if self.tx.send(WriterCommand::Write(entry)).is_err() {
+            self.budget.release(bytes);
+            return Err(self.worker_gone());
+        }
         update_stats(&self.stats, |stats| stats.entries += 1);
         Ok(())
     }
 
     /// [`Self::write`] without waiting for room: the command is refused
-    /// while the channel is full, so a best-effort import can be dropped
-    /// instead of stalling the caller.
+    /// while the channel or the payload-byte budget is full, so a
+    /// best-effort import can be dropped instead of stalling the caller.
     pub fn try_write(&self, entry: PakWrite) -> Result<(), VfsError> {
+        let bytes = entry.payload.len() as u64;
+        match self.budget.try_reserve(bytes) {
+            Ok(()) => {}
+            Err(BudgetError::Full) => {
+                return Err(VfsError::Command(
+                    "the writer queue byte budget is full".to_owned(),
+                ));
+            }
+            Err(BudgetError::Closed) => return Err(VfsError::Stopped),
+        }
         match self.tx.try_send(WriterCommand::Write(entry)) {
             Ok(()) => {
                 update_stats(&self.stats, |stats| stats.entries += 1);
                 Ok(())
             }
             Err(crossbeam_channel::TrySendError::Full(_)) => {
+                self.budget.release(bytes);
                 Err(VfsError::Command("the writer queue is full".to_owned()))
             }
-            Err(crossbeam_channel::TrySendError::Disconnected(_)) => Err(self.worker_gone()),
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                self.budget.release(bytes);
+                Err(self.worker_gone())
+            }
         }
     }
 
@@ -348,14 +500,32 @@ struct Worker {
     pending: Vec<PakWrite>,
     generation: Arc<AtomicU64>,
     stats: Arc<Mutex<WriterStats>>,
+    /// Payload-byte budget, released as commands are consumed.
+    budget: Arc<ByteBudget>,
+}
+
+/// Closes the [`ByteBudget`] when dropped: at the end of [`Worker::run`], or
+/// while it unwinds. A producer blocked in [`ByteBudget::reserve`] must never
+/// wait for a drain that cannot come.
+struct BudgetClose(Arc<ByteBudget>);
+
+impl Drop for BudgetClose {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 impl Worker {
     /// Consumes commands until a shutdown, a disconnect or a fatal error.
     fn run(mut self, rx: Receiver<WriterCommand>) {
+        // Owned by this function, so it drops on every exit, a panic included.
+        let _budget_close = BudgetClose(Arc::clone(&self.budget));
         loop {
             match rx.recv_timeout(BATCH_INTERVAL) {
                 Ok(WriterCommand::Write(write)) => {
+                    // The payload now belongs to this thread: the queued-byte
+                    // budget is free for the next foreground write.
+                    self.budget.release(write.payload.len() as u64);
                     self.pending.push(write);
                     if self.pending.len() >= BATCH_MAX_ENTRIES && self.flush_batch().is_err() {
                         // The file may be inconsistent: stop answering.
@@ -419,6 +589,10 @@ impl Worker {
                 }
             }
         }
+        // `_budget_close` wakes any foreground write still waiting for queue
+        // room: no drain will come after this thread. This is what makes
+        // shutdown (and a worker error or panic) never deadlock a blocked
+        // producer.
     }
 
     /// Appends the pending batch, a fresh TOC and footer, syncs, and vacuums
@@ -455,16 +629,12 @@ impl Worker {
         }
         let pending = std::mem::take(&mut self.pending);
         // Intra-batch dedup: a later write of a key supersedes an earlier one.
-        // The superseded payloads are never appended, but their aligned slots
-        // are still charged as dead bytes, so deduplication does not delay the
-        // vacuum the churn would otherwise have triggered.
+        // The superseded payloads are never appended, so they occupy no file
+        // bytes and are not dead bytes either: the dead-byte count below only
+        // measures what is actually on disk.
         let mut last: BTreeMap<u64, usize> = BTreeMap::new();
-        let mut superseded = 0u64;
         for (i, write) in pending.iter().enumerate() {
-            if let Some(earlier) = last.insert(write.key, i) {
-                superseded = superseded
-                    .saturating_add(align_up_64(stored_len(&pending[earlier].payload)));
-            }
+            last.insert(write.key, i);
         }
         let mut offset = self.file_len;
         let mut written = 0u64;
@@ -492,20 +662,22 @@ impl Worker {
             let stored_size = u32::try_from(stored.len())
                 .map_err(|_| VfsError::Command("stored payload exceeds 4 GiB".to_owned()))?;
             write_at(&mut self.file, offset, stored)?;
-            self.toc.insert(
-                write.key,
-                PakEntry {
-                    key: write.key,
-                    compiler_stamp: write.compiler_stamp,
-                    feature_mask: write.feature_mask,
-                    data_offset: offset,
-                    compressed_size: stored_size,
-                    uncompressed_size,
-                    compression,
-                    kind: write.kind,
-                    _pad: [0; 6],
-                },
-            );
+            let mut entry = PakEntry {
+                key: write.key,
+                compiler_stamp: write.compiler_stamp,
+                feature_mask: write.feature_mask,
+                data_offset: offset,
+                compressed_size: stored_size,
+                uncompressed_size,
+                compression,
+                kind: write.kind,
+                _pad: [0; 6],
+            };
+            // The CRC covers the uncompressed payload: the reader verifies it
+            // after decompression, so it protects the stored bytes, the index
+            // and the decompressor's output with one field.
+            entry.set_crc32(payload_crc32(&write.payload));
+            self.toc.insert(write.key, entry);
             offset += u64::from(stored_size);
             written += u64::from(stored_size);
         }
@@ -524,9 +696,9 @@ impl Worker {
             .iter()
             .map(|entry| u64::from(entry.compressed_size))
             .sum();
-        let dead_bytes = index_offset
-            .saturating_sub(live_bytes)
-            .saturating_add(superseded);
+        // Everything below the TOC that no live entry references is dead:
+        // replaced payloads, alignment padding and old TOCs/footers.
+        let dead_bytes = index_offset.saturating_sub(live_bytes);
         let entry_count = u32::try_from(entries.len())
             .map_err(|_| VfsError::Command("too many entries for one TOC".to_owned()))?;
         let footer = PakFooter::new(entry_count, index_offset, toc_bytes.len() as u64, dead_bytes);
@@ -660,7 +832,15 @@ fn write_compacted(
     let mut offset = 0u64;
     let mut chunk = vec![0u8; 1 << 20];
     for entry in ordered {
-        let range = entry.data_range();
+        let Some(range) = entry.data_range() else {
+            return Err(VfsError::CorruptEntry {
+                key: entry.key,
+                reason: format!(
+                    "payload offset {} + size {} overflows a u64",
+                    entry.data_offset, entry.compressed_size
+                ),
+            });
+        };
         let bad_range = || VfsError::CorruptEntry {
             key: entry.key,
             reason: format!("payload range {range:?} is outside the {src_len}-byte file"),
@@ -823,17 +1003,6 @@ fn write_zeros(file: &mut File, offset: u64, len: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Bytes a payload occupies on disk before alignment: LZ4 when it shrinks the
-/// payload, the raw size otherwise (the policy of the batch append).
-fn stored_len(payload: &[u8]) -> u64 {
-    let compressed = lz4_flex::compress_prepend_size(payload);
-    if compressed.len() < payload.len() {
-        compressed.len() as u64
-    } else {
-        payload.len() as u64
-    }
-}
-
 /// Applies `update` to the shared counters, ignoring mutex poisoning.
 fn update_stats(stats: &Mutex<WriterStats>, update: impl FnOnce(&mut WriterStats)) {
     match stats.lock() {
@@ -845,7 +1014,7 @@ fn update_stats(stats: &Mutex<WriterStats>, update: impl FnOnce(&mut WriterStats
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pak_format::{KIND_SHADER, entry_map, entry_payload, open_toc};
+    use crate::pak_format::{Integrity, KIND_SHADER, entry_map, entry_payload, open_toc};
 
     fn temp_pak(name: &str) -> PathBuf {
         let mut dir = std::env::temp_dir();
@@ -942,6 +1111,210 @@ mod tests {
             other => panic!("unexpected compression {other}"),
         };
         assert_eq!(plain, b"first payload v2");
+        assert_eq!(
+            entry.integrity(),
+            Integrity::Checked(payload_crc32(b"first payload v2"))
+        );
+    }
+
+    /// A payload for the byte-budget tests.
+    fn budget_write(key: u64, len: usize) -> PakWrite {
+        PakWrite {
+            key,
+            compiler_stamp: 1,
+            feature_mask: 0,
+            kind: KIND_SHADER,
+            payload: vec![0x5A; len],
+        }
+    }
+
+    #[test]
+    fn try_write_is_refused_when_the_byte_budget_is_exhausted() {
+        let path = temp_pak("budget-try");
+        let writer = VfsWriter::open_with_budget(&path, 1024).unwrap();
+        // Hold the whole budget, as a queued command would.
+        writer.budget.try_reserve(1024).unwrap();
+        match writer.try_write(budget_write(1, 16)) {
+            Err(VfsError::Command(_)) => {}
+            other => panic!("expected Command, got {other:?}"),
+        }
+        writer.budget.release(1024);
+        writer.try_write(budget_write(1, 16)).unwrap();
+        writer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn write_blocks_on_the_byte_budget_until_it_is_released() {
+        let path = temp_pak("budget-block");
+        let writer = VfsWriter::open_with_budget(&path, 1024).unwrap();
+        writer.budget.try_reserve(1024).unwrap();
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let result = writer.write(budget_write(1, 128));
+                done_tx.send(result.is_ok()).unwrap();
+            });
+            assert!(
+                matches!(
+                    done_rx.recv_timeout(Duration::from_millis(100)),
+                    Err(RecvTimeoutError::Timeout)
+                ),
+                "the write must wait while the budget is held"
+            );
+            writer.budget.release(1024);
+            assert!(
+                done_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+                "the write resumes once the budget is released"
+            );
+        });
+        writer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_closed_budget_wakes_a_blocked_write() {
+        // The shutdown path: the worker closes the budget when it exits, so a
+        // write waiting for room fails instead of waiting forever.
+        let budget = ByteBudget::new(64);
+        budget.try_reserve(64).unwrap();
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                done_tx.send(budget.reserve(64)).unwrap();
+            });
+            assert!(matches!(
+                done_rx.recv_timeout(Duration::from_millis(100)),
+                Err(RecvTimeoutError::Timeout)
+            ));
+            budget.close();
+            assert_eq!(
+                done_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+                Err(BudgetError::Closed),
+                "a closed budget reports the writer is gone"
+            );
+        });
+    }
+
+    #[test]
+    fn the_budget_close_guard_wakes_a_blocked_reservation() {
+        // What an unwind of `Worker::run` does: the guard is dropped, and a
+        // producer blocked on the budget wakes instead of waiting forever.
+        let budget = Arc::new(ByteBudget::new(64));
+        budget.try_reserve(64).unwrap();
+        let guard = BudgetClose(Arc::clone(&budget));
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                done_tx.send(budget.reserve(64)).unwrap();
+            });
+            assert!(matches!(
+                done_rx.recv_timeout(Duration::from_millis(100)),
+                Err(RecvTimeoutError::Timeout)
+            ));
+            drop(guard);
+            assert_eq!(
+                done_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+                Err(BudgetError::Closed),
+                "the dropped guard closes the budget"
+            );
+        });
+    }
+
+    #[test]
+    fn write_returns_stopped_when_the_budget_closes_under_it() {
+        let path = temp_pak("budget-stopped");
+        let writer = VfsWriter::open_with_budget(&path, 1024).unwrap();
+        writer.budget.try_reserve(1024).unwrap();
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                done_tx.send(writer.write(budget_write(1, 128))).unwrap();
+            });
+            assert!(matches!(
+                done_rx.recv_timeout(Duration::from_millis(100)),
+                Err(RecvTimeoutError::Timeout)
+            ));
+            // The worker is gone (closed), not merely slow: waiting for a
+            // drain would never succeed.
+            writer.budget.close();
+            match done_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Err(VfsError::Stopped) => {}
+                other => panic!("expected Stopped, got {other:?}"),
+            }
+        });
+        writer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn shutdown_closes_the_budget() {
+        let path = temp_pak("budget-close");
+        let writer = VfsWriter::open_with_budget(&path, 1024).unwrap();
+        let budget = Arc::clone(&writer.budget);
+        writer.shutdown().unwrap();
+        assert!(
+            budget.state.lock().unwrap().closed,
+            "shutdown must wake writers blocked on the budget"
+        );
+    }
+
+    #[test]
+    fn writes_beyond_the_byte_budget_are_backpressured_not_rejected() {
+        let path = temp_pak("budget-drain");
+        let writer = VfsWriter::open_with_budget(&path, 8 * 1024).unwrap();
+        // Sixteen times the budget in total: the blocking path must drain the
+        // queue repeatedly instead of ever refusing a write.
+        for key in 0..128 {
+            write_entry(&writer, key, &noise(key, 1024));
+        }
+        writer.flush().unwrap();
+        writer.shutdown().unwrap();
+        let data = std::fs::read(&path).unwrap();
+        let (_, entries) = open_toc(&data).unwrap();
+        assert_eq!(entries.len(), 128);
+    }
+
+    #[test]
+    fn one_payload_larger_than_the_budget_is_admitted_when_the_queue_is_empty() {
+        let path = temp_pak("budget-oversize");
+        let writer = VfsWriter::open_with_budget(&path, 1024).unwrap();
+        // Bigger than the whole budget: refusing it would leave the writer
+        // waiting on a command it can never receive.
+        write_entry(&writer, 1, &noise(21, 8 * 1024));
+        writer.flush().unwrap();
+        writer.shutdown().unwrap();
+        let data = std::fs::read(&path).unwrap();
+        let (_, entries) = open_toc(&data).unwrap();
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn a_full_command_channel_releases_the_try_write_reservation() {
+        // A writer whose worker never consumes: the channel holds one command,
+        // so the next `try_write` is refused for room, not for bytes, and the
+        // reservation it took first must be given back.
+        let path = temp_pak("try-full");
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx.send(WriterCommand::Write(budget_write(99, 1))).unwrap();
+        let budget = Arc::new(ByteBudget::new(1024));
+        let writer = VfsWriter {
+            path: path.clone(),
+            _lock: std::fs::File::create(&path).unwrap(),
+            tx,
+            budget: Arc::clone(&budget),
+            generation: Arc::new(AtomicU64::new(0)),
+            stats: Arc::new(Mutex::new(WriterStats::default())),
+            join: None,
+        };
+        match writer.try_write(budget_write(1, 16)) {
+            Err(VfsError::Command(message)) => {
+                assert!(message.contains("queue is full"), "{message}")
+            }
+            other => panic!("expected a full queue, got {other:?}"),
+        }
+        assert_eq!(budget.lock().used, 0, "the refused write released its bytes");
+        // Dropping the receiver first lets the writer's Drop shutdown fail
+        // immediately instead of blocking on the still-full channel.
+        drop(rx);
+        drop(writer);
     }
 
     #[test]
@@ -976,8 +1349,8 @@ mod tests {
     fn a_key_written_twice_in_one_batch_keeps_the_last_payload() {
         let path = temp_pak("dedup");
         let writer = VfsWriter::open(&path).unwrap();
-        // A large incompressible filler keeps the file far above four times
-        // the superseded footprint, so the flush does not auto-vacuum it away.
+        // An unrelated large entry, so the deduplicated key is surrounded by
+        // real on-disk bytes rather than being the whole file.
         write_entry(&writer, 1, &noise(1, 256 * 1024));
         let first = noise(2, 800);
         let second = b"the last write wins".to_vec();
@@ -985,9 +1358,10 @@ mod tests {
         write_entry(&writer, 2, &second);
         writer.flush().unwrap();
 
-        // The earlier payload was never appended, but its aligned footprint
-        // is still counted as dead bytes.
-        assert_eq!(writer.stats().dead_bytes, align_up_64(first.len() as u64));
+        // The earlier payload of key 2 was never appended: it takes no room
+        // on disk, so it is not dead bytes (counting it delayed the vacuum
+        // for bytes that never existed).
+        assert_eq!(writer.stats().dead_bytes, 0);
 
         let data = std::fs::read(&path).unwrap();
         let (footer, entries) = open_toc(&data).unwrap();

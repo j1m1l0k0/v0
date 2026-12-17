@@ -425,6 +425,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "xxhash-rust",
+ "zlib-rs",
 ]
 
 [[package]]

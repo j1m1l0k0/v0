@@ -24,8 +24,13 @@ use xxhash_rust::xxh3::xxh3_64;
 /// Magic of the footer: `VODKAPAK`.
 pub const PAK_MAGIC: [u8; 8] = *b"VODKAPAK";
 
-/// Version of the layout this build reads and writes.
-pub const PAK_VERSION: u32 = 1;
+/// Version of the layout this build writes: entries carry a CRC32 of their
+/// uncompressed payload in [`PakEntry::_pad`].
+pub const PAK_VERSION: u32 = 2;
+
+/// First version of the layout, still read: identical records and footer, but
+/// entries carry no payload checksum (their `_pad` is all zero).
+pub const PAK_VERSION_LEGACY: u32 = 1;
 
 /// Alignment of every entry payload in the file.
 pub const DATA_ALIGN: u64 = 64;
@@ -59,7 +64,9 @@ pub enum PakError {
     },
     #[error("not a VODKAPAK container (bad magic)")]
     BadMagic,
-    #[error("unsupported .pak version {0} (this build reads {PAK_VERSION})")]
+    #[error(
+        "unsupported .pak version {0} (this build reads {PAK_VERSION_LEGACY} or {PAK_VERSION})"
+    )]
     UnsupportedVersion(u32),
     #[error("footer checksum mismatch: stored {stored:#018x}, computed {computed:#018x}")]
     FooterChecksum { stored: u64, computed: u64 },
@@ -80,12 +87,18 @@ pub enum PakError {
 }
 
 /// Trailer of a `.pak`, at the very end of the file.
+///
+/// The VFS design notes (`docs/VFS.md`) sketched a 52-byte footer with a
+/// `u64` entry count; this implementation keeps the established 48-byte
+/// footer with a `u32` count, and version 2 only adds the per-entry payload
+/// CRC, so old files and records stay readable. This is the resolved
+/// discrepancy, recorded here so nobody re-opens it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct PakFooter {
     /// [`PAK_MAGIC`].
     pub magic: [u8; 8],
-    /// [`PAK_VERSION`].
+    /// Layout version: [`PAK_VERSION`] or [`PAK_VERSION_LEGACY`].
     pub version: u32,
     /// Number of [`PakEntry`] records in the TOC.
     pub entry_count: u32,
@@ -133,7 +146,9 @@ impl PakFooter {
         if self.magic != PAK_MAGIC {
             return Err(PakError::BadMagic);
         }
-        if self.version != PAK_VERSION {
+        // Version 1 is still read: its records and footer are identical, only
+        // the per-entry CRC is missing. Anything else is from another build.
+        if self.version != PAK_VERSION && self.version != PAK_VERSION_LEGACY {
             return Err(PakError::UnsupportedVersion(self.version));
         }
         let computed = self.computed_checksum();
@@ -206,8 +221,31 @@ pub struct PakEntry {
     pub compression: u8,
     /// [`KIND_SHADER`] today.
     pub kind: u8,
-    /// Keeps the record 8-byte aligned and the layout stable.
+    /// Integrity slot, keeping the record 8-byte aligned:
+    /// `_pad[0..4]` is the CRC32 of the uncompressed payload
+    /// (little-endian) when `_pad[4]` is 1 and `_pad[5]` is 0, `_pad[4]` is 0
+    /// for a legacy entry written without a checksum, and `_pad[5]` is
+    /// reserved. [`PakEntry::integrity`] reads it: any other combination is
+    /// a damaged record, never a legacy one.
     pub _pad: [u8; 6],
+}
+
+/// What the integrity slot of a [`PakEntry`] says about its payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Integrity {
+    /// Written before [`PAK_VERSION`] 2: no checksum, served unchecked.
+    Legacy,
+    /// The CRC32 of the uncompressed payload, to verify after decompression.
+    Checked(u32),
+    /// Neither a legacy nor a protected record: a flag byte is damaged, so
+    /// the entry must not be served at all.
+    Corrupt,
+}
+
+/// CRC32 (the IEEE polynomial, as zlib uses) of `bytes`: the checksum
+/// [`PakEntry::set_crc32`] stores.
+pub fn payload_crc32(bytes: &[u8]) -> u32 {
+    zlib_rs::crc32::crc32(0, bytes)
 }
 
 impl PakEntry {
@@ -230,9 +268,13 @@ impl PakEntry {
         Ok(bytemuck::pod_read_unaligned::<PakEntry>(&bytes[..ENTRY_SIZE]))
     }
 
-    /// Range of the payload in the file.
-    pub fn data_range(&self) -> std::ops::Range<u64> {
-        self.data_offset..self.data_offset + u64::from(self.compressed_size)
+    /// Range of the payload in the file, or `None` when the record's offset
+    /// and size overflow a `u64` (a corrupt record).
+    pub fn data_range(&self) -> Option<std::ops::Range<u64>> {
+        let end = self
+            .data_offset
+            .checked_add(u64::from(self.compressed_size))?;
+        Some(self.data_offset..end)
     }
 
     /// Checks that the payload lies inside a file of `file_len` bytes.
@@ -248,6 +290,33 @@ impl PakEntry {
                 file_len,
             }),
         }
+    }
+
+    /// The integrity state of this entry.
+    ///
+    /// The checksum covers the *uncompressed* bytes and is verified after
+    /// decompression: one 32-bit field then protects the stored bytes, the
+    /// index that points at them and the decompressor's output at once.
+    /// Legacy entries (`_pad[4] == 0 && _pad[5] == 0`, written before
+    /// [`PAK_VERSION`] 2) are served unchecked, so a pak mixing both kinds
+    /// stays correct. Anything else is [`Integrity::Corrupt`]: a damaged flag
+    /// byte must never silently downgrade a protected entry to a legacy one.
+    pub fn integrity(&self) -> Integrity {
+        match (self._pad[4], self._pad[5]) {
+            (0, 0) => Integrity::Legacy,
+            (1, 0) => Integrity::Checked(u32::from_le_bytes(
+                self._pad[0..4].try_into().expect("four bytes"),
+            )),
+            _ => Integrity::Corrupt,
+        }
+    }
+
+    /// Stores the CRC32 of the uncompressed payload and marks the entry as
+    /// protected (`_pad[4] = 1`).
+    pub fn set_crc32(&mut self, crc: u32) {
+        self._pad[0..4].copy_from_slice(&crc.to_le_bytes());
+        self._pad[4] = 1;
+        self._pad[5] = 0;
     }
 }
 
@@ -491,8 +560,102 @@ mod tests {
             _pad: [0; 6],
         };
         assert_eq!(PakEntry::from_bytes(&entry.to_bytes()).unwrap(), entry);
-        assert_eq!(entry.data_range(), 64..76);
+        assert_eq!(entry.data_range(), Some(64..76));
         entry.validate_data(76).unwrap();
+
+        // A record whose offset and size overflow a u64 has no range (and is
+        // rejected by validate_data): it must never wrap into a valid one.
+        let overflowing = PakEntry {
+            data_offset: u64::MAX - 4,
+            compressed_size: u32::MAX,
+            ..PakEntry::default()
+        };
+        assert_eq!(overflowing.data_range(), None);
+        assert!(matches!(
+            overflowing.validate_data(u64::MAX),
+            Err(PakError::IndexOutOfBounds { .. })
+        ));
+    }
+
+    #[test]
+    fn crc32_matches_the_known_vector() {
+        // The standard CRC-32 check value: "123456789" -> 0xCBF43926.
+        assert_eq!(payload_crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(payload_crc32(b""), 0);
+    }
+
+    #[test]
+    fn integrity_states_round_trip_and_damaged_flags_are_corrupt() {
+        // A record written before version 2: the pad is all zero.
+        let legacy = PakEntry::default();
+        assert_eq!(
+            legacy.integrity(),
+            Integrity::Legacy,
+            "a zero pad is a legacy entry"
+        );
+
+        let mut entry = PakEntry {
+            key: 3,
+            compressed_size: 5,
+            ..PakEntry::default()
+        };
+        entry.set_crc32(0xDEAD_BEEF);
+        assert_eq!(entry.integrity(), Integrity::Checked(0xDEAD_BEEF));
+        assert_eq!(&entry._pad[0..4], &0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(entry._pad[4], 1, "the flag marks the CRC as present");
+        assert_eq!(entry._pad[5], 0, "the reserved byte stays zero");
+        // The checksum survives serialization with the rest of the record.
+        let read = PakEntry::from_bytes(&entry.to_bytes()).unwrap();
+        assert_eq!(read, entry);
+        assert_eq!(read.integrity(), Integrity::Checked(0xDEAD_BEEF));
+
+        // A nonzero checksum with the flag clear is still legacy: the flag
+        // decides, so a stale value can never be mistaken for a checksum.
+        let mut stale = entry;
+        stale._pad[4] = 0;
+        assert_eq!(stale.integrity(), Integrity::Legacy);
+
+        // A flag byte that is neither 0 nor 1, or a nonzero reserved byte,
+        // is a damaged record: it must not be read as legacy (unchecked).
+        let mut unknown_flag = entry;
+        unknown_flag._pad[4] = 2;
+        assert_eq!(unknown_flag.integrity(), Integrity::Corrupt);
+        let mut reserved = entry;
+        reserved._pad[5] = 1;
+        assert_eq!(reserved.integrity(), Integrity::Corrupt);
+        let mut legacy_reserved = legacy;
+        legacy_reserved._pad[5] = 7;
+        assert_eq!(legacy_reserved.integrity(), Integrity::Corrupt);
+    }
+
+    #[test]
+    fn legacy_and_current_footers_parse_but_unknown_versions_do_not() {
+        // Version 1: the layout before the CRC field.
+        let mut legacy = PakFooter::new(2, 128, 2 * ENTRY_SIZE as u64, 16);
+        legacy.version = PAK_VERSION_LEGACY;
+        legacy.footer_checksum = legacy.computed_checksum();
+        let bytes = legacy.to_bytes();
+        assert_eq!(PakFooter::from_bytes(&bytes).unwrap(), legacy);
+        legacy.validate().unwrap();
+        let mut image = vec![0u8; 128 + 2 * ENTRY_SIZE];
+        image.extend_from_slice(&bytes);
+        assert_eq!(find_latest_footer(&image).unwrap().1, legacy);
+
+        // Version 2 round-trips and is what new footers are.
+        let current = PakFooter::new(2, 128, 2 * ENTRY_SIZE as u64, 16);
+        assert_eq!(current.version, PAK_VERSION);
+        let read = PakFooter::from_bytes(&current.to_bytes()).unwrap();
+        assert_eq!(read, current);
+        read.validate().unwrap();
+
+        // A version from another build is rejected.
+        let mut future = current;
+        future.version = PAK_VERSION + 1;
+        future.footer_checksum = future.computed_checksum();
+        assert!(matches!(
+            future.validate(),
+            Err(PakError::UnsupportedVersion(version)) if version == PAK_VERSION + 1
+        ));
     }
 
     #[test]

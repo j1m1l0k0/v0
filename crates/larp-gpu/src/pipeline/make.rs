@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+use crate::shader_progress::{Snapshot, Stage};
 
 mod prebind;
 
@@ -2196,9 +2197,14 @@ fn pipeline_banner_visible(
     hold || (waiting != 0 && eligible)
 }
 
-/// Starts the thread that shows the queue's progress across the top of
-/// the picture while pipelines are being made, a bar and "made / of" for
-/// the batch since the queue was last empty, and that ends the hold.
+/// How long the shader cache's panel stays after its last lookup, so that a
+/// gap between translations does not flicker it off and on.
+const SHADER_LINGER: Duration = Duration::from_secs(1);
+
+/// Starts the thread that shows work across the top of the picture: the
+/// queue's progress while pipelines are being made (a bar and "made / of"
+/// for the batch since the queue was last empty), else the shader cache's
+/// (the stage in flight and what it has done so far), and that ends the hold.
 fn progress() {
     let banner = std::env::var("LARP_PIPELINE_BANNER").unwrap_or_default().trim().to_ascii_lowercase();
     let hide_banner = hide_pipeline_banner();
@@ -2206,17 +2212,22 @@ fn progress() {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
-        let mut shown = None;
+        let mut shown: Option<crate::overlay::Panel> = None;
+        // When the shader cache last had a lookup in flight: its panel
+        // lingers a moment after that.
+        let mut shader_active_at: Option<Instant> = None;
         let mut stall = StallWatch::default();
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            let now = Instant::now();
             let waiting = WAITING.load(Ordering::Relaxed);
             let finished = FINISHED.load(Ordering::Relaxed);
             let made = finished.saturating_sub(batch_from);
             let of = made + waiting;
             let hold = HOLD.load(Ordering::Relaxed);
             // Report once per stall, even with the banner hidden.
-            stall.check(waiting, finished, Instant::now(), || report_stall(waiting, finished));
+            stall.check(waiting, finished, now, || report_stall(waiting, finished));
+            let mut pipelines_idle = false;
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && !phases_pending(&LISTING, &WAITING) && since.elapsed() >= HOLD_EMPTY {
@@ -2239,16 +2250,14 @@ fn progress() {
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     COMPILE_NS.store(0, Ordering::Relaxed);
                     COMPILES.store(0, Ordering::Relaxed);
-                    if shown.take().is_some() {
-                        crate::overlay::hide_top();
-                    }
-                    continue;
+                    pipelines_idle = true;
                 }
             } else {
                 empty_since = None;
             }
             let at_phases = AT_PHASES.load(Ordering::Relaxed);
-            let visible = pipeline_banner_visible(&banner, hide_banner, hold, at_phases, waiting, of);
+            let visible =
+                !pipelines_idle && pipeline_banner_visible(&banner, hide_banner, hold, at_phases, waiting, of);
             // Read the actual admission decision, including its recovery
             // thresholds, and the pipeline being made now in the same lock
             // section. Never poll Windows or hold QUEUE during rendering.
@@ -2271,12 +2280,27 @@ fn progress() {
             });
             let count = COMPILES.load(Ordering::Relaxed);
             let average = (count > 0).then(|| (COMPILE_NS.load(Ordering::Relaxed), count));
-            let panel = (made, of, pressure, average, compiling.as_ref().map(|c| (c.key.clone(), c.bytes)));
-            if visible && shown.as_ref() != Some(&panel) {
-                crate::overlay::show_at_top(progress_panel(made, of, pressure, compiling.as_ref(), average));
-                shown = Some(panel);
-            } else if !visible && shown.take().is_some() {
-                crate::overlay::hide_top();
+            let pipeline = visible.then(|| progress_panel(made, of, pressure, compiling.as_ref(), average));
+            // The shader cache, in the same place while the pipelines have
+            // nothing to show.
+            let shader = crate::shader_progress::snapshot();
+            if shader.active > 0 {
+                shader_active_at = Some(now);
+            }
+            let shader_keeping = shader_active_at.is_some_and(|at| now.saturating_duration_since(at) < SHADER_LINGER);
+            // The shader panel honours the banner's switches: off (or hidden)
+            // shows neither panel, and startup keeps both to the startup
+            // window.
+            let shader_allowed = !hide_banner
+                && !matches!(banner.as_str(), "off" | "0")
+                && (banner != "startup" || hold || at_phases);
+            let top = top_panel(pipeline, shader, shader_allowed, shader_keeping);
+            if top != shown {
+                match &top {
+                    Some(panel) => crate::overlay::show_at_top(panel.clone()),
+                    None => crate::overlay::hide_top(),
+                }
+                shown = top;
             }
         }
     });
@@ -2366,6 +2390,100 @@ fn progress_panel(
         });
     }
     panel
+}
+
+/// What the top of the picture shows this poll: the pipelines' panel while
+/// theirs is visible (it owns the place first), else the shader cache's
+/// while a lookup is in flight or one lingers (`shader_keeping`), and
+/// nothing when both are idle. The shader panel honours the banner's
+/// switches (`shader_allowed`).
+fn top_panel(
+    pipeline: Option<crate::overlay::Panel>,
+    shader: Snapshot,
+    shader_allowed: bool,
+    shader_keeping: bool,
+) -> Option<crate::overlay::Panel> {
+    pipeline.or_else(|| (shader_allowed && (shader.active > 0 || shader_keeping)).then(|| shader_panel(shader)))
+}
+
+/// The shader cache's progress panel: the stage in flight, the lookups in
+/// flight and done, the cache's hits and misses, the bytes in and out, and
+/// the time spent translating. Its bar is the real share of lookups the
+/// cache served (`cache_hits` of hits and misses); before any lookup has
+/// ended there is no honest fraction to draw, so the bar is left out then.
+fn shader_panel(snapshot: Snapshot) -> crate::overlay::Panel {
+    use crate::overlay::{Band, Panel, Row, Span, Tone};
+    const COLUMNS: u16 = 40;
+    let mut rows = vec![two_columns("Shader cache", stage_text(snapshot.stage), COLUMNS)];
+    let lookups = u128::from(snapshot.cache_hits) + u128::from(snapshot.cache_misses);
+    if lookups != 0 {
+        let hits = u128::from(snapshot.cache_hits);
+        let filled = (hits * u128::from(u16::MAX) / lookups) as u16;
+        let percent = format!("{}% hits", hits * 100 / lookups);
+        rows.push(Row {
+            band: Band::Meter { parts: vec![(filled, crate::overlay::accent_rgb())], mark: None, thick: 4 },
+            spans: vec![Span {
+                column: COLUMNS.saturating_sub(percent.len() as u16) / 2,
+                text: percent,
+                tone: Tone::Text,
+            }],
+        });
+    }
+    rows.push(two_columns(&format!("Active {}", snapshot.active), &format!("Done {}", snapshot.completed), COLUMNS));
+    rows.push(two_columns(&format!("Hits {}", snapshot.cache_hits), &format!("Misses {}", snapshot.cache_misses), COLUMNS));
+    rows.push(two_columns(&format!("In {}", size_text(snapshot.bytes_in)), &format!("Out {}", size_text(snapshot.bytes_out)), COLUMNS));
+    rows.push(Row {
+        band: Band::Plain,
+        spans: vec![Span {
+            column: 0,
+            text: format!("Translated {}", time_text(snapshot.translate_nanos)),
+            tone: Tone::Text,
+        }],
+    });
+    Panel { columns: COLUMNS, rows }
+}
+
+/// A plain row with `left` at the first column and `right` against the last,
+/// the left shortened to keep a column between them.
+fn two_columns(left: &str, right: &str, columns: u16) -> crate::overlay::Row {
+    use crate::overlay::{Band, Row, Span, Tone};
+    let right = shortened(right, usize::from(columns));
+    let room = usize::from(columns).saturating_sub(right.len() + 1);
+    Row {
+        band: Band::Plain,
+        spans: vec![
+            Span { column: 0, text: shortened(left, room), tone: Tone::Text },
+            Span {
+                column: columns.saturating_sub(right.len() as u16),
+                text: right,
+                tone: Tone::Value,
+            },
+        ],
+    }
+}
+
+/// The stage in flight, in the shader panel's words.
+fn stage_text(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Idle => "idle",
+        Stage::Lookup => "lookup",
+        Stage::Translation => "translating",
+        Stage::Encode => "encoding",
+        Stage::Store => "storing",
+    }
+}
+
+/// A time in nanoseconds as the shader panel says it, in a few characters.
+fn time_text(nanos: u64) -> String {
+    if nanos >= 1_000_000_000 {
+        format!("{:.1} s", nanos as f64 / 1e9)
+    } else if nanos >= 1_000_000 {
+        format!("{:.1} ms", nanos as f64 / 1e6)
+    } else if nanos >= 1_000 {
+        format!("{:.1} us", nanos as f64 / 1e3)
+    } else {
+        format!("{nanos} ns")
+    }
 }
 
 /// `text` cut to `width` columns, its end marked with "..." when it is.
@@ -4456,6 +4574,78 @@ mod tests {
         assert_eq!(panel.rows[2].spans[1].column, panel.columns - 9);
         assert_eq!(panel.rows[3].spans[0].text, "avg 125 ms (2)");
         assert_eq!(average_text(123_400_000, 1), "avg 123 ms (1)");
+    }
+
+    #[test]
+    fn top_panel_shows_nothing_when_the_shader_cache_is_idle() {
+        assert_eq!(top_panel(None, Snapshot::default(), true, false), None);
+        // The linger keeps the last panel up a moment after the last lookup.
+        assert!(top_panel(None, Snapshot::default(), true, true).is_some());
+    }
+
+    #[test]
+    fn top_panel_honours_the_banner_switches_for_the_shader_panel() {
+        let active = Snapshot { stage: Stage::Translation, active: 1, ..Default::default() };
+        assert!(top_panel(None, active, true, false).is_some());
+        assert_eq!(top_panel(None, active, false, true), None);
+    }
+
+    #[test]
+    fn top_panel_shows_the_shader_panel_with_its_stage_and_counters() {
+        let snapshot = Snapshot {
+            stage: Stage::Encode,
+            active: 2,
+            completed: 9,
+            cache_hits: 7,
+            cache_misses: 2,
+            bytes_in: 1 << 20,
+            bytes_out: 3 << 19,
+            translate_nanos: 250_000_000,
+            ..Default::default()
+        };
+        let panel = top_panel(None, snapshot, true, false).expect("the shader panel while active");
+        let texts: Vec<&str> = panel.rows.iter().flat_map(|row| row.spans.iter().map(|s| s.text.as_str())).collect();
+        for expected in
+            ["encoding", "Active 2", "Done 9", "Hits 7", "Misses 2", "In 1.0 MiB", "Out 1.5 MiB", "Translated 250.0 ms"]
+        {
+            assert!(texts.contains(&expected), "{expected:?} in {texts:?}");
+        }
+        // ASCII, and every span inside the grid: the banner has no room to grow.
+        for row in &panel.rows {
+            for span in &row.spans {
+                assert!(span.text.is_ascii(), "{:?}", span.text);
+                assert!(usize::from(span.column) + span.text.len() <= usize::from(panel.columns));
+            }
+        }
+    }
+
+    #[test]
+    fn the_shader_panels_meter_is_the_real_hit_ratio_and_only_with_lookups() {
+        let meter = |snapshot: Snapshot| {
+            shader_panel(snapshot).rows.into_iter().find_map(|row| match row.band {
+                crate::overlay::Band::Meter { parts, .. } => Some(parts),
+                _ => None,
+            })
+        };
+        // A lookup in flight, none ended: no reliable fraction to draw.
+        assert_eq!(meter(Snapshot { active: 1, ..Default::default() }), None);
+        // Three of four lookups served from the cache.
+        let parts = meter(Snapshot { active: 1, cache_hits: 3, cache_misses: 1, ..Default::default() });
+        let three_quarters = ((3 * u32::from(u16::MAX)) / 4) as u16;
+        assert_eq!(parts, Some(vec![(three_quarters, crate::overlay::accent_rgb())]));
+        // Every lookup a miss: an empty bar, still the real fraction.
+        let parts = meter(Snapshot { active: 1, cache_misses: 4, ..Default::default() });
+        assert_eq!(parts, Some(vec![(0, crate::overlay::accent_rgb())]));
+    }
+
+    #[test]
+    fn the_pipeline_panel_keeps_the_top_over_the_shader_panel() {
+        let pipeline = progress_panel(1, 2, None, None, None);
+        let shader = Snapshot { stage: Stage::Translation, active: 1, ..Default::default() };
+        assert_eq!(top_panel(Some(pipeline.clone()), shader, true, true), Some(pipeline));
+        // Nothing from the shader side is drawn while the pipelines own it.
+        let idle = top_panel(Some(progress_panel(1, 2, None, None, None)), Snapshot::default(), true, true);
+        assert!(idle.is_some());
     }
 
     #[test]

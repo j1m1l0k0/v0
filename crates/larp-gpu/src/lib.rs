@@ -117,6 +117,7 @@ mod renderopt;
 mod rt;
 mod sampler;
 pub mod shader_cache;
+mod shader_progress;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;

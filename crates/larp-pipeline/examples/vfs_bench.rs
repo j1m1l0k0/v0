@@ -10,9 +10,9 @@
 //! batched append (with the writer's own counters, so TOC rewrites and
 //! automatic vacuums are visible), the raw mapped lookup, the real
 //! [`VfsShaderCache`] lookup with and without a reusable output buffer, LZ4
-//! compression, XXH3 keying, an explicit compaction, and the legacy
-//! directory cache for comparison. It is one deterministic run per case,
-//! enough to decide where an optimization would pay off.
+//! compression, XXH3 keying, CRC32 checksumming, an explicit compaction, and
+//! the legacy directory cache for comparison. It is one deterministic run per
+//! case, enough to decide where an optimization would pay off.
 
 use std::hint::black_box;
 use std::path::Path;
@@ -109,6 +109,9 @@ fn main() {
         }
         Err(e) => println!("legacy bench skipped: {e}"),
     }
+
+    // The integrity check every read of a version-2 entry pays.
+    report("crc32 4 KiB", bench_crc32(), ENTRIES);
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -303,6 +306,19 @@ fn bench_hash() -> (Duration, Duration) {
         black_box(larp_pipeline::cache_key(h, i as u64, 0x5678));
     }
     (hash, start.elapsed())
+}
+
+/// CRC32 of the uncompressed payload, the check a version-2 read verifies.
+fn bench_crc32() -> Duration {
+    let inputs: Vec<_> = (0..ENTRIES).map(|i| payload(i, PAYLOAD)).collect();
+    let start = Instant::now();
+    let mut total = 0u32;
+    for input in &inputs {
+        total = total.wrapping_add(pak_format::payload_crc32(input));
+        black_box(&total);
+    }
+    black_box(total);
+    start.elapsed()
 }
 
 fn bench_vacuum(path: &Path) -> Result<(VacuumOutcome, Duration, WriterStats), String> {

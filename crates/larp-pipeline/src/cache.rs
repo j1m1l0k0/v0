@@ -2,14 +2,16 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result};
 use dashmap::DashMap;
 use memmap2::Mmap;
 
 use crate::Converter;
-use crate::pak_format::{self, COMPRESSION_LZ4, COMPRESSION_NONE, KIND_SHADER, PakEntry, PakError};
+use crate::pak_format::{
+    self, COMPRESSION_LZ4, COMPRESSION_NONE, Integrity, KIND_SHADER, PakEntry, PakError,
+};
 use crate::shader_features::{
     ShaderFeatures, compute_compiler_stamp, compute_compiler_stamp_with_override,
 };
@@ -131,6 +133,10 @@ pub struct VfsCacheStats {
     pub pending: usize,
     /// Counters of the underlying writer.
     pub writer: WriterStats,
+    /// Reads whose CRC32 was verified (only entries carrying one).
+    pub crc32_checks: u64,
+    /// Entries forgotten because their CRC32 did not match their payload.
+    pub crc32_failures: u64,
 }
 
 /// One payload queued for the writer, readable before it reaches the file.
@@ -153,7 +159,11 @@ pub struct VfsStore {
     path: PathBuf,
     writer: VfsWriter,
     /// The current mapping of the `.pak`, replaced after every vacuum.
-    map: RwLock<Option<Mmap>>,
+    ///
+    /// Readers clone the handle and drop the lock before decompressing, so
+    /// a vacuum may swap the mapping while a read is in flight without
+    /// unmapping the bytes it borrowed.
+    map: RwLock<Option<Arc<Mmap>>>,
     /// Table of contents of the mapping, by key.
     entries: DashMap<u64, PakEntry>,
     /// Entries queued in the writer and not yet flushed.
@@ -165,6 +175,8 @@ pub struct VfsStore {
     hits: AtomicU64,
     misses: AtomicU64,
     inserts: AtomicU64,
+    crc32_checks: AtomicU64,
+    crc32_failures: AtomicU64,
 }
 
 /// Shader translations in a [`VfsStore`], served only when the stored feature
@@ -234,6 +246,8 @@ impl VfsStore {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             inserts: AtomicU64::new(0),
+            crc32_checks: AtomicU64::new(0),
+            crc32_failures: AtomicU64::new(0),
         };
         cache.refresh()?;
         Ok(cache)
@@ -258,6 +272,8 @@ impl VfsStore {
             entries: self.entries.len(),
             pending: self.pending.len(),
             writer: self.writer.stats(),
+            crc32_checks: self.crc32_checks.load(Ordering::Relaxed),
+            crc32_failures: self.crc32_failures.load(Ordering::Relaxed),
         }
     }
 
@@ -293,8 +309,9 @@ impl VfsStore {
 
     /// [`Self::read`] decompressing into `out`, which keeps its allocation.
     ///
-    /// Returns whether a payload was written; a corrupt entry is forgotten
-    /// and reports `false` instead of an error.
+    /// Returns whether a payload was written; a corrupt entry (bad bounds,
+    /// undecodable LZ4, CRC32 mismatch) is forgotten and reports `false`
+    /// instead of an error.
     pub fn read_into(
         &self,
         key: u64,
@@ -302,14 +319,26 @@ impl VfsStore {
         out: &mut Vec<u8>,
     ) -> std::result::Result<bool, VfsError> {
         out.clear();
-        let guard = self.map.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(map) = guard.as_ref() else {
-            return Ok(false);
+        // Take an owned handle to the mapping and drop the lock: a vacuum may
+        // swap the mapping while the decompression below runs, and the handle
+        // keeps the old mapping alive until this read is done with it. The
+        // entry is checked against the TOC while the mapping pair is still
+        // locked together, so a stale record is a miss, never a wrong read.
+        let map = {
+            let guard = self
+                .map
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(map) = guard.as_ref() else {
+                return Ok(false);
+            };
+            if !self.still_current(key, entry) {
+                return Ok(false);
+            }
+            Arc::clone(map)
         };
-        if !self.still_current(key, entry) {
-            return Ok(false);
-        }
-        let stored = match pak_format::entry_payload(map, entry) {
+        let mapped: &[u8] = &map;
+        let stored = match pak_format::entry_payload(mapped, entry) {
             Ok(stored) => stored,
             Err(e) => return self.corrupt_miss(key, out, e.to_string()),
         };
@@ -322,6 +351,19 @@ impl VfsStore {
                     Ok(parsed) => parsed,
                     Err(e) => return self.corrupt_miss(key, out, e.to_string()),
                 };
+                // The size prefix is part of the unverified stored bytes: it
+                // may not drive the allocation beyond what the TOC record
+                // declares. A lying prefix is corruption, like a bad block.
+                if size as u64 != u64::from(entry.uncompressed_size) {
+                    return self.corrupt_miss(
+                        key,
+                        out,
+                        format!(
+                            "lz4 size prefix {size} disagrees with the entry's {}",
+                            entry.uncompressed_size
+                        ),
+                    );
+                }
                 out.resize(size, 0);
                 match lz4_flex::decompress_into(compressed, out) {
                     // `decompress_size_prepended` truncates to the bytes it
@@ -333,6 +375,37 @@ impl VfsStore {
             }
             other => {
                 return self.corrupt_miss(key, out, format!("unknown compression {other}"));
+            }
+        }
+        // Verify the checksum on the *uncompressed* bytes, after
+        // decompression: one 32-bit field then covers the stored bytes, the
+        // index that pointed at them and the decompressor's output at once.
+        // Legacy entries have no CRC and keep the pre-version-2 behavior.
+        match entry.integrity() {
+            Integrity::Legacy => {}
+            Integrity::Checked(expected) => {
+                self.crc32_checks.fetch_add(1, Ordering::Relaxed);
+                let actual = pak_format::payload_crc32(out);
+                if actual != expected {
+                    self.crc32_failures.fetch_add(1, Ordering::Relaxed);
+                    return self.corrupt_miss(
+                        key,
+                        out,
+                        format!(
+                            "crc32 mismatch: stored {expected:#010x}, computed {actual:#010x}"
+                        ),
+                    );
+                }
+            }
+            // A damaged flag byte must not silently turn verification off:
+            // treat it exactly like a checksum mismatch.
+            Integrity::Corrupt => {
+                self.crc32_failures.fetch_add(1, Ordering::Relaxed);
+                return self.corrupt_miss(
+                    key,
+                    out,
+                    format!("corrupt integrity slot {:02x?}", entry._pad),
+                );
             }
         }
         Ok(true)
@@ -511,7 +584,7 @@ impl VfsStore {
                 // A compaction landed while this mapping was made: remap.
                 continue;
             }
-            *guard = mapped;
+            *guard = mapped.map(Arc::new);
             self.entries.clear();
             if let Some((_footer, entries)) = toc {
                 for (key, entry) in pak_format::entry_map(&entries) {
@@ -1127,6 +1200,33 @@ mod vfs_cache_tests {
         assert_eq!(cache.get(9, ShaderFeatures::all()).unwrap(), None);
         assert_eq!(cache.stats().misses, 1);
         assert!(cache.store.entry(9).is_none());
+        cache.shutdown().unwrap();
+    }
+
+    #[test]
+    fn an_lz4_size_prefix_that_lies_about_the_entry_is_a_miss() {
+        let dir = TempDir::new();
+        let payload = vec![0x42; 1024];
+        // A valid block under a prefix larger than the payload: without the
+        // check the buffer would be resized to the untrusted size and the
+        // read would still succeed (the block writes fewer bytes).
+        let mut stored = lz4_flex::compress_prepend_size(&payload);
+        let lying = (payload.len() as u32 + 4096).to_le_bytes();
+        stored[..4].copy_from_slice(&lying);
+        let entry = PakEntry {
+            key: 10,
+            compiler_stamp: compute_compiler_stamp(ShaderFeatures::empty()),
+            data_offset: 0,
+            compressed_size: stored.len() as u32,
+            uncompressed_size: payload.len() as u32,
+            compression: COMPRESSION_LZ4,
+            ..PakEntry::default()
+        };
+        write_raw_pak(&dir.pak(), &stored, &[entry]);
+        let cache = VfsShaderCache::open(dir.pak()).unwrap();
+        assert_eq!(cache.get(10, ShaderFeatures::all()).unwrap(), None);
+        assert_eq!(cache.stats().misses, 1);
+        assert!(cache.store.entry(10).is_none(), "the corrupt entry is forgotten");
         cache.shutdown().unwrap();
     }
 
