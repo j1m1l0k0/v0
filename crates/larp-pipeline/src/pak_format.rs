@@ -53,6 +53,11 @@ pub const FOOTER_SIZE: usize = std::mem::size_of::<PakFooter>();
 /// Size of a [`PakEntry`] on disk.
 pub const ENTRY_SIZE: usize = std::mem::size_of::<PakEntry>();
 
+// Both are compatibility contracts with older builds and the footer search:
+// a field change must be a deliberate format version, never a silent resize.
+const _: () = assert!(FOOTER_SIZE == 48);
+const _: () = assert!(ENTRY_SIZE == 48);
+
 /// Errors of the `.pak` layout.
 #[derive(Debug, Error)]
 pub enum PakError {

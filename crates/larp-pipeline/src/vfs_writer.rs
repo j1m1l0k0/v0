@@ -968,11 +968,18 @@ fn remove_stale_temporaries(path: &Path) {
 fn replace_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
     const ATTEMPTS: u32 = 20;
     const BACKOFF: Duration = Duration::from_millis(25);
+    /// `ERROR_SHARING_VIOLATION`, which the standard library reports as
+    /// `Other` rather than `PermissionDenied`.
+    const SHARING_VIOLATION: i32 = 32;
     let mut attempt = 0;
     loop {
         match std::fs::rename(tmp, path) {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < ATTEMPTS => {
+            Err(e)
+                if (e.kind() == std::io::ErrorKind::PermissionDenied
+                    || e.raw_os_error() == Some(SHARING_VIOLATION))
+                    && attempt < ATTEMPTS =>
+            {
                 attempt += 1;
                 std::thread::sleep(BACKOFF);
             }
@@ -1022,6 +1029,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("cache.pak")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replacing_retries_a_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = temp_pak("replace-sharing");
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::write(&tmp, b"new").unwrap();
+        // No sharing: the rename fails with ERROR_SHARING_VIOLATION until the
+        // handle closes, which the retry must wait out.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                drop(held);
+            });
+            replace_file(&tmp, &path).unwrap();
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
     }
 
     /// Deterministic incompressible bytes (xorshift64).
