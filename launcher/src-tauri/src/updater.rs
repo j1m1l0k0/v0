@@ -471,6 +471,26 @@ fn update_shader_name(name: &str) -> bool {
         )
 }
 
+/// The runtime DLLs a release ships beside `vodka.exe`: the core and the
+/// console shims the title's imports bind to (`docs/hack_dlls.md`).
+/// Compared case-insensitively, as Windows resolves them.
+const RUNTIME_DLLS: &[&str] = &[
+    "vodka_core.dll",
+    "d3d12_xs.dll",
+    "xg_xs.dll",
+    "xapu.dll",
+    "AcpHal.dll",
+    "chad.dll",
+    "xmem.dll",
+    "GameInput.dll",
+    "XCRDAPI.dll",
+    "xgameruntime.dll",
+];
+
+fn runtime_dll(name: &str) -> bool {
+    RUNTIME_DLLS.iter().any(|dll| name.eq_ignore_ascii_case(dll))
+}
+
 /// Relative path allowed to be extracted from a VODKA release archive.
 /// Never touches `data/`, `cache/`, runtime DLL folders, `launcher-config.json`, or game files.
 fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
@@ -496,6 +516,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
             | "CHANGELOG.md",
             None,
         ) => Some(clean),
+        (name, None) if runtime_dll(name) => Some(clean),
         ("linux", Some(file))
             if iter.next().is_none()
                 && matches!(file.as_os_str().to_str()?, "setup.sh" | "run.sh" | "common.sh" | "README.md") =>
@@ -530,7 +551,7 @@ fn shader_inventory(file: File) -> Result<BTreeSet<PathBuf>> {
     let mut names = BTreeSet::new();
     for i in 0..archive.len() {
         let member = archive.by_index_raw(i)?;
-        let name = member.name().replace('\\', "/");
+        let name = member.name()?.replace('\\', "/");
         let name = name.trim_start_matches("./");
         if member.is_dir() || !name.starts_with("shader-replace/") {
             continue;
@@ -859,6 +880,30 @@ mod tests {
         assert!(allowed_release_entry(r".\scripts\get-runtimes.ps1").is_some());
     }
 
+    #[test]
+    fn release_allowlist_carries_the_runtime_dlls() {
+        for dll in super::RUNTIME_DLLS {
+            assert!(super::allowed_release_entry(dll).is_some(), "{dll}");
+            // Windows resolves them case-insensitively.
+            assert!(
+                super::allowed_release_entry(&dll.to_ascii_uppercase()).is_some(),
+                "{dll}"
+            );
+        }
+        for path in [
+            // The system's D3D12, not our shim.
+            "d3d12.dll",
+            "msvcp140.dll",
+            "vodka_core.dll.",
+            "vodka_core.dll ",
+            "vodka_core.dll::$DATA",
+            "runtime/vodka_core.dll",
+            "vodka_core.dll/extra",
+        ] {
+            assert!(allowed_release_entry(path).is_none(), "{path:?}");
+        }
+    }
+
     use super::*;
     use zip::write::SimpleFileOptions;
 
@@ -1143,7 +1188,7 @@ mod tests {
             writer.write_all(b"complete").unwrap();
         }
         let mut zip = ZipArchive::new(writer.finish().unwrap()).unwrap();
-        let offset = zip.by_index(2).unwrap().data_start();
+        let offset = zip.by_index(2).unwrap().data_start().unwrap();
         let mut file = zip.into_inner();
         file.seek(SeekFrom::Start(offset)).unwrap();
         file.write_all(b"partial").unwrap();

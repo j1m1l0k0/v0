@@ -21,7 +21,8 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
         if member.is_dir() {
             continue;
         }
-        let Some(rel) = allowed_release_entry(member.name()) else {
+        let name = member.name()?;
+        let Some(rel) = allowed_release_entry(&name) else {
             continue;
         };
         ensure!(
@@ -46,13 +47,15 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
             rel.display()
         );
         remaining -= bytes.len() as u64;
-        if rel == Path::new("vodka.exe")
-            || rel == Path::new("larp.exe")
-            || rel == Path::new("vodka-launcher.exe")
+        let name = rel.to_string_lossy();
+        if matches!(
+            name.as_ref(),
+            "vodka.exe" | "larp.exe" | "vodka-launcher.exe"
+        ) || runtime_dll(&name)
         {
             ensure!(
                 !bytes.is_empty(),
-                "Empty executable in update: {}",
+                "Empty file in update: {}",
                 rel.display()
             );
         }
@@ -511,6 +514,7 @@ mod tests {
         Package {
             entries: vec![
                 ("vodka.exe".into(), b"new core".to_vec()),
+                ("vodka_core.dll".into(), b"new runtime".to_vec()),
                 ("scripts/get-runtimes.ps1".into(), b"new script".to_vec()),
                 (
                     "shader-replace/0123456789abcdef.pixel.dxil".into(),
@@ -520,6 +524,17 @@ mod tests {
             launcher: Some(b"new launcher".to_vec()),
             vodka: true,
         }
+    }
+
+    #[test]
+    fn runtime_dlls_must_not_be_empty() {
+        let mut writer = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+        for name in ["vodka.exe", "vodka-launcher.exe"] {
+            writer.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            writer.write_all(b"replacement").unwrap();
+        }
+        writer.start_file("vodka_core.dll", zip::write::SimpleFileOptions::default()).unwrap();
+        assert!(unpack(writer.finish().unwrap(), None).is_err());
     }
 
     #[test]
@@ -859,6 +874,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(fs::read(&current).unwrap(), b"new launcher");
+        assert_eq!(fs::read(root.join("vodka_core.dll")).unwrap(), b"new runtime");
         assert_eq!(
             fs::read(append_suffix(&current, ".old")).unwrap(),
             b"old launcher"

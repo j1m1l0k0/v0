@@ -16,7 +16,10 @@ import tempfile
 # Keep this list in sync with scripts/build-release.ps1. Never archive an
 # entire installation, which can contain saves, prefixes and downloaded DLLs.
 REQUIRED = (
-    "vodka.exe", "LICENSE", "README.md", "CHANGELOG.md",
+    "vodka.exe",
+    "vodka_core.dll", "d3d12_xs.dll", "xg_xs.dll", "xapu.dll", "AcpHal.dll",
+    "chad.dll", "xmem.dll", "GameInput.dll", "XCRDAPI.dll", "xgameruntime.dll",
+    "LICENSE", "README.md", "CHANGELOG.md",
     "licenses/D3D12MA-LICENSE.txt", "licenses/D3D12MA-NOTICES.txt",
     "licenses/VI-Ultrawide-CREDITS.txt",
     "linux/common.sh", "linux/run.sh", "linux/setup.sh",
