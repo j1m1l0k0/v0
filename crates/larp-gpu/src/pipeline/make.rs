@@ -2319,8 +2319,9 @@ struct Compiling {
     bytes: u64,
 }
 
-/// The progress panel: the count, a bar with its percentage in it, what is
-/// being made now, the batch's average make time, and memory pressure.
+/// The progress panel: the count, a bar, the share made so far and the
+/// batch's average make time under it, what is being made now, and memory
+/// pressure.
 fn progress_panel(
     made: u64,
     of: u64,
@@ -2330,9 +2331,17 @@ fn progress_panel(
 ) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 40;
+    // The bar is `thick` pixels high at most, so it gets a row of its own and
+    // its labels go under it: glyphs are taller than the band and would
+    // otherwise overlap the rows around it.
+    const THICK: u8 = 6;
     let count = format!("{made} / {of}");
-    let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
-    let percent = (of != 0).then(|| format!("{}%", (made * 100 / of).min(100)));
+    let filled = if of == 0 {
+        u16::MAX
+    } else {
+        (u128::from(made) * u128::from(u16::MAX) / u128::from(of)) as u16
+    };
+    let percent = (of != 0).then(|| format!("{}%", (u128::from(made) * 100 / u128::from(of)).min(100)));
     let mut panel = Panel {
         columns: COLUMNS,
         rows: vec![
@@ -2340,23 +2349,26 @@ fn progress_panel(
                 band: Band::Plain,
                 spans: vec![
                     Span { column: 0, text: "Compiling pipelines".into(), tone: Tone::Text },
-                    Span { column: COLUMNS - count.len() as u16, text: count, tone: Tone::Value },
+                    Span { column: COLUMNS.saturating_sub(count.len() as u16), text: count, tone: Tone::Value },
                 ],
             },
             Row {
-                band: Band::Meter { parts: vec![(filled, crate::overlay::accent_rgb())], mark: None, thick: 4 },
-                // Over the bar: the share made so far, centred.
-                spans: percent
-                    .map(|text| Span {
-                        column: (COLUMNS - text.len() as u16) / 2,
-                        text,
-                        tone: Tone::Text,
-                    })
-                    .into_iter()
-                    .collect(),
+                band: Band::Meter { parts: vec![(filled, crate::overlay::accent_rgb())], mark: None, thick: THICK },
+                spans: Vec::new(),
             },
         ],
     };
+    let average = average.filter(|&(_, count)| count != 0).map(|(ns, count)| average_text(ns, count));
+    if percent.is_some() || average.is_some() {
+        let mut spans = Vec::new();
+        if let Some(text) = percent {
+            spans.push(Span { column: 0, text, tone: Tone::Value });
+        }
+        if let Some(text) = average {
+            spans.push(Span { column: COLUMNS.saturating_sub(text.len() as u16), text, tone: Tone::Text });
+        }
+        panel.rows.push(Row { band: Band::Plain, spans });
+    }
     if let Some(Compiling { key, bytes }) = compiling {
         let size = size_text(*bytes);
         let key_room = usize::from(COLUMNS).saturating_sub(size.len() + 1);
@@ -2364,14 +2376,8 @@ fn progress_panel(
             band: Band::Plain,
             spans: vec![
                 Span { column: 0, text: shortened(key, key_room), tone: Tone::Text },
-                Span { column: COLUMNS - size.len() as u16, text: size, tone: Tone::Value },
+                Span { column: COLUMNS.saturating_sub(size.len() as u16), text: size, tone: Tone::Value },
             ],
-        });
-    }
-    if let Some((ns, count)) = average.filter(|&(_, count)| count != 0) {
-        panel.rows.push(Row {
-            band: Band::Plain,
-            spans: vec![Span { column: 0, text: average_text(ns, count), tone: Tone::Text }],
         });
     }
     if let Some(Pressure { resource, slots }) = pressure {
@@ -2414,23 +2420,26 @@ fn top_panel(
 fn shader_panel(snapshot: Snapshot) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 40;
+    // The bar is `thick` pixels high at most, so it gets a row of its own and
+    // its label goes beside the hits: glyphs are taller than the band.
+    const THICK: u8 = 6;
     let mut rows = vec![two_columns("Shader cache", stage_text(snapshot.stage), COLUMNS)];
     let lookups = u128::from(snapshot.cache_hits) + u128::from(snapshot.cache_misses);
+    let percent = (lookups != 0).then(|| u128::from(snapshot.cache_hits) * 100 / lookups);
     if lookups != 0 {
         let hits = u128::from(snapshot.cache_hits);
         let filled = (hits * u128::from(u16::MAX) / lookups) as u16;
-        let percent = format!("{}% hits", hits * 100 / lookups);
         rows.push(Row {
-            band: Band::Meter { parts: vec![(filled, crate::overlay::accent_rgb())], mark: None, thick: 4 },
-            spans: vec![Span {
-                column: COLUMNS.saturating_sub(percent.len() as u16) / 2,
-                text: percent,
-                tone: Tone::Text,
-            }],
+            band: Band::Meter { parts: vec![(filled, crate::overlay::accent_rgb())], mark: None, thick: THICK },
+            spans: Vec::new(),
         });
     }
     rows.push(two_columns(&format!("Active {}", snapshot.active), &format!("Done {}", snapshot.completed), COLUMNS));
-    rows.push(two_columns(&format!("Hits {}", snapshot.cache_hits), &format!("Misses {}", snapshot.cache_misses), COLUMNS));
+    let hits = match percent {
+        Some(percent) => format!("Hits {} ({}%)", snapshot.cache_hits, percent),
+        None => format!("Hits {}", snapshot.cache_hits),
+    };
+    rows.push(two_columns(&hits, &format!("Misses {}", snapshot.cache_misses), COLUMNS));
     rows.push(two_columns(&format!("In {}", size_text(snapshot.bytes_in)), &format!("Out {}", size_text(snapshot.bytes_out)), COLUMNS));
     rows.push(Row {
         band: Band::Plain,
@@ -4549,30 +4558,38 @@ mod tests {
         ] {
             assert!(queue.pause_for_memory(2, || Some((commit << 20, phys << 20))));
             let panel = progress_panel(17, 42, queue.pressure(8), None, None);
-            assert_eq!(panel.rows[2].spans[0].text, message);
+            // The header, the bar, the share, then the pressure.
+            assert_eq!(panel.rows[3].spans[0].text, message);
             assert!(message.len() <= usize::from(panel.columns));
             assert_eq!(queue.pressure(1), None);
         }
         assert_eq!(queue.pressure(2), None);
         assert!(!queue.pause_for_memory(2, || Some((3 * GIB, 3 * GIB))));
-        assert_eq!(progress_panel(17, 42, queue.pressure(8), None, None).rows.len(), 2);
+        assert_eq!(progress_panel(17, 42, queue.pressure(8), None, None).rows.len(), 3);
         assert!(queue.pause_for_memory(2, || Some((GIB, GIB))));
         assert!(queue.pop(0).is_some());
         assert_eq!(queue.pressure(8), None);
     }
 
     #[test]
-    fn progress_panel_puts_the_share_in_the_bar_and_names_what_is_compiling() {
+    fn progress_panel_puts_the_share_under_the_bar_and_names_what_is_compiling() {
         let compiling = Compiling { key: "0123456789abcdef0123456789abcdef".into(), bytes: 128 * 1024 };
         let panel = progress_panel(17, 42, None, Some(&compiling), Some((250_000_000, 2)));
-        // 17 of 42, centred over the meter (40% is 3 columns).
-        assert_eq!(panel.rows[1].spans[0].text, "40%");
-        assert_eq!(panel.rows[1].spans[0].column, (panel.columns - 3) / 2);
+        // The bar has the row to itself: its band is shorter than a glyph.
+        match &panel.rows[1].band {
+            crate::overlay::Band::Meter { parts, mark: None, thick: 6 } => assert_eq!(parts.len(), 1),
+            other => panic!("the bar's row is a meter, not {other:?}"),
+        }
+        assert!(panel.rows[1].spans.is_empty());
+        // 17 of 42 under it, the batch's average against the right edge.
+        assert_eq!(panel.rows[2].spans[0].text, "40%");
+        assert_eq!(panel.rows[2].spans[0].column, 0);
+        assert_eq!(panel.rows[2].spans[1].text, "avg 125 ms (2)");
+        assert_eq!(panel.rows[2].spans[1].column, panel.columns - 14);
         // The key is shortened to leave a column before the right-aligned size.
-        assert_eq!(panel.rows[2].spans[0].text, "0123456789abcdef0123456789a...");
-        assert_eq!(panel.rows[2].spans[1].text, "128.0 KiB");
-        assert_eq!(panel.rows[2].spans[1].column, panel.columns - 9);
-        assert_eq!(panel.rows[3].spans[0].text, "avg 125 ms (2)");
+        assert_eq!(panel.rows[3].spans[0].text, "0123456789abcdef0123456789a...");
+        assert_eq!(panel.rows[3].spans[1].text, "128.0 KiB");
+        assert_eq!(panel.rows[3].spans[1].column, panel.columns - 9);
         assert_eq!(average_text(123_400_000, 1), "avg 123 ms (1)");
     }
 
@@ -4606,12 +4623,16 @@ mod tests {
         let panel = top_panel(None, snapshot, true, false).expect("the shader panel while active");
         let texts: Vec<&str> = panel.rows.iter().flat_map(|row| row.spans.iter().map(|s| s.text.as_str())).collect();
         for expected in
-            ["encoding", "Active 2", "Done 9", "Hits 7", "Misses 2", "In 1.0 MiB", "Out 1.5 MiB", "Translated 250.0 ms"]
+            ["encoding", "Active 2", "Done 9", "Hits 7 (77%)", "Misses 2", "In 1.0 MiB", "Out 1.5 MiB", "Translated 250.0 ms"]
         {
             assert!(texts.contains(&expected), "{expected:?} in {texts:?}");
         }
-        // ASCII, and every span inside the grid: the banner has no room to grow.
+        // ASCII, every span inside the grid, and the bar never carries text:
+        // its band is shorter than a glyph and would overlap its neighbours.
         for row in &panel.rows {
+            if matches!(row.band, crate::overlay::Band::Meter { .. }) {
+                assert!(row.spans.is_empty(), "{:?}", row.spans);
+            }
             for span in &row.spans {
                 assert!(span.text.is_ascii(), "{:?}", span.text);
                 assert!(usize::from(span.column) + span.text.len() <= usize::from(panel.columns));
