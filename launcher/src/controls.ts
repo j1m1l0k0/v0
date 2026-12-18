@@ -177,6 +177,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'dynamicScale',
+    label: 'Dynamic render scale',
+    description: 'Lowers the upscaler resolution for a moment when frames run long, and raises it back when there is headroom. It never goes above your own setting.',
+    control: 'toggle',
+  },
+  {
     key: 'gameLanguage',
     label: 'Game Language',
     description: '',
@@ -480,6 +486,7 @@ export const graphicsTabFields: string[] = [
   'ultrawide',
   'allowTearing',
   'vsync',
+  'dynamicScale',
   'frame_rate',
   'gamma',
   'perfOverlay',

@@ -166,6 +166,37 @@ pub(super) fn read(
     Ok(None)
 }
 
+/// [`read`] decompressing into `out`, reusing its allocation across reads.
+pub(super) fn read_into(
+    store: &VfsStore,
+    kind: Kind,
+    identity: &[u8],
+    meta: [u64; 2],
+    out: &mut Vec<u8>,
+) -> Result<bool, VfsError> {
+    out.clear();
+    let key = key(kind, identity);
+    for _ in 0..2 {
+        store.prepare()?;
+        if let Some((stored, payload)) = store.pending(key) {
+            if stored == meta {
+                out.clear();
+                out.extend_from_slice(&payload);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let Some(entry) = store.entry(key) else { return Ok(false) };
+        if entry_meta(&entry) != meta {
+            return Ok(false);
+        }
+        if store.read_into(key, &entry, out)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Queues `payload` as the newest record of `kind`/`identity`. The writer
 /// compresses it, checksums it and appends it; [`VfsWriter::write`] applies
 /// the writer's byte-budget backpressure.

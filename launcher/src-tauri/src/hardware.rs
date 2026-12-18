@@ -21,9 +21,31 @@ pub struct Hardware {
     pub gpu: Option<String>,
     pub vendor_id: Option<u32>,
     pub vram_bytes: Option<usize>,
+    pub ram_bytes: Option<usize>,
     pub logical_cores: usize,
     pub os: String,
     pub driver: Option<String>,
+}
+
+/// What `hardware_info` returns: the facts, flat as before, plus the
+/// conservative profile they justify ([`crate::profile`]).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareInfo {
+    #[serde(flatten)]
+    pub hardware: Hardware,
+    pub recommended: crate::profile::Profile,
+}
+
+pub(crate) fn info() -> HardwareInfo {
+    let hardware = detect();
+    let recommended = crate::profile::recommend(
+        hardware.vram_bytes,
+        hardware.ram_bytes,
+        hardware.logical_cores,
+        hardware.vendor_id,
+    );
+    HardwareInfo { hardware, recommended }
 }
 
 #[cfg(test)]
@@ -45,6 +67,7 @@ mod tests {
                 gpu: name.map(str::to_owned),
                 vendor_id: vendor,
                 vram_bytes: None,
+                ram_bytes: None,
                 logical_cores: 8,
                 os: "Windows".into(),
                 driver: None,
@@ -53,5 +76,28 @@ mod tests {
             assert_eq!(json["gpu"].as_str(), name);
             assert_eq!(json["vendorId"].as_u64(), vendor.map(u64::from));
         }
+    }
+
+    #[test]
+    fn the_flat_payload_carries_the_recommended_profile() {
+        let hardware = Hardware {
+            gpu: Some("NVIDIA GeForce RTX 4090".into()),
+            vendor_id: Some(0x10de),
+            vram_bytes: Some(24 << 30),
+            ram_bytes: Some(64 << 30),
+            logical_cores: 32,
+            os: "Windows".into(),
+            driver: None,
+        };
+        let recommended = crate::profile::recommend(
+            hardware.vram_bytes,
+            hardware.ram_bytes,
+            hardware.logical_cores,
+            hardware.vendor_id,
+        );
+        let json = serde_json::to_value(HardwareInfo { hardware, recommended }).unwrap();
+        assert_eq!(json["vendorId"].as_u64(), Some(0x10de));
+        assert_eq!(json["recommended"]["upscaler"].as_str(), Some("dlss"));
+        assert_eq!(json["recommended"]["console"].as_str(), Some("series-x"));
     }
 }

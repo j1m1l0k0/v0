@@ -309,13 +309,11 @@ async function openRuntimeFolder(pkgId: string): Promise<void> {
   await invoke<void>('open_runtime_folder', { larpExe: state.config.paths.larpExe, id: pkgId || null })
 }
 
-/** Mirrors `pcsetup::recommended_preset` (Rust): console and texture detail by VRAM. */
+/** The hardware profile's own recommendation (`profile::recommend` in Rust). */
 function recommendedPreset(): { console: string; texture: string } | null {
-  const gb = (state.hardware?.vramBytes ?? 0) / 2 ** 30
-  if (gb <= 0) return null
-  if (gb < 7) return { console: 'series-s', texture: '2 levels down' }
-  if (gb < 11) return { console: 'series-s', texture: 'default' }
-  return null
+  const recommended = state.hardware?.recommended
+  if (!recommended) return null
+  return { console: recommended.console, texture: recommended.textureDetail }
 }
 
 async function refreshPcChecks(): Promise<void> {

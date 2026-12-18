@@ -1,13 +1,14 @@
 <#
 .SYNOPSIS
-Builds and packages the portable Windows x64 release (shader_compiler.exe and julia-launcher.exe).
+Builds and packages the JULIA-NG release (shader_compiler.exe, julia-launcher.exe, runtime DLLs, ZIP, NSIS installer, and optional Linux archive).
 .DESCRIPTION
-Both programs are built from the current checkout with a fresh build ID (commit + time) that is
-compiled into them (apps/larp/build.rs, launcher/src-tauri/build.rs). Before and after zipping,
-the script checks that both executables carry that ID, so an executable left over from an
-earlier build or another target folder can never be packaged (v0.4.14 shipped a stale
-shader_compiler.exe that way). It also refuses a checkout with uncommitted changes and versions that
-disagree between the launcher manifests and CHANGELOG.md.
+Both executables and all ten runtime DLLs (julia_core.dll and the nine Xbox/GDK console shim DLLs)
+are built from the current checkout with a fresh build ID (commit + time) compiled into the
+executables (apps/larp/build.rs, launcher/src-tauri/build.rs). Before and after zipping,
+the script checks that both executables carry that ID and every runtime DLL is present, so a stale
+or incomplete build can never be packaged (v0.4.14 shipped a stale shader_compiler.exe that way).
+It also refuses a checkout with uncommitted changes and versions that disagree between the launcher
+manifests and CHANGELOG.md.
 .PARAMETER TargetDir
 Cargo output directory. Defaults to CARGO_TARGET_DIR, then the checkout's target directory.
 The launcher is built into <TargetDir>\launcher.
@@ -26,6 +27,9 @@ SHA-256 supplied by that build, verified before and after packing.
 .PARAMETER BuildId
 Shared <commit12>-<yyyyMMddHHmmss> identity. Required for a fresh -WithLinux build.
 With -SkipBuild the staged Windows executables provide the identity.
+.PARAMETER ReleaseVersion
+Optional CI release SemVer (for example 0.7.80 or 0.7.80-develop) stamped into JULIA_LAUNCHER_VERSION
+and the NSIS installer metadata while still verifying that repository manifests agree.
 .PARAMETER AllowDirty
 Packages a checkout with uncommitted changes, including untracked files (test builds only).
 .EXAMPLE
@@ -40,6 +44,7 @@ param(
     [string]$LinuxLauncher,
     [string]$LinuxLauncherSha256,
     [string]$BuildId,
+    [string]$ReleaseVersion,
     [switch]$AllowDirty,
     [switch]$Help
 )
@@ -187,6 +192,10 @@ $mismatches = @($versions.Values | Where-Object { $_ -isnot [string] -or $_ -cne
 if ($version -notmatch '^\d+\.\d+\.\d+$' -or $mismatches.Count) {
     throw "Versions disagree: $(($versions.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')."
 }
+if ($ReleaseVersion -and $ReleaseVersion -cnotmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
+    throw "Invalid ReleaseVersion '$ReleaseVersion'. Expected SemVer (x.y.z or x.y.z-prerelease)."
+}
+$packageVersion = if ($ReleaseVersion) { $ReleaseVersion } else { $version }
 
 # Resolve the installer tool before the long build: a missing NSIS should fail now,
 # not after the fat-LTO link and shader pass (the pnpm check below does the same).
@@ -250,7 +259,9 @@ if ($SkipBuild) {
     if ($BuildId -and $BuildId -cne $ids[0]) { throw 'BuildId differs from the staged Windows build.' }
     $buildId = $ids[0]
 } else {
-    if (-not $BuildId) {
+    if ($BuildId) {
+        $buildId = $BuildId
+    } else {
         $buildId = $commit.Substring(0, 12) + '-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
     }
     $dxc = Find-Dxc
@@ -299,6 +310,7 @@ if ($SkipBuild) {
         CARGO_ENCODED_RUSTFLAGS = $null
         CARGO_TARGET_DIR = $launcherTargetDir
         JULIA_BUILD_ID = $buildId
+        JULIA_LAUNCHER_VERSION = if ($ReleaseVersion) { $ReleaseVersion } else { $null }
     } { cargo build --release --locked }
 }
 
@@ -444,7 +456,9 @@ try {
     Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'julia-launcher.exe')
     foreach ($dll in $runtimeDlls) {
         $from = Join-Path $TargetDir "$targetTriple\release\$dll"
-        if (-not (Test-Path -LiteralPath $from -PathType Leaf)) { throw "Release DLL missing at '$from'." }
+        if (-not (Test-Path -LiteralPath $from -PathType Leaf) -or (Get-Item -LiteralPath $from).Length -eq 0) {
+            throw "Release DLL missing or empty at '$from'."
+        }
         Copy-Item -LiteralPath $from -Destination (Join-Path $payload $dll)
     }
     foreach ($name in $copies.Keys) {
@@ -477,8 +491,8 @@ try {
     try {
         $entries = @{}
         foreach ($entry in $archive.Entries) { $entries[$entry.FullName] = $entry }
-        $missing = @($entryNames | Where-Object { -not $entries.ContainsKey($_) })
-        if ($missing) { throw "The zip is missing: $($missing -join ', ')." }
+        $missing = @($entryNames | Where-Object { -not $entries.ContainsKey($_) -or $entries[$_].Length -eq 0 })
+        if ($missing) { throw "The zip is missing or has empty entries: $($missing -join ', ')." }
         foreach ($name in @('shader_compiler.exe', 'julia-launcher.exe')) {
             $memory = New-Object IO.MemoryStream
             $stream = $entries[$name].Open()
@@ -512,7 +526,7 @@ try {
         }
         Set-Content -LiteralPath $uninstallFiles -Value $deletes -Encoding ascii
         Invoke-Build $repo @{} {
-            & $makensis /V2 "/DVERSION=$version" "/DPAYLOAD=$payload" "/DICON=$icon" "/DOUTFILE=$setup" "/DUNINSTALL_FILES=$uninstallFiles" $nsi
+            & $makensis /V2 "/DVERSION=$packageVersion" "/DPAYLOAD=$payload" "/DICON=$icon" "/DOUTFILE=$setup" "/DUNINSTALL_FILES=$uninstallFiles" $nsi
         }
         if (-not (Test-Path -LiteralPath $setup -PathType Leaf) -or (Get-Item -LiteralPath $setup).Length -lt 1MB) {
             throw "NSIS installer '$setup' is missing or unexpectedly small."
@@ -568,4 +582,4 @@ try {
 
 $installerNote = if ($makensis) { ", $(Join-Path $dist $setupName)" } else { '' }
 $linuxNote = if ($WithLinux) { ", $(Join-Path $dist $linuxName)" } else { '' }
-Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote$linuxNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files)."
+Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote$linuxNote and SHA256SUMS.txt: v$packageVersion, build $buildId ($($shaderFiles.Count) shader files)."

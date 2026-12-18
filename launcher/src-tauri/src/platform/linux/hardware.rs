@@ -109,6 +109,7 @@ fn linux_facts_skip_connectors_and_exclude_unrelated_device_fields() {
         gpu: None,
         vendor_id: None,
         vram_bytes: None,
+        ram_bytes: None,
         logical_cores: 4,
         os: "linux".into(),
         driver: None,
@@ -138,11 +139,19 @@ fn linux_facts_skip_connectors_and_exclude_unrelated_device_fields() {
 
 #[cfg(target_os = "linux")]
 fn probe() -> (Hardware, usize) {
+    let ram_bytes = fs::read_to_string("/proc/meminfo").ok().and_then(|text| {
+        text.lines().find_map(|line| {
+            let rest = line.strip_prefix("MemTotal:")?;
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            Some((kb * 1024) as usize)
+        })
+    });
     let mut hardware = Hardware {
         driver: None,
         gpu: None,
         vendor_id: None,
         vram_bytes: None,
+        ram_bytes,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os: std::env::consts::OS.to_owned(),
     };
@@ -203,6 +212,7 @@ fn vram_is_correlated_by_pci_address() {
         gpu: None,
         vendor_id: None,
         vram_bytes: None,
+        ram_bytes: None,
         logical_cores: 1,
         os: String::new(),
         driver: None,

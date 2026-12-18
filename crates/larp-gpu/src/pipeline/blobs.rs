@@ -753,7 +753,9 @@ fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
 /// Whether the entry named `name` is queued for the writer or on disk at
 /// its full header's length (a damaged one is found when it is read).
 pub(crate) fn on_disk(name: &str) -> bool {
-    if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
+    if COUNTS.queue.load(Acquire) != 0
+        && QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name))
+    {
         return true;
     }
     if parse_hex::<16>(name).is_some() && vfs().is_some_and(|store| pak_has(store, name)) {
@@ -779,7 +781,9 @@ enum Found {
 /// The entry named `name`: still in the writer's queue, or on disk in the
 /// `.pak` or a loose file.
 fn read(name: &str) -> Found {
-    if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
+    if COUNTS.queue.load(Acquire) != 0
+        && let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name))
+    {
         return Found::Blob(blob.clone());
     }
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -1357,12 +1361,12 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     }
     COUNTS.queue_bytes_peak.fetch_max(QUEUED_BYTES.queued(), Relaxed);
     let mut queued = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+    COUNTS
+        .queue_peak
+        .fetch_max(COUNTS.queue.fetch_add(1, AcqRel) + 1, Relaxed);
     queued
         .get_or_insert_with(HashMap::new)
         .insert(name.to_owned(), Arc::clone(&blob));
-    COUNTS
-        .queue_peak
-        .fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     // Keep insertion and submission in the same order for jobs sharing a key.
     let sent = send(Job::Entry {
         name: name.to_owned(),
@@ -1380,12 +1384,15 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
 /// which a replacement under the same name does not change.
 fn forget(name: &str, blob: &Arc<[u8]>) {
     QUEUED_BYTES.release(blob.len() as u64);
-    if let Some(queued) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-        && queued
-            .get(name)
-            .is_some_and(|entry| Arc::ptr_eq(entry, blob))
     {
-        queued.remove(name);
+        let mut guard = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(queued) = guard.as_mut()
+            && queued
+                .get(name)
+                .is_some_and(|entry| Arc::ptr_eq(entry, blob))
+        {
+            queued.remove(name);
+        }
     }
     if COUNTS.queue.fetch_sub(1, AcqRel) == 1 {
         let (lock, done) = &FLUSH;
@@ -2088,6 +2095,20 @@ mod tests {
 
         assert_eq!(COUNTS.queue.load(Acquire), 0);
         assert!(dir.join(PAK).is_file(), "new entries are in the .pak");
+        {
+            // With an empty writer queue (`COUNTS.queue == 0`), `on_disk` and
+            // `read` must bypass `QUEUED` completely without locking it.
+            let _held = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+            let probe = keys[1].clone();
+            let (rx, finished) = returns_within(
+                move || (on_disk(&probe), read_blob(read(&probe))),
+                Duration::from_secs(2),
+            );
+            assert!(finished, "on_disk and read must not lock QUEUED when empty");
+            let (present, bytes) = rx.recv().unwrap();
+            assert!(present);
+            assert_eq!(&*bytes, keys[1].as_bytes());
+        }
         for name in &keys {
             let expected: &[u8] = if name == last { b"replacement" } else { name.as_bytes() };
             assert!(on_disk(name));

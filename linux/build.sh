@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-build the Windows CLI and shader replacements from a Linux checkout.
+# Cross-build the Windows CLI, runtime DLLs and shader replacements from a Linux checkout.
 # Based on XiRIseven's #204 and LarpCity's Linux scripts.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -35,6 +35,11 @@ if [[ ${1:-} == --check-deps ]]; then
     exit 0
 fi
 
+runtime_packages=(
+    -p larp
+    -p julia-core -p d3d12_xs -p xg_xs -p xapu -p acphal
+    -p chad -p xmem -p gameinput -p xcrdapi -p xgameruntime
+)
 export RUSTFLAGS=${RUSTFLAGS:--C target-cpu=x86-64-v3}
-cargo xwin build --locked --release --target "$target" -p larp
-printf 'Built %s/%s/release/shader_compiler.exe and target/shader-replace/\n' "${CARGO_TARGET_DIR:-target}" "$target"
+cargo xwin build --locked --release --target "$target" "${runtime_packages[@]}"
+printf 'Built %s/%s/release/ (shader_compiler.exe and runtime DLLs) and target/shader-replace/\n' "${CARGO_TARGET_DIR:-target}" "$target"

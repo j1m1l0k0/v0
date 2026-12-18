@@ -267,6 +267,24 @@ fn entry(store: &VfsStore, kind: Kind, identity: &[u8], meta: [u64; 2]) -> Optio
     }
 }
 
+/// [`entry`] reusing `out`'s allocation across records.
+fn entry_into(
+    store: &VfsStore,
+    kind: Kind,
+    identity: &[u8],
+    meta: [u64; 2],
+    out: &mut Vec<u8>,
+) -> bool {
+    match cache_pak::read_into(store, kind, identity, meta, out) {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!(error = %e, "pipeline cache: an entry is not read");
+            out.clear();
+            false
+        }
+    }
+}
+
 fn index_identities(payload: &[u8]) -> impl DoubleEndedIterator<Item = [u8; 16]> + '_ {
     payload.chunks_exact(16).map(|bytes| bytes.try_into().expect("sixteen bytes"))
 }
@@ -911,6 +929,18 @@ fn load_containers(needed: Option<&HashSet<&str>>) -> HashMap<String, StoredShad
     parse_shaders(BufReader::with_capacity(IO_BUFFER, file), needed).unwrap_or_default().0
 }
 
+/// Encodes `identity[..8]` into 16 lower-case ASCII hex digits on the stack,
+/// matching `&blake3::hash(&container).to_hex()[..16]`.
+fn short_hex_of_identity(identity: &[u8; 16]) -> [u8; 16] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 16];
+    for (i, &b) in identity[..8].iter().enumerate() {
+        out[i * 2] = HEX[usize::from(b >> 4)];
+        out[i * 2 + 1] = HEX[usize::from(b & 0x0f)];
+    }
+    out
+}
+
 /// The containers the owner `.pak`'s shader index names, in bounded
 /// batches: a container is verified against the identity that named it
 /// before it is kept.
@@ -919,37 +949,71 @@ fn load_containers_pak(store: &VfsStore, needed: Option<&HashSet<&str>>) -> Hash
     let mut stored = HashMap::new();
     let mut batch = Vec::new();
     let mut bytes = 0;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     for identity in index_identities(&index) {
+        if let Some(keys) = needed {
+            let hex = short_hex_of_identity(&identity);
+            let short_key = std::str::from_utf8(&hex).expect("ASCII hex");
+            if !keys.contains(short_key) {
+                continue;
+            }
+        }
         let Some(container) = entry(store, Kind::Shader, &identity, cache_pak::meta(&identity)) else { continue };
         bytes += container.len();
         batch.push((identity, container));
         if batch.len() == BATCH_RECORDS || bytes >= BATCH_BYTES {
-            index_stored_batch(&mut stored, &mut batch, needed);
+            index_stored_batch(&mut stored, &mut batch, bytes, threads, needed);
             bytes = 0;
         }
     }
-    index_stored_batch(&mut stored, &mut batch, needed);
+    index_stored_batch(&mut stored, &mut batch, bytes, threads, needed);
     stored
 }
 
 /// Keeps the verified containers of a batch: a later record of a key wins,
-/// and only requested ones are kept when a filter is given.
+/// and only requested ones are kept when a filter is given. Large batches
+/// hash in parallel like [`index_shader_batch`], then insert in index order.
 fn index_stored_batch(
     stored: &mut HashMap<String, StoredShader>,
     batch: &mut Vec<([u8; 16], Vec<u8>)>,
+    bytes: usize,
+    max_threads: usize,
     needed: Option<&HashSet<&str>>,
 ) {
-    for (identity, container) in batch.drain(..) {
-        let hash = blake3::hash(&container);
+    let mut insert = |identity: [u8; 16], hash: blake3::Hash, container: Vec<u8>| {
         if hash.as_bytes()[..16] != identity[..] {
             // The index named another container under this fold: a miss.
-            continue;
+            return;
         }
         let hex = hash.to_hex();
         let key = &hex[..16];
         if needed.is_none_or(|keys| keys.contains(key)) {
             stored.insert(key.to_owned(), StoredShader::Bytes(hash, container));
         }
+    };
+    let threads = max_threads.min(batch.len() / 64);
+    if batch.len() < 128 || threads <= 1 || bytes < 256 * 1024 {
+        for (identity, container) in batch.drain(..) {
+            insert(identity, blake3::hash(&container), container);
+        }
+        return;
+    }
+
+    let chunk_size = (batch.len() / (threads * 4)).clamp(16, 256);
+    let mut hashes: Vec<Vec<blake3::Hash>> = vec![Vec::new(); batch.len().div_ceil(chunk_size)];
+    let work = Mutex::new(batch.chunks(chunk_size).zip(&mut hashes));
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let Some((chunk, output)) = work.lock().unwrap_or_else(|e| e.into_inner()).next() else {
+                    break;
+                };
+                output.extend(chunk.iter().map(|(_, container)| blake3::hash(container)));
+            });
+        }
+    });
+    for ((identity, container), hash) in batch.drain(..).zip(hashes.into_iter().flatten()) {
+        insert(identity, hash, container);
     }
 }
 
@@ -1572,9 +1636,13 @@ pub(crate) fn list() -> Vec<Listed> {
 fn list_pak(store: &VfsStore) -> Vec<Listed> {
     let Some(index) = entry(store, Kind::CreatedIndex, CREATED_INDEX, [0; 2]) else { return Vec::new() };
     let mut streams = HashMap::new();
-    let mut records = Vec::new();
-    for identity in last_records(&index) {
-        let Some(body) = entry(store, Kind::Created, &identity, cache_pak::meta(&identity)) else { continue };
+    let ids = last_records(&index);
+    let mut records = Vec::with_capacity(ids.len());
+    let mut body = Vec::new();
+    for identity in ids {
+        if !entry_into(store, Kind::Created, &identity, cache_pak::meta(&identity), &mut body) {
+            continue;
+        }
         if let Some(listed) = listed(&body, &mut streams) {
             records.push(listed);
         }
@@ -1899,5 +1967,79 @@ mod tests {
 
         store.shutdown().unwrap();
         std::fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn selected_pak_containers_skip_reading_unneeded_shaders_and_reuse_scratch_in_list() -> io::Result<()> {
+        let root = scratch("selected-pak");
+        let creations: Vec<Vec<u8>> = (1..=8).map(|i| creation(i, None)).collect();
+        let containers: Vec<Vec<u8>> = (0..16u8).map(|i| vec![i.wrapping_add(1); 4096]).collect();
+        std::fs::write(root.join(FILE), with_lengths(TAG.to_vec(), &creations))?;
+        std::fs::write(root.join(SHADERS_FILE), with_lengths(SHADERS_TAG.to_vec(), &containers))?;
+
+        let store = open_store(&root);
+        import_legacy_from(&store, &root);
+        store.flush().unwrap();
+
+        let wanted_bytes = &containers[5];
+        let wanted_hash = blake3::hash(wanted_bytes);
+        let wanted_hex = wanted_hash.to_hex();
+        let wanted_key = &wanted_hex[..16];
+        let id = shader_identity(wanted_bytes);
+        assert_eq!(std::str::from_utf8(&short_hex_of_identity(&id)).unwrap(), wanted_key);
+
+        let crc_before = store.stats().crc32_checks;
+        let needed = HashSet::from([wanted_key]);
+        let selected = load_containers_pak(&store, Some(&needed));
+        let crc_after = store.stats().crc32_checks;
+        assert_eq!(selected.len(), 1);
+        // Only SHADER_INDEX and the single requested shader container are read/CRC-checked.
+        assert_eq!(crc_after - crc_before, 2, "unneeded shaders must not be read or decompressed");
+        let StoredShader::Bytes(hash, body) = &selected[wanted_key] else {
+            panic!("expected StoredShader::Bytes");
+        };
+        assert_eq!(*hash, wanted_hash);
+        assert_eq!(body, wanted_bytes);
+
+        // Verify `entry_into` reuses a preallocated buffer across flushed records.
+        let mut scratch_buf = Vec::with_capacity(256);
+        let ptr = scratch_buf.as_ptr();
+        for body in &creations {
+            let key = indexed_key(body).unwrap();
+            let cid = cache_pak::hex16(&key).unwrap();
+            assert!(entry_into(&store, Kind::Created, &cid, cache_pak::meta(&cid), &mut scratch_buf));
+            assert_eq!(&scratch_buf, body);
+            assert_eq!(scratch_buf.as_ptr(), ptr);
+        }
+
+        store.shutdown().unwrap();
+        std::fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn parallel_stored_batch_verifies_identities_and_keeps_last_record_in_order() {
+        let mut stored = HashMap::new();
+        let mut batch: Vec<([u8; 16], Vec<u8>)> = (0..257)
+            .map(|i| {
+                let bytes = vec![(i % 128) as u8; 2048];
+                (shader_identity(&bytes), bytes)
+            })
+            .collect();
+        let last_zero_ptr = batch[256].1.as_ptr();
+        // Corrupt one record's identity to verify fold-collision rejection in parallel mode.
+        let forged_bytes = vec![250u8; 2048];
+        batch.push(([0xff; 16], forged_bytes.clone()));
+        let total_bytes: usize = batch.iter().map(|(_, b)| b.len()).sum();
+
+        index_stored_batch(&mut stored, &mut batch, total_bytes, 4, None);
+        assert!(batch.is_empty());
+        assert_eq!(stored.len(), 128);
+        let zero_key = &blake3::hash(&[0u8; 2048]).to_hex()[..16];
+        let StoredShader::Bytes(_, kept_zero) = &stored[zero_key] else {
+            panic!("expected StoredShader::Bytes");
+        };
+        assert_eq!(kept_zero.as_ptr(), last_zero_ptr);
+        let forged_key = &blake3::hash(&forged_bytes).to_hex()[..16];
+        assert!(!stored.contains_key(forged_key));
     }
 }

@@ -1,8 +1,15 @@
 name: Build
 
-# Builds the runtime and the launcher on every push to main (and on demand).
-# A manual run on another branch builds a "-develop" version and only the
-# portable folder artifact; a push to main publishes the stable release.
+# Builds the full JULIA-NG runtime (shader_compiler.exe, julia_core.dll, and the
+# nine Xbox/GDK shim DLLs), replacement shaders, and native Windows & Linux
+# Tauri launchers, then packages all release outputs generated locally:
+#   - julia-ng-win64.zip
+#   - JULIA-NG-Setup.exe
+#   - julia-linux-x86_64.tar.gz
+#   - SHA256SUMS.txt
+# A manual run on another branch marks the version "-develop" and uploads the
+# verified workflow artifacts without publishing a GitHub Release; a push to
+# main (or manual dispatch on main) publishes the stable GitHub Release.
 
 on:
   push:
@@ -25,19 +32,93 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  linux-launcher:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 50
+    outputs:
+      build_id: ${{ steps.meta.outputs.build_id }}
+      release_version: ${{ steps.meta.outputs.release_version }}
+      sha256: ${{ steps.native.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Compute build ID and release version
+        id: meta
+        run: |
+          stamp=$(date -u +%Y%m%d%H%M%S)
+          build_id="${GITHUB_SHA:0:12}-$stamp"
+          major_minor=$(python3 -B -c '
+          import pathlib, re, sys
+          text = pathlib.Path("launcher/src-tauri/Cargo.toml").read_text(encoding="utf-8")
+          pkg = next((s for s in re.split(r"(?m)^(?=\[)", text) if re.match(r"^\[package\]\s", s)), "")
+          m = re.search(r"(?m)^version\s*=\s*\"(\d+\.\d+)\.\d+\"", pkg)
+          if not m:
+              sys.exit("Could not read launcher version from launcher/src-tauri/Cargo.toml")
+          print(m.group(1))
+          ')
+          release_version="${major_minor}.${GITHUB_RUN_NUMBER}"
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            release_version="${release_version}-develop"
+          fi
+          echo "build_id=$build_id" >> "$GITHUB_OUTPUT"
+          echo "release_version=$release_version" >> "$GITHUB_OUTPUT"
+          echo "JULIA_BUILD_ID=$build_id" >> "$GITHUB_ENV"
+          echo "JULIA_LAUNCHER_VERSION=$release_version" >> "$GITHUB_ENV"
+          echo "Build ID: $build_id | Release version: $release_version"
+      - name: Install native desktop build and smoke prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libgtk-3-dev \
+            libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
+            xvfb xauth dbus-x11 x11-utils
+          npm install --global pnpm@11.21.0
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'launcher/src-tauri -> launcher/src-tauri/target'
+      - name: Build and smoke-test Linux Tauri launcher
+        id: native
+        env:
+          COREPACK_ENABLE_AUTO_PIN: '0'
+        run: |
+          bash linux/build-native.sh
+          native="$PWD/launcher/src-tauri/target/release/larp-launcher"
+          hash=$(sha256sum < "$native")
+          sha256="${hash%% *}"
+          dbus-run-session -- xvfb-run -a python3 -B linux/tests/native_smoke.py \
+            "$native" "$GITHUB_SHA" "$JULIA_BUILD_ID" "$sha256"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-native-launcher
+          path: launcher/src-tauri/target/release/larp-launcher
+          if-no-files-found: error
+          retention-days: 1
+
   build:
+    needs: linux-launcher
     runs-on: windows-2025
     timeout-minutes: 120
+    permissions:
+      contents: write
     defaults:
       run:
         shell: powershell
+    env:
+      JULIA_BUILD_ID: ${{ needs.linux-launcher.outputs.build_id }}
+      RELEASE_VERSION: ${{ needs.linux-launcher.outputs.release_version }}
+      LINUX_LAUNCHER_SHA256: ${{ needs.linux-launcher.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,74 +126,136 @@ jobs:
           # Full history and tags: the release notes list the commits since
           # the last release.
           fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-native-launcher
+          path: ${{ runner.temp }}/linux-native-launcher
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Install pnpm
-        run: npm install --global pnpm@11.21.0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pnpm and NSIS
+        run: |
+          npm install --global pnpm@11.21.0
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install pnpm." }
+          $makensis = Get-Command makensis.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $makensis) {
+            foreach ($candidate in @(
+              (Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'),
+              (Join-Path $env:ProgramFiles 'NSIS\makensis.exe')
+            )) {
+              if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+                $makensis = Get-Item -LiteralPath $candidate
+                break
+              }
+            }
+          }
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install NSIS via Chocolatey." }
+            $makensis = Get-Item -LiteralPath (Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe')
+          }
+          $makensisPath = if ($makensis -is [System.Management.Automation.CommandInfo]) { $makensis.Source } else { $makensis.FullName }
+          if (-not (Test-Path -LiteralPath $makensisPath -PathType Leaf)) {
+            throw "makensis.exe was not found after installation."
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "MAKENSIS=$makensisPath" -Encoding ascii
+          Write-Host "MAKENSIS=$makensisPath"
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: '. -> target'
-      - name: Locate DXC
+          workspaces: |
+            . -> target
+            launcher/src-tauri -> target/launcher
+      - name: Build and package release
         run: |
-          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
-          $dxc = Get-ChildItem -LiteralPath $kits -Recurse -Filter dxc.exe -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match '\\x64\\' } |
-            Sort-Object FullName -Descending |
-            Select-Object -First 1
-          if (-not $dxc) { throw "dxc.exe was not found under '$kits'." }
-          Add-Content -Path $env:GITHUB_ENV -Value "DXC=$($dxc.FullName)" -Encoding ascii
-          Write-Host "DXC=$($dxc.FullName)"
-      - name: Build ID
-        run: |
-          $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
-          Add-Content -Path $env:GITHUB_ENV -Value "JULIA_BUILD_ID=$($env:GITHUB_SHA.Substring(0, 12))-$stamp" -Encoding ascii
-      - name: Build version
-        run: |
-          $manifest = Get-Content -Raw 'launcher\src-tauri\Cargo.toml'
-          $m = [regex]::Match($manifest, '(?m)^version\s*=\s*"(\d+)\.(\d+)')
-          if (-not $m.Success) { throw 'Could not read the launcher version from launcher/src-tauri/Cargo.toml.' }
-          $version = "$($m.Groups[1].Value).$($m.Groups[2].Value).$env:GITHUB_RUN_NUMBER"
-          # A branch other than main is a develop build: same scheme, marked.
-          if ($env:GITHUB_REF -ne 'refs/heads/main') { $version = "$version-develop" }
-          Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_VERSION=$version" -Encoding ascii
-          Write-Host "Build version: $version"
-      - name: Build runtime
-        env:
-          RUSTFLAGS: -C target-cpu=x86-64-v3
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
-        run: cargo build --release --locked -p larp
-      - name: Install launcher dependencies
-        working-directory: launcher
-        env:
-          COREPACK_ENABLE_AUTO_PIN: 0
-        run: pnpm install --frozen-lockfile
-      - name: Build launcher web UI
-        working-directory: launcher
-        run: pnpm run build
-      - name: Build launcher
-        working-directory: launcher/src-tauri
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}\target\launcher
-        run: |
-          $env:JULIA_LAUNCHER_VERSION = $env:RELEASE_VERSION
-          cargo build --release --locked
-      - name: Stage portable folder
-        run: |
-          $out = Join-Path $env:GITHUB_WORKSPACE 'artifact\julia-ng-win64'
-          New-Item -ItemType Directory -Path $out -Force | Out-Null
-          Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'target\release\shader_compiler.exe') $out
-          Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'target\launcher\release\larp-launcher.exe') (Join-Path $out 'julia-launcher.exe')
-          Copy-Item -Recurse (Join-Path $env:GITHUB_WORKSPACE 'target\shader-replace') (Join-Path $out 'shader-replace')
-      - name: Package release
+          $linuxLauncher = Join-Path $env:RUNNER_TEMP 'linux-native-launcher\larp-launcher'
+          .\scripts\build-release.ps1 `
+            -BuildId $env:JULIA_BUILD_ID `
+            -ReleaseVersion $env:RELEASE_VERSION `
+            -WithLinux `
+            -LinuxLauncher $linuxLauncher `
+            -LinuxLauncherSha256 $env:LINUX_LAUNCHER_SHA256
+      - name: Verify release packages and compiled DLLs
         run: |
           $dist = Join-Path $env:GITHUB_WORKSPACE 'dist'
-          New-Item -ItemType Directory -Path $dist -Force | Out-Null
-          $name = 'julia-ng-win64.zip'
-          $zip = Join-Path $dist $name
-          Compress-Archive -Path (Join-Path $env:GITHUB_WORKSPACE 'artifact\julia-ng-win64\*') -DestinationPath $zip -CompressionLevel Optimal -Force
-          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
-          Set-Content -Path (Join-Path $dist 'SHA256SUMS.txt') -Value "$hash  $name" -Encoding ascii
+          $portable = Join-Path $dist 'julia-ng-win64'
+          $zip = Join-Path $dist 'julia-ng-win64.zip'
+          $setup = Join-Path $dist 'JULIA-NG-Setup.exe'
+          $linuxTar = Join-Path $dist 'julia-linux-x86_64.tar.gz'
+
+          # 1. Verify SHA256SUMS.txt covers all generated release archives and matches their SHA-256 digests.
+          $checkedAssets = @(.\scripts\publish-mirror.ps1 -Tag "v$env:RELEASE_VERSION" -Dist $dist -CheckAssets)
+          $expectedAssets = @('julia-ng-win64.zip', 'JULIA-NG-Setup.exe', 'julia-linux-x86_64.tar.gz', 'SHA256SUMS.txt')
+          if (Compare-Object $expectedAssets $checkedAssets) {
+            throw "Unexpected release assets in dist/SHA256SUMS.txt: $($checkedAssets -join ', ')"
+          }
+
+          $runtimeDlls = @(
+            'julia_core.dll', 'd3d12_xs.dll', 'xg_xs.dll', 'xapu.dll', 'AcpHal.dll',
+            'chad.dll', 'xmem.dll', 'GameInput.dll', 'XCRDAPI.dll', 'xgameruntime.dll'
+          )
+          $winRequired = @('shader_compiler.exe', 'julia-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md') + $runtimeDlls
+
+          # 2. Verify staged portable directory.
+          foreach ($rel in $winRequired + @('scripts\get-runtimes.ps1', 'shader-replace\191ecaed66eea3b1.compute.dxil', 'shader-replace\nvidia-od\191ecaed66eea3b1.compute.dxil')) {
+            $itemPath = Join-Path $portable $rel
+            if (-not (Test-Path -LiteralPath $itemPath -PathType Leaf) -or (Get-Item -LiteralPath $itemPath).Length -eq 0) {
+              throw "Missing or empty file in staged portable folder: $itemPath"
+            }
+          }
+
+          # 3. Verify julia-ng-win64.zip contains all 10 compiled DLLs, executables, and shaders.
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $zipEntries = @{}
+            foreach ($entry in $archive.Entries) { $zipEntries[$entry.FullName] = $entry }
+            foreach ($rel in $winRequired + @('scripts/get-runtimes.ps1', 'shader-replace/191ecaed66eea3b1.compute.dxil', 'shader-replace/nvidia-od/191ecaed66eea3b1.compute.dxil')) {
+              if (-not $zipEntries.ContainsKey($rel) -or $zipEntries[$rel].Length -eq 0) {
+                throw "Missing or empty entry in julia-ng-win64.zip: $rel"
+              }
+            }
+          } finally {
+            $archive.Dispose()
+          }
+
+          # 4. Verify JULIA-NG-Setup.exe payload via 7-Zip contains all 10 compiled DLLs, executables, and shaders.
+          $sevenZip = (Get-Command 7z.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+          if (-not $sevenZip -and (Test-Path -LiteralPath 'C:\Program Files\7-Zip\7z.exe' -PathType Leaf)) {
+            $sevenZip = 'C:\Program Files\7-Zip\7z.exe'
+          }
+          if (-not $sevenZip) { throw '7z.exe was not found on the runner to verify JULIA-NG-Setup.exe.' }
+          $ErrorActionPreference = 'Continue'
+          $listing = & $sevenZip l -slt $setup
+          $sevenZipExit = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          if ($sevenZipExit -ne 0) { throw "7z failed to inspect '$setup' (exit $sevenZipExit)." }
+          $installerPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+          foreach ($line in $listing) {
+            if ($line -match '^Path = (.+)$') { [void]$installerPaths.Add($Matches[1]) }
+          }
+          foreach ($rel in $winRequired + @('scripts\get-runtimes.ps1', 'shader-replace\191ecaed66eea3b1.compute.dxil', 'shader-replace\nvidia-od\191ecaed66eea3b1.compute.dxil')) {
+            if (-not $installerPaths.Contains($rel)) {
+              throw "Missing entry in JULIA-NG-Setup.exe: $rel"
+            }
+          }
+
+          # 5. Verify julia-linux-x86_64.tar.gz contains native julia-launcher, shader_compiler.exe, and all 10 compiled DLLs.
+          $ErrorActionPreference = 'Continue'
+          $tarEntries = @(python -B -c "import sys, tarfile; t = tarfile.open(sys.argv[1], 'r:gz'); print(*[m.name for m in t.getmembers() if m.isfile() and m.size > 0], sep='\n')" $linuxTar)
+          $pyExit = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          if ($pyExit -ne 0) { throw "Failed to inspect '$linuxTar' (python exit $pyExit)." }
+          $tarSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+          foreach ($entry in $tarEntries) { [void]$tarSet.Add($entry.Trim()) }
+          foreach ($rel in @('julia-launcher', 'shader_compiler.exe', 'linux/run.sh', 'linux/setup.sh', 'linux/common.sh', 'shader-replace/191ecaed66eea3b1.compute.dxil', 'shader-replace/nvidia-od/191ecaed66eea3b1.compute.dxil') + $runtimeDlls) {
+            if (-not $tarSet.Contains("julia/$rel")) {
+              throw "Missing or empty entry in julia-linux-x86_64.tar.gz: julia/$rel"
+            }
+          }
+          Write-Host "Verified all 4 release assets and all $($runtimeDlls.Count) compiled runtime DLLs across portable folder, ZIP, NSIS installer, and Linux archive."
       - name: Publish release
         # main publishes the stable release.
         if: github.ref == 'refs/heads/main'
@@ -121,9 +264,9 @@ jobs:
           RELEASE_NAME: ${{ inputs.name }}
           RELEASE_NOTES: ${{ inputs.notes }}
         run: |
+          $dist = Join-Path $env:GITHUB_WORKSPACE 'dist'
           $tag = "v$env:RELEASE_VERSION"
-          $zip = 'julia-ng-win64.zip'
-          $title = "V0IDKA v$env:RELEASE_VERSION"
+          $title = "JULIA-NG v$env:RELEASE_VERSION"
           # A manual run may name the release and describe it (the dispatch
           # inputs are empty on a push).
           if ($env:RELEASE_NAME) { $title = $env:RELEASE_NAME }
@@ -149,15 +292,30 @@ jobs:
           $ErrorActionPreference = 'Stop'
           if ($exists) { gh release delete $tag --yes --cleanup-tag }
           gh release create $tag `
-            (Join-Path $env:GITHUB_WORKSPACE "dist\$zip") `
-            (Join-Path $env:GITHUB_WORKSPACE 'dist\SHA256SUMS.txt') `
+            (Join-Path $dist 'julia-ng-win64.zip') `
+            (Join-Path $dist 'JULIA-NG-Setup.exe') `
+            (Join-Path $dist 'julia-linux-x86_64.tar.gz') `
+            (Join-Path $dist 'SHA256SUMS.txt') `
             --target $env:GITHUB_SHA `
             --title $title `
             --notes-file $notesPath
       - name: Summary
-        run: 'Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Build ID: ``$env:JULIA_BUILD_ID`` - release ``v$env:RELEASE_VERSION`` - artifact ``julia-ng-win64`` (shader_compiler.exe, julia-launcher.exe, shader-replace)."'
+        run: |
+          $summary = "Build ID: ``$env:JULIA_BUILD_ID`` - release ``v$env:RELEASE_VERSION`` - packages: ``julia-ng-win64.zip``, ``JULIA-NG-Setup.exe``, ``julia-linux-x86_64.tar.gz``, ``SHA256SUMS.txt`` (including ``julia_core.dll``, 9 Xbox/GDK shim DLLs, ``shader_compiler.exe``, ``julia-launcher.exe`` / ``julia-launcher``, and ``shader-replace``)."
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
+      - uses: actions/upload-artifact@v4
+        with:
+          name: julia-ng-packages
+          path: |
+            dist/julia-ng-win64.zip
+            dist/JULIA-NG-Setup.exe
+            dist/julia-linux-x86_64.tar.gz
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
       - uses: actions/upload-artifact@v4
         with:
           name: julia-ng-win64
-          path: artifact/julia-ng-win64
+          path: dist/julia-ng-win64
+          if-no-files-found: error
           retention-days: 14

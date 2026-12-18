@@ -16855,9 +16855,7 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
 
 /// The flags of a present at interval 0 ([`TEARING`]).
 pub(crate) fn present_flags() -> DXGI_PRESENT {
-    // Presenting with ALLOW_TEARING in exclusive fullscreen fails
-    // (DXGI_ERROR_INVALID_CALL): the display already runs the chain's mode.
-    if TEARING.load(Ordering::Relaxed) && !EXCLUSIVE.load(Ordering::Relaxed) {
+    if TEARING.load(Ordering::Relaxed) {
         DXGI_PRESENT_ALLOW_TEARING
     } else {
         DXGI_PRESENT(0)
@@ -17214,6 +17212,9 @@ impl Meter {
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
+        // The dynamic performance controller sees the same second the log
+        // does: the measured frame time and how much of it waited on the GPU.
+        crate::dynperf::tick(ms, gpu);
         let prep = PREPARING.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
         let back = COPY_BACK.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
         if thresh != 0 {
@@ -17629,6 +17630,8 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
+        #[cfg(windows)]
+        leave_dxgi_fullscreen(&p.swap_chain);
         // Issue #96: if the HWND was destroyed under the swap chain (session change, a close
         // that reached the title's own procedure), end the run instead of running on as a
         // headless zombie process; #267: through the title's ending, not `process::exit`.
@@ -17663,11 +17666,13 @@ impl Host {
                     );
                     let (was_w, was_h) = (was >> 32, was & 0xFFFF_FFFF);
                     let shown = SHOWN_IN.load(Ordering::Acquire);
-                    // Another aspect: a borderless window fits it again on its own thread.
-                    if was != 0
-                        && shown != 0
-                        && u64::from(width) * was_h != u64::from(height) * was_w
-                    {
+                    // Another aspect (or another resolution while Fullscreen
+                    // matches the monitor's mode to it): fit again on the
+                    // window's thread.
+                    let aspect_changed = u64::from(width) * was_h != u64::from(height) * was_w;
+                    let size_changed_fullscreen = ACTIVE_MODE.load(Ordering::Acquire) == ASKED_FULLSCREEN
+                        && (u64::from(width) != was_w || u64::from(height) != was_h);
+                    if was != 0 && shown != 0 && (aspect_changed || size_changed_fullscreen) {
                         post_refit(HWND(shown as *mut std::ffi::c_void));
                     }
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
@@ -17849,11 +17854,6 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                #[cfg(windows)]
-                {
-                    apply_fullscreen(&p.swap_chain, p.hwnd);
-                    leave_dxgi_fullscreen(&p.swap_chain);
-                }
                 if xefg {
                     crate::xefg::before_present();
                 }
@@ -18066,12 +18066,16 @@ static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// The title hooks every window it creates. Only a close of the presentation
 /// window ends the run. Before the first frame, accept visible root windows.
 pub fn closes_game_window(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize) -> bool {
-    is_close_message(message, wparam)
+    let closes = is_close_message(message, wparam)
         && close_target(hwnd as usize, SHOWN_IN.load(Ordering::Acquire), || {
             let window = HWND(hwnd);
             // SAFETY: Win32 inspects the window handle without dereferencing it here.
             unsafe { IsWindowVisible(window).as_bool() && GetAncestor(window, GA_ROOTOWNER) == window }
-        })
+        });
+    if closes {
+        restore_display_mode();
+    }
+    closes
 }
 
 fn is_close_message(message: u32, wparam: usize) -> bool {
@@ -18159,6 +18163,7 @@ pub fn on_window_gone(end: fn()) {
 /// and the process terminated here. Once; returns at once, and the presents
 /// meanwhile show nothing.
 fn window_gone(hwnd: HWND) {
+    restore_display_mode();
     tracing::error!(?hwnd, "present: game window handle is no longer valid; ending the title");
     match ON_WINDOW_GONE.get() {
         Some(end) => end(),
@@ -18228,13 +18233,6 @@ fn exclusive_after_event(pending: &AtomicBool, query: impl FnOnce() -> Option<bo
 
 #[cfg(windows)]
 fn leave_dxgi_fullscreen(swap_chain: &IDXGISwapChain3) {
-    // A fullscreen entered by our own display mode is left only when asked
-    // (`apply_fullscreen`): this recovery is for one the title or DXGI
-    // switched to by itself (its Alt+Enter).
-    if EXCLUSIVE.load(Ordering::Acquire) {
-        CHECK_FULLSCREEN.store(false, Ordering::Relaxed);
-        return;
-    }
     let exclusive = exclusive_after_event(&CHECK_FULLSCREEN, || {
         let mut full = windows::core::BOOL(0);
         // SAFETY: a live swap chain and a writable BOOL. Request no output interface.
@@ -18244,6 +18242,12 @@ fn leave_dxgi_fullscreen(swap_chain: &IDXGISwapChain3) {
     if !exclusive {
         return;
     }
+    // Streamline's `SetFullscreenState` hook releases its proxy buffers before
+    // calling DXGI: pause frame generation and settle queued work first.
+    settle_now(WHY_SYNC);
+    invalidate_target_views();
+    crate::dlssfg::before_resize();
+    crate::framewarp::before_resize();
     // SAFETY: the presenter owns the swap chain. Windowed mode takes no target.
     match unsafe { swap_chain.SetFullscreenState(false, None) } {
         Ok(()) => tracing::info!("display mode: left DXGI exclusive fullscreen"),
@@ -19180,12 +19184,24 @@ pub fn display_mode_status() -> String {
     if SHOWN_IN.load(Ordering::Acquire) == 0 {
         return String::new();
     }
-    if EXCLUSIVE.load(Ordering::Acquire) {
-        "now: fullscreen (exclusive)".to_owned()
-    } else if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-        "now: borderless fullscreen".to_owned()
-    } else {
-        "now: windowed".to_owned()
+    match ACTIVE_MODE.load(Ordering::Acquire) {
+        ASKED_FULLSCREEN => {
+            if let Some(ov) = DISPLAY_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                if ov.hz > 0 {
+                    return format!("now: fullscreen ({}x{} @ {} Hz)", ov.width, ov.height, ov.hz);
+                }
+                return format!("now: fullscreen ({}x{})", ov.width, ov.height);
+            }
+            "now: fullscreen".to_owned()
+        }
+        ASKED_BORDERLESS => "now: borderless fullscreen".to_owned(),
+        _ => {
+            if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                "now: borderless fullscreen".to_owned()
+            } else {
+                "now: windowed".to_owned()
+            }
+        }
     }
 }
 
@@ -19215,6 +19231,9 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         message,
         WM_ACTIVATE | WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_WINDOWPOSCHANGED
     );
+    if watched && hwnd as usize == shown && CHANGING_DISPLAY.load(Ordering::Acquire) {
+        return false;
+    }
     let borderless = if watched && hwnd as usize == shown {
         WINDOWED
             .lock()
@@ -19228,6 +19247,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     if let Some((topmost, letterboxed, monitor)) = borderless {
         let window = HWND(hwnd);
         let z_only = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        let fullscreen = ACTIVE_MODE.load(Ordering::Acquire) == ASKED_FULLSCREEN;
         // SAFETY: the shown window and the backdrop, on the shown window's
         // thread; Z-order, visibility and plain queries only.
         unsafe {
@@ -19236,6 +19256,14 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
                     let active = (wparam & 0xFFFF) != WA_INACTIVE as usize;
                     let minimized = (wparam >> 16) & 0xFFFF != 0;
                     if active {
+                        if fullscreen
+                            && FULLSCREEN_DEFERRED.load(Ordering::Acquire)
+                            && !minimized
+                            && !IsIconic(window).as_bool()
+                        {
+                            FULLSCREEN_DEFERRED.store(false, Ordering::Release);
+                            post_display_mode(window, ASKED_FULLSCREEN);
+                        }
                         if topmost {
                             let _ = SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, z_only);
                         }
@@ -19269,13 +19297,34 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
                             }
                             let _ = SetWindowPos(window, Some(HWND_NOTOPMOST), 0, 0, 0, 0, z_only);
                         }
-                        if minimized {
+                        // When Fullscreen switched the physical display mode,
+                        // losing focus to another process restores the desktop
+                        // mode and minimizes cleanly, re-applying on return.
+                        if fullscreen && has_display_override() && !activated_same_process(lparam) {
+                            FULLSCREEN_DEFERRED.store(true, Ordering::Release);
+                            restore_display_mode();
+                            hide_backdrop();
+                            if !IsIconic(window).as_bool() {
+                                let _guard = DisplayChangeGuard::enter();
+                                let _ = ShowWindow(window, SW_MINIMIZE);
+                            }
+                        } else if minimized {
                             hide_backdrop();
                         }
                     }
                 }
                 // A minimized game leaves no black monitor behind.
                 WM_SIZE if wparam == SIZE_MINIMIZED as usize => hide_backdrop(),
+                // Back from minimized: if Fullscreen deferred its display-mode
+                // switch while iconic, queue it now that restoration finished.
+                WM_SIZE
+                    if fullscreen
+                        && FULLSCREEN_DEFERRED.load(Ordering::Acquire)
+                        && GetForegroundWindow() == window =>
+                {
+                    FULLSCREEN_DEFERRED.store(false, Ordering::Release);
+                    post_display_mode(window, ASKED_FULLSCREEN);
+                }
                 // Back from minimized: the activation came while still iconic,
                 // so show the backdrop here. Not a refit: that would size the
                 // window again and loop through WM_SIZE.
@@ -19326,13 +19375,12 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         return false;
     }
     if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
-        // Exclusive fullscreen has no instant toggle: Alt+Enter leaves it for
-        // the framed window. Otherwise it toggles borderless and windowed.
-        if EXCLUSIVE.load(Ordering::Acquire) {
-            apply_display_mode(HWND(hwnd), ASKED_WINDOWED);
-        } else {
-            switch_borderless(HWND(hwnd));
-        }
+        // Alt+Enter leaves Fullscreen or Borderless for the framed window,
+        // and enters Borderless from Windowed.
+        let frameless = ACTIVE_MODE.load(Ordering::Acquire) != ASKED_WINDOWED
+            || WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let next = if frameless { ASKED_WINDOWED } else { ASKED_BORDERLESS };
+        apply_display_mode(HWND(hwnd), next);
     }
     true
 }
@@ -19361,8 +19409,8 @@ static SWAPCHAIN_SIZE: AtomicU64 = AtomicU64::new(0);
 static BACKDROP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// `WM_APP_BORDERLESS` parameter: fit an already borderless window again
-/// ([`refit_borderless`]).
-const REFIT: usize = 3;
+/// ([`refit_borderless`]). Must not collide with the `ASKED_*` mode numbers.
+const REFIT: usize = 0xFF;
 
 /// Fits `(sw, sh)` inside `(mw, mh)` preserving aspect ratio; returns `(ox, oy, w, h)`.
 /// Bars of at most 1% of the monitor's side are not kept: stretching that
@@ -19523,34 +19571,337 @@ impl Drop for PerMonitorDpiAwareness {
     }
 }
 
-/// Makes `hwnd` a borderless window over the monitor it is on, or, if it
-/// is one, puts back its frame, place and size. On the window's thread.
-fn switch_borderless(hwnd: HWND) {
-    let _dpi = PerMonitorDpiAwareness::enter();
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-    // Not held while the window is moved: that sends it messages.
-    let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
-    // SAFETY: our caller's window, on its own thread; plain calls on it.
+/// Active display mode on the window's thread (`ASKED_*`). Starts windowed
+/// until startup or settings switches it.
+static ACTIVE_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(ASKED_WINDOWED);
+/// Guards against synchronous Win32 notifications (`WM_DISPLAYCHANGE`,
+/// `WM_WINDOWPOSCHANGED`, `WM_SIZE`, `WM_ACTIVATE`) emitted while we change
+/// the monitor's display mode or restyle the window on its own thread.
+static CHANGING_DISPLAY: AtomicBool = AtomicBool::new(false);
+/// Fullscreen's physical display-mode switch was deferred while minimized or
+/// after focus left the process; re-applied once the window is active again.
+static FULLSCREEN_DEFERRED: AtomicBool = AtomicBool::new(false);
+
+struct DisplayChangeGuard;
+
+impl DisplayChangeGuard {
+    fn enter() -> Option<Self> {
+        (!CHANGING_DISPLAY.swap(true, Ordering::AcqRel)).then_some(Self)
+    }
+}
+
+impl Drop for DisplayChangeGuard {
+    fn drop(&mut self) {
+        CHANGING_DISPLAY.store(false, Ordering::Release);
+    }
+}
+
+/// Monitor whose physical display mode was switched via `CDS_FULLSCREEN` for
+/// [`DisplayMode::Fullscreen`], restored on exit, mode change, or focus loss.
+struct DisplayOverride {
+    device: [u16; 32],
+    width: u32,
+    height: u32,
+    hz: u32,
+}
+
+static DISPLAY_OVERRIDE: Mutex<Option<DisplayOverride>> = Mutex::new(None);
+
+fn has_display_override() -> bool {
+    DISPLAY_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// Whether `WM_ACTIVATE`'s target handle (`lparam`) belongs to this process,
+/// so transient internal helper windows never trigger a fullscreen minimize.
+fn activated_same_process(lparam: isize) -> bool {
+    if lparam == 0 {
+        return false;
+    }
+    let mut pid = 0u32;
+    // SAFETY: `GetWindowThreadProcessId` accepts any window handle value.
     unsafe {
-        if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
-            hide_backdrop();
-            SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
-            let _ = SetWindowPlacement(hwnd, &was.placement);
-            // The frame put back is drawn; clear HWND_TOPMOST if composed flip set it.
-            let (z_after, flags) = if was.topmost {
-                (Some(HWND_NOTOPMOST), SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
+        GetWindowThreadProcessId(HWND(lparam as *mut std::ffi::c_void), Some(&mut pid));
+        pid != 0 && pid == windows::Win32::System::Threading::GetCurrentProcessId()
+    }
+}
+
+/// One enumerated OS display mode considered for [`DisplayMode::Fullscreen`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ModeCandidate {
+    width: u32,
+    height: u32,
+    bpp: u32,
+    hz: u32,
+    interlaced: bool,
+}
+
+/// Picks the best enumerated display mode matching `(want_w, want_h)` at 32+
+/// bpp: progressive modes beat interlaced, matching the desktop's active
+/// refresh rate (`desktop_hz`, within 1 Hz for 59/60 or 119/120 NTSC pairs)
+/// wins first, then the highest refresh not exceeding `desktop_hz`, and
+/// finally the highest refresh overall.
+fn pick_fullscreen_mode(
+    candidates: &[ModeCandidate],
+    want_w: u32,
+    want_h: u32,
+    desktop_hz: u32,
+) -> Option<usize> {
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.width == want_w && c.height == want_h && c.bpp >= 32)
+        .max_by_key(|(_, c)| {
+            let progressive = u8::from(!c.interlaced);
+            let tier = if desktop_hz > 0 && c.hz == desktop_hz {
+                3u8
+            } else if desktop_hz > 0 && c.hz.abs_diff(desktop_hz) <= 1 {
+                2u8
+            } else if desktop_hz > 0 && c.hz <= desktop_hz {
+                1u8
             } else {
-                (None, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
+                0u8
             };
-            let _ = SetWindowPos(hwnd, z_after, 0, 0, 0, 0, flags);
-            tracing::info!("display mode: window restored to windowed");
+            (progressive, tier, c.hz, c.bpp)
+        })
+        .map(|(idx, _)| idx)
+}
+
+/// Switches `hwnd`'s monitor to the swap chain's output resolution using
+/// `ChangeDisplaySettingsExW(..., CDS_FULLSCREEN)` instead of DXGI's legacy
+/// `IDXGISwapChain::SetFullscreenState(TRUE)`.
+///
+/// Direct3D 12 has no kernel FSE mode: `SetFullscreenState(TRUE)` fails with
+/// `DXGI_ERROR_NOT_CURRENTLY_AVAILABLE` (0x887A0022) under MSIX/GDK package
+/// identity and on NVIDIA Optimus / MSHybrid laptops, disables VRR
+/// (`DXGI_PRESENT_ALLOW_TEARING`), and tears down Streamline DLSS-G's
+/// `proxyBuffer` before DXGI rejects the call (`proxyBuffer is NULL` -> GPU
+/// fault 0x887A002B). Switching the display mode with `CDS_FULLSCREEN` and
+/// covering the monitor with a frameless window promotes the swap chain to
+/// hardware Independent Flip / DirectFlip while keeping Streamline's proxy
+/// buffers, VRR tearing, hybrid CASO scanout, and automatic OS restoration on
+/// process exit intact.
+fn apply_fullscreen_display_mode(hwnd: HWND) {
+    use windows::Win32::Graphics::Gdi::{
+        CDS_FULLSCREEN, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL, EDS_RAWMODE,
+        ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS, ENUM_DISPLAY_SETTINGS_MODE,
+        EnumDisplaySettingsExW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MONITORINFOEXW, MonitorFromWindow,
+    };
+    let packed = SWAPCHAIN_SIZE.load(Ordering::Acquire);
+    let (want_w, want_h) = ((packed >> 32) as u32, packed as u32);
+    if want_w == 0 || want_h == 0 || on_wine() {
+        return;
+    }
+    let _dpi = PerMonitorDpiAwareness::enter();
+    // SAFETY: plain GDI monitor and display-mode queries/changes on the window thread.
+    unsafe {
+        let handle = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFOEXW {
+            monitorInfo: MONITORINFO {
+                cbSize: size_of::<MONITORINFOEXW>() as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(handle, &raw mut info.monitorInfo).as_bool() {
             return;
         }
-        let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let device = info.szDevice;
+        // Moving Fullscreen to another monitor restores the previous monitor first.
+        let prev_other = {
+            let mut guard = DISPLAY_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|ov| ov.device != device) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(old) = prev_other {
+            let _ = ChangeDisplaySettingsExW(
+                PCWSTR(old.device.as_ptr()),
+                None,
+                None,
+                CDS_FULLSCREEN,
+                None,
+            );
+        }
+        let mut current = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let have_current = EnumDisplaySettingsExW(
+            PCWSTR(device.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut current,
+            EDS_RAWMODE,
+        )
+        .as_bool()
+            || EnumDisplaySettingsExW(
+                PCWSTR(device.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut current,
+                ENUM_DISPLAY_SETTINGS_FLAGS(0),
+            )
+            .as_bool();
+        if have_current && current.dmPelsWidth == want_w && current.dmPelsHeight == want_h {
+            // Either the desktop already runs at the game's resolution (no
+            // blink needed) or our own override is already active on this
+            // monitor (keep the record so leaving Fullscreen restores it).
+            tracing::info!(
+                width = want_w,
+                height = want_h,
+                hz = current.dmDisplayFrequency,
+                "display mode: monitor already matches game resolution for DirectFlip fullscreen"
+            );
+            return;
+        }
+        let desktop_hz = if have_current { current.dmDisplayFrequency } else { 0 };
+        let mut modes = Vec::new();
+        let mut candidates = Vec::new();
+        let mut index = 0u32;
+        loop {
+            let mut dm = DEVMODEW {
+                dmSize: size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if !EnumDisplaySettingsExW(
+                PCWSTR(device.as_ptr()),
+                ENUM_DISPLAY_SETTINGS_MODE(index),
+                &mut dm,
+                ENUM_DISPLAY_SETTINGS_FLAGS(0),
+            )
+            .as_bool()
+            {
+                break;
+            }
+            index += 1;
+            if dm.dmPelsWidth == want_w && dm.dmPelsHeight == want_h && dm.dmBitsPerPel >= 32 {
+                candidates.push(ModeCandidate {
+                    width: dm.dmPelsWidth,
+                    height: dm.dmPelsHeight,
+                    bpp: dm.dmBitsPerPel,
+                    hz: dm.dmDisplayFrequency,
+                    // Win32 DM_INTERLACED bit in dmDisplayFlags.
+                    interlaced: dm.Anonymous2.dmDisplayFlags & 0x2 != 0,
+                });
+                modes.push(dm);
+            }
+        }
+        let Some(chosen_idx) = pick_fullscreen_mode(&candidates, want_w, want_h, desktop_hz) else {
+            tracing::info!(
+                width = want_w,
+                height = want_h,
+                "display mode: monitor lists no exact mode for game resolution; keeping native mode with DirectFlip"
+            );
+            return;
+        };
+        let chosen = &modes[chosen_idx];
+        let status = ChangeDisplaySettingsExW(
+            PCWSTR(device.as_ptr()),
+            Some(chosen),
+            None,
+            CDS_FULLSCREEN,
+            None,
+        );
+        if status == DISP_CHANGE_SUCCESSFUL {
+            *DISPLAY_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = Some(DisplayOverride {
+                device,
+                width: chosen.dmPelsWidth,
+                height: chosen.dmPelsHeight,
+                hz: chosen.dmDisplayFrequency,
+            });
+            tracing::info!(
+                width = chosen.dmPelsWidth,
+                height = chosen.dmPelsHeight,
+                hz = chosen.dmDisplayFrequency,
+                "display mode: fullscreen display mode switched"
+            );
+        } else {
+            tracing::info!(
+                width = want_w,
+                height = want_h,
+                status = status.0,
+                "display mode: display kept its native mode; presenting fullscreen via DirectFlip"
+            );
+        }
+    }
+}
+
+/// Restores the desktop display mode if [`apply_fullscreen_display_mode`]
+/// switched a monitor via `CDS_FULLSCREEN`. Safe to call from any thread.
+fn restore_display_mode() {
+    let Some(ov) = DISPLAY_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    use windows::Win32::Graphics::Gdi::{CDS_FULLSCREEN, ChangeDisplaySettingsExW};
+    let _dpi = PerMonitorDpiAwareness::enter();
+    let _guard = DisplayChangeGuard::enter();
+    // SAFETY: passing `None` with `CDS_FULLSCREEN` restores the monitor's desktop mode.
+    let status = unsafe {
+        ChangeDisplaySettingsExW(
+            PCWSTR(ov.device.as_ptr()),
+            None,
+            None,
+            CDS_FULLSCREEN,
+            None,
+        )
+    };
+    tracing::info!(status = status.0, "display mode: desktop display mode restored");
+}
+
+/// Enters or updates [`DisplayMode::Borderless`] or [`DisplayMode::Fullscreen`]
+/// on the window's thread, preserving the original framed [`Windowed`] state
+/// across transitions between Borderless and Fullscreen.
+fn enter_frameless(hwnd: HWND, fullscreen: bool) {
+    let _dpi = PerMonitorDpiAwareness::enter();
+    let _guard = DisplayChangeGuard::enter();
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    let already_frameless = WINDOWED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|w| w.hwnd == hwnd.0 as usize);
+    let target_mode = if fullscreen { ASKED_FULLSCREEN } else { ASKED_BORDERLESS };
+    // SAFETY: our caller's window, on its own thread; plain calls on it.
+    unsafe {
+        if already_frameless {
+            ACTIVE_MODE.store(target_mode, Ordering::Release);
+            if fullscreen {
+                if !IsIconic(hwnd).as_bool() {
+                    FULLSCREEN_DEFERRED.store(false, Ordering::Release);
+                    apply_fullscreen_display_mode(hwnd);
+                } else {
+                    FULLSCREEN_DEFERRED.store(true, Ordering::Release);
+                }
+            } else {
+                FULLSCREEN_DEFERRED.store(false, Ordering::Release);
+                restore_display_mode();
+            }
+            if !IsIconic(hwnd).as_bool()
+                && let Some(fit) = fit_borderless(hwnd)
+            {
+                let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(w) = windowed.as_mut().filter(|w| w.hwnd == hwnd.0 as usize) {
+                    w.topmost = fit.topmost;
+                    w.letterboxed = fit.letterboxed;
+                    w.monitor = fit.monitor;
+                }
+            }
+            return;
+        }
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
         if GetWindowPlacement(hwnd, &mut placement).is_err()
-            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
+            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor)
+                .as_bool()
         {
             tracing::warn!("display mode: the window's place or its monitor is not known; staying windowed");
             return;
@@ -19558,10 +19909,25 @@ fn switch_borderless(hwnd: HWND) {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let frame = WS_OVERLAPPEDWINDOW.0 as isize;
-        let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
+        let edges =
+            (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
+        ACTIVE_MODE.store(target_mode, Ordering::Release);
+        if fullscreen {
+            if !IsIconic(hwnd).as_bool() {
+                FULLSCREEN_DEFERRED.store(false, Ordering::Release);
+                apply_fullscreen_display_mode(hwnd);
+            } else {
+                FULLSCREEN_DEFERRED.store(true, Ordering::Release);
+            }
+        } else {
+            FULLSCREEN_DEFERRED.store(false, Ordering::Release);
+        }
         let Some(fit) = fit_borderless(hwnd) else {
+            ACTIVE_MODE.store(ASKED_WINDOWED, Ordering::Release);
+            FULLSCREEN_DEFERRED.store(false, Ordering::Release);
+            restore_display_mode();
             SetWindowLongPtrW(hwnd, GWL_STYLE, style);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
             tracing::warn!("display mode: the window's monitor is not known; staying windowed");
@@ -19579,92 +19945,42 @@ fn switch_borderless(hwnd: HWND) {
     }
 }
 
-/// Exclusive-fullscreen request made on the window thread: 0 none, 1 enter,
-/// 2 leave, 3 leave and then go borderless.
-static FULLSCREEN_WANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-/// Whether the swap chain is in exclusive fullscreen because of
-/// [`apply_display_mode`] (not switched by the title itself).
-static EXCLUSIVE: AtomicBool = AtomicBool::new(false);
-const WANT_NONE: u8 = 0;
-const WANT_ENTER: u8 = 1;
-const WANT_LEAVE: u8 = 2;
-const WANT_LEAVE_BORDERLESS: u8 = 3;
-
-/// Applies one requested display mode on the window's thread. Exclusive
-/// fullscreen is entered and left by the present thread
-/// ([`apply_fullscreen`]), which owns the swap chain.
-fn apply_display_mode(hwnd: HWND, asked: u8) {
-    let Some(mode) = DisplayMode::from_asked(asked) else { return };
-    let exclusive = EXCLUSIVE.load(Ordering::Acquire);
-    let borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    match mode {
-        DisplayMode::Windowed => {
-            if exclusive {
-                FULLSCREEN_WANT.store(WANT_LEAVE, Ordering::Release);
-            } else if borderless {
-                switch_borderless(hwnd);
-            }
-        }
-        DisplayMode::Borderless => {
-            if exclusive {
-                FULLSCREEN_WANT.store(WANT_LEAVE_BORDERLESS, Ordering::Release);
-            } else if !borderless {
-                switch_borderless(hwnd);
-            }
-        }
-        DisplayMode::Fullscreen => {
-            // Exclusive fullscreen needs the plain window back first.
-            if borderless {
-                switch_borderless(hwnd);
-            }
-            if !exclusive {
-                FULLSCREEN_WANT.store(WANT_ENTER, Ordering::Release);
-            }
+/// Restores any overridden display mode and puts back `hwnd`'s framed style,
+/// placement, and size. On the window's thread.
+fn leave_frameless(hwnd: HWND) {
+    FULLSCREEN_DEFERRED.store(false, Ordering::Release);
+    ACTIVE_MODE.store(ASKED_WINDOWED, Ordering::Release);
+    restore_display_mode();
+    let _dpi = PerMonitorDpiAwareness::enter();
+    let _guard = DisplayChangeGuard::enter();
+    // Not held while the window is moved: that sends it messages.
+    let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // SAFETY: our caller's window, on its own thread; plain calls on it.
+    unsafe {
+        if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
+            hide_backdrop();
+            SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
+            let _ = SetWindowPlacement(hwnd, &was.placement);
+            // The frame put back is drawn; clear HWND_TOPMOST if composed flip set it.
+            let (z_after, flags) = if was.topmost {
+                (Some(HWND_NOTOPMOST), SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
+            } else {
+                (None, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
+            };
+            let _ = SetWindowPos(hwnd, z_after, 0, 0, 0, 0, flags);
+            tracing::info!("display mode: window restored to windowed");
         }
     }
 }
 
-/// Enters or leaves DXGI exclusive fullscreen when the window thread asked
-/// (`FULLSCREEN_WANT`), on the thread that owns the swap chain. A present in
-/// exclusive fullscreen must not name the tearing flag ([`present_flags`]).
-#[cfg(windows)]
-fn apply_fullscreen(swap_chain: &IDXGISwapChain3, hwnd: HWND) {
-    let want = FULLSCREEN_WANT.swap(WANT_NONE, Ordering::AcqRel);
-    if want == WANT_NONE {
-        return;
-    }
-    let exclusive = EXCLUSIVE.load(Ordering::Acquire);
-    let enter = want == WANT_ENTER;
-    if enter == exclusive {
-        // Already in (or out of) exclusive fullscreen: only the borderless
-        // switch a leave was paired with may remain.
-        if want == WANT_LEAVE_BORDERLESS && !exclusive {
-            post_display_mode(hwnd, ASKED_BORDERLESS);
-        }
-        return;
-    }
-    // SAFETY: the presenter owns the swap chain; a leave names no target and
-    // an entry takes the chain's output.
-    match unsafe { swap_chain.SetFullscreenState(enter, None) } {
-        Ok(()) => {
-            EXCLUSIVE.store(enter, Ordering::Release);
-            if enter {
-                tracing::info!("display mode: exclusive fullscreen");
-            } else {
-                tracing::info!("display mode: left exclusive fullscreen");
-                if want == WANT_LEAVE_BORDERLESS {
-                    post_display_mode(hwnd, ASKED_BORDERLESS);
-                }
-            }
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "display mode: could not switch exclusive fullscreen; staying as is");
-            // A failed entry keeps the borderless default instead of a
-            // half-switched window.
-            if enter {
-                post_display_mode(hwnd, ASKED_BORDERLESS);
-            }
-        }
+/// Applies one requested display mode on the window's thread.
+fn apply_display_mode(hwnd: HWND, asked: u8) {
+    let Some(mode) = DisplayMode::from_asked(asked) else { return };
+    match mode {
+        DisplayMode::Windowed => leave_frameless(hwnd),
+        DisplayMode::Borderless => enter_frameless(hwnd, false),
+        DisplayMode::Fullscreen => enter_frameless(hwnd, true),
     }
 }
 
@@ -19676,8 +19992,8 @@ fn post_display_mode(hwnd: HWND, asked: u8) {
     };
 }
 
-/// Fits an already borderless `hwnd` again: after the swap chain changes
-/// aspect, the display or its scaling changes, or the window lands on
+/// Fits an already frameless `hwnd` again: after the swap chain changes size
+/// or aspect, the display or its scaling changes, or the window lands on
 /// another monitor. On the window's thread.
 fn refit_borderless(hwnd: HWND) {
     let ours = WINDOWED
@@ -19688,6 +20004,10 @@ fn refit_borderless(hwnd: HWND) {
     // SAFETY: a plain query of our caller's window.
     if !ours || unsafe { IsIconic(hwnd) }.as_bool() {
         return;
+    }
+    let _guard = DisplayChangeGuard::enter();
+    if ACTIVE_MODE.load(Ordering::Acquire) == ASKED_FULLSCREEN {
+        apply_fullscreen_display_mode(hwnd);
     }
     if let Some(fit) = fit_borderless(hwnd) {
         let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
@@ -19729,14 +20049,18 @@ fn fit_borderless(hwnd: HWND) -> Option<Fit> {
                 .ok()
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
         };
+        let fullscreen = ACTIVE_MODE.load(Ordering::Acquire) == ASKED_FULLSCREEN;
         let composed = env_on("LARP_BORDERLESS_COMPOSED");
         let wine = on_wine();
-        let short = Borderless {
-            exact: env_on("LARP_BORDERLESS_EXACT"),
-            composed,
-            wine,
-        }
-        .stays_short();
+        // Fullscreen never drops a pixel for Composed Flip: it always takes
+        // hardware DirectFlip / Independent Flip over the whole monitor.
+        let short = !fullscreen
+            && Borderless {
+                exact: env_on("LARP_BORDERLESS_EXACT"),
+                composed,
+                wine,
+            }
+            .stays_short();
         let m = monitor.rcMonitor;
         let mw = m.right - m.left;
         let mh = m.bottom - m.top;
@@ -19798,16 +20122,29 @@ fn fit_borderless(hwnd: HWND) -> Option<Fit> {
         } else {
             hide_backdrop();
         }
-        tracing::info!(
-            left = m.left + ox,
-            top = m.top + oy,
-            width = fit_w,
-            height = borderless_h,
-            letterboxed,
-            topmost,
-            foreground,
-            "display mode: borderless fullscreen active"
-        );
+        if fullscreen {
+            tracing::info!(
+                left = m.left + ox,
+                top = m.top + oy,
+                width = fit_w,
+                height = borderless_h,
+                letterboxed,
+                topmost,
+                foreground,
+                "display mode: fullscreen active"
+            );
+        } else {
+            tracing::info!(
+                left = m.left + ox,
+                top = m.top + oy,
+                width = fit_w,
+                height = borderless_h,
+                letterboxed,
+                topmost,
+                foreground,
+                "display mode: borderless fullscreen active"
+            );
+        }
         Some(Fit {
             topmost,
             letterboxed,
@@ -20897,8 +21234,9 @@ mod prelude_sends_tests {
 #[cfg(test)]
 mod borderless_tests {
     use super::{
-        ASKED_BORDERLESS, ASKED_FULLSCREEN, ASKED_WINDOWED, Borderless, DisplayMode,
-        PerMonitorDpiAwareness, fit_aspect, startup_display_mode,
+        ASKED_BORDERLESS, ASKED_FULLSCREEN, ASKED_WINDOWED, Borderless, CHANGING_DISPLAY,
+        DisplayChangeGuard, DisplayMode, ModeCandidate, PerMonitorDpiAwareness, fit_aspect,
+        pick_fullscreen_mode, startup_display_mode,
     };
 
     #[cfg(windows)]
@@ -20984,6 +21322,54 @@ mod borderless_tests {
             let after = GetThreadDpiAwarenessContext();
             assert_ne!(AreDpiAwarenessContextsEqual(before, after), 0);
         }
+    }
+
+    #[test]
+    fn fullscreen_mode_picker_prefers_progressive_and_matches_desktop_refresh() {
+        let m = |width, height, bpp, hz, interlaced| ModeCandidate {
+            width,
+            height,
+            bpp,
+            hz,
+            interlaced,
+        };
+        let modes = [
+            m(1280, 720, 32, 120, false),
+            m(1920, 1080, 16, 120, false),
+            m(1920, 1080, 32, 60, false),
+            m(1920, 1080, 32, 120, true),
+            m(1920, 1080, 32, 120, false),
+            m(1920, 1080, 32, 165, false),
+        ];
+        // Exact match with the 120 Hz desktop beats 165 Hz, 60 Hz, 16-bit, and interlaced.
+        assert_eq!(pick_fullscreen_mode(&modes, 1920, 1080, 120), Some(4));
+        // On a 144 Hz desktop without a 144 Hz 1080p mode, the highest refresh <= 144 Hz wins.
+        assert_eq!(pick_fullscreen_mode(&modes, 1920, 1080, 144), Some(4));
+        // NTSC fractional pairs (59 vs 60 Hz) match the desktop tier before lower modes.
+        let tv_modes = [
+            m(1920, 1080, 32, 24, false),
+            m(1920, 1080, 32, 50, false),
+            m(1920, 1080, 32, 59, false),
+        ];
+        assert_eq!(pick_fullscreen_mode(&tv_modes, 1920, 1080, 60), Some(2));
+        // Unknown desktop refresh picks the highest progressive mode.
+        assert_eq!(pick_fullscreen_mode(&modes, 1920, 1080, 0), Some(5));
+        // Unsupported resolution returns None cleanly.
+        assert_eq!(pick_fullscreen_mode(&modes, 2560, 1440, 120), None);
+    }
+
+    #[test]
+    fn display_change_guard_blocks_nested_entry_and_resets_on_drop() {
+        use std::sync::atomic::Ordering;
+        assert!(!CHANGING_DISPLAY.load(Ordering::Acquire));
+        {
+            let outer = DisplayChangeGuard::enter();
+            assert!(outer.is_some());
+            assert!(CHANGING_DISPLAY.load(Ordering::Acquire));
+            assert!(DisplayChangeGuard::enter().is_none());
+        }
+        assert!(!CHANGING_DISPLAY.load(Ordering::Acquire));
+        assert!(DisplayChangeGuard::enter().is_some());
     }
 }
 

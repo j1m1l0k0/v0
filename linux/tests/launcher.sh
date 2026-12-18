@@ -327,5 +327,5 @@ reject 'Cannot run DXC' env DXC=/bin/false bash "$build" --check-deps
 bash "$build" --check-deps
 [[ ! -e $RECORD.cargo ]]
 bash "$build"
-grep -Fxq 'xwin build --locked --release --target x86_64-pc-windows-msvc -p larp' "$RECORD.cargo"
+grep -Fxq 'xwin build --locked --release --target x86_64-pc-windows-msvc -p larp -p julia-core -p d3d12_xs -p xg_xs -p xapu -p acphal -p chad -p xmem -p gameinput -p xcrdapi -p xgameruntime' "$RECORD.cargo"
 echo 'Linux launcher checks passed.'

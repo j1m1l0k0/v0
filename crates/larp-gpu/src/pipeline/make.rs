@@ -608,8 +608,8 @@ impl Pending {
             if !asked {
                 #[cfg(feature = "diagnostics")]
                 self.evidence.make_kind.store(DropEvidence::UNDECIDED, Ordering::Relaxed);
-                self.warmed.store(true, Ordering::Relaxed);
-                self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                self.warmed.store(true, Ordering::Release);
+                self.queue_state.store(NOT_QUEUED, Ordering::Release);
             }
             asked
         };
@@ -717,8 +717,8 @@ impl Pending {
         if !asked {
             #[cfg(feature = "diagnostics")]
             self.evidence.make_kind.store(DropEvidence::UNDECIDED, Ordering::Relaxed);
-            self.warmed.store(warmed, Ordering::Relaxed);
-            self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+            self.warmed.store(warmed, Ordering::Release);
+            self.queue_state.store(NOT_QUEUED, Ordering::Release);
         }
         !asked
     }
@@ -1538,16 +1538,68 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
 }
 
-/// Hands `p` to the workers unless it is queued or made, or one of its
-/// shaders is skipped (`LARP_SKIP_PIPELINES`).
-fn queue(p: &Arc<Pending>) {
-    // One made and released already has its blob: its first draw makes it.
-    if p.warmed.load(Ordering::Relaxed) {
-        return;
+/// Hands `p` to the workers unless it is queued, made, or passed over on
+/// disk, or one of its shaders is skipped (`LARP_SKIP_PIPELINES`).
+/// Returns `true` when `p` was handed to [`start`].
+fn queue(p: &Arc<Pending>) -> bool {
+    // One made and released (or passed over by the warm manifest) already has
+    // its blob on disk: its first draw makes it.
+    if p.warmed.load(Ordering::Acquire) || try_skip_warm(p) || p.warmed.load(Ordering::Acquire) {
+        return false;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
         start(p, QUEUED);
+        return true;
     }
+    false
+}
+
+/// Pre-queue fast-path for [`queue`]: skips queuing a warming-only pipeline
+/// when the warm manifest is active and its expected blob is already on disk.
+///
+/// If a live draw concurrently calls [`ready`] -> [`start`] with
+/// [`REQUESTED`], [`Queue::push`] only checks `p.warmed` when
+/// `priority == QUEUED`, so [`REQUESTED`] still builds `p` cleanly.
+fn try_skip_warm(p: &Pending) -> bool {
+    try_skip_warm_with(
+        p,
+        super::manifest::mode(),
+        || p.should_preload_keep(),
+        || {
+            super::manifest::expected(&p.key)
+                .is_some_and(|expected| super::blobs::on_disk(&expected))
+        },
+    )
+}
+
+fn try_skip_warm_with(
+    p: &Pending,
+    mode: super::manifest::Mode,
+    should_preload_keep: impl FnOnce() -> bool,
+    expected_on_disk: impl FnOnce() -> bool,
+) -> bool {
+    if mode != super::manifest::Mode::On
+        || p.shaders.is_empty()
+        || super::skipped_shader(&p.shaders).is_some()
+        || p.computes()
+        || p.asked.load(Ordering::Acquire) != u64::MAX
+        || p.queue_state.load(Ordering::Acquire) != NOT_QUEUED
+        || p.warmed.load(Ordering::Acquire)
+        || p.made.get().is_some()
+        || should_preload_keep()
+        || !expected_on_disk()
+    {
+        return false;
+    }
+    if p.asked.load(Ordering::Acquire) != u64::MAX
+        || p.queue_state.load(Ordering::Acquire) != NOT_QUEUED
+        || p.warmed.swap(true, Ordering::AcqRel)
+    {
+        return false;
+    }
+    super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+    super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
+    true
 }
 
 /// Lazy mode skips replay of the full creation list. Still prepare the
@@ -1719,12 +1771,12 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         mark_prediction(&p, lazy, true, false, &CUTS);
     }
     if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
-        queue(&p);
+        let _ = queue(&p);
     }
     if lazy && !p.computes() && prior_quads().contains(p.key()) {
         let q = shared(Pending::quad_of(&p));
         q.mark_preload_drawn();
-        queue(&q);
+        let _ = queue(&q);
     }
     p
 }
@@ -1884,16 +1936,18 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             if !preload_on_creation(lazy, p.computes(), p.preload_tier()) {
                 return;
             }
-            queue(&p);
-            queued += 1;
+            if queue(&p) {
+                queued += 1;
+            }
             if variant {
                 let q = shared(Pending::quad_of(&p));
                 if lazy || drawn_keys.contains(q.key()) {
                     q.mark_preload_drawn();
                     drawn_marked += 1;
                 }
-                queue(&q);
-                variants += 1;
+                if queue(&q) {
+                    variants += 1;
+                }
             }
         };
         if lazy {
@@ -2787,12 +2841,12 @@ impl Queue {
     /// Queues a pipeline, or puts a queued one among those asked for.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        let prev = p.queue_state.load(Ordering::Relaxed);
+        let prev = p.queue_state.load(Ordering::Acquire);
         // A worker can release the PSO between queue()'s fast check and this lock.
-        if prev >= priority || (priority == QUEUED && p.warmed.load(Ordering::Relaxed)) {
+        if prev >= priority || (priority == QUEUED && p.warmed.load(Ordering::Acquire)) {
             return None;
         }
-        p.queue_state.store(priority, Ordering::Relaxed);
+        p.queue_state.store(priority, Ordering::Release);
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if p.computes() {
@@ -2929,12 +2983,12 @@ fn set_worker_phase(flag: &AtomicBool, active: bool) {
 /// before making it, since the release path also locks QUEUE.
 fn claim_without_workers(p: &Pending, priority: u8) -> bool {
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
-        || (priority == QUEUED && p.warmed.load(Ordering::Relaxed))
+    if p.queue_state.load(Ordering::Acquire) != NOT_QUEUED
+        || (priority == QUEUED && p.warmed.load(Ordering::Acquire))
     {
         return false;
     }
-    p.queue_state.store(MAKING, Ordering::Relaxed);
+    p.queue_state.store(MAKING, Ordering::Release);
     true
 }
 
@@ -4954,5 +5008,61 @@ mod tests {
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+    }
+
+    #[test]
+    fn pre_queue_warm_skip_respects_mode_compute_preload_requests_and_allows_later_draws() {
+        use super::super::manifest::Mode;
+        let graphics = || {
+            Arc::new(Pending::new(
+                vec![test_shader("vertex", "0123456789abcdef"), test_shader("pixel", "fedcba9876543210")],
+                Some(Arc::new(GraphicsState::default())),
+            ))
+        };
+        let compute = Arc::new(Pending::new(
+            vec![test_shader("compute", "1122334455667788")],
+            None,
+        ));
+
+        let passed_before = super::super::blobs::PASSED_OVER.load(Ordering::Relaxed);
+        let skipped_before = super::super::manifest::SKIPPED.load(Ordering::Relaxed);
+
+        // Compute, Off/Verify modes, preloaded, missing blob, asked, or already queued never skip.
+        assert!(!try_skip_warm_with(&compute, Mode::On, || false, || true));
+        let p_mode = graphics();
+        assert!(!try_skip_warm_with(&p_mode, Mode::Off, || false, || true));
+        assert!(!try_skip_warm_with(&p_mode, Mode::Verify, || false, || true));
+        assert!(!try_skip_warm_with(&p_mode, Mode::On, || true, || true));
+        assert!(!try_skip_warm_with(&p_mode, Mode::On, || false, || false));
+
+        let p_asked = graphics();
+        p_asked.asked.store(7, Ordering::Release);
+        assert!(!try_skip_warm_with(&p_asked, Mode::On, || false, || true));
+
+        let p_queued = graphics();
+        p_queued.queue_state.store(QUEUED, Ordering::Release);
+        assert!(!try_skip_warm_with(&p_queued, Mode::On, || false, || true));
+
+        assert_eq!(super::super::blobs::PASSED_OVER.load(Ordering::Relaxed), passed_before);
+        assert_eq!(super::super::manifest::SKIPPED.load(Ordering::Relaxed), skipped_before);
+
+        // Eligible warming graphics PSO hits manifest + disk: marked warmed once,
+        // subsequent QUEUED push is ignored, and REQUESTED draw promotion still builds cleanly.
+        let p_hit = graphics();
+        assert!(try_skip_warm_with(&p_hit, Mode::On, || false, || true));
+        assert!(p_hit.warmed.load(Ordering::Acquire));
+        assert_eq!(super::super::blobs::PASSED_OVER.load(Ordering::Relaxed), passed_before + 1);
+        assert_eq!(super::super::manifest::SKIPPED.load(Ordering::Relaxed), skipped_before + 1);
+
+        // A second attempt on an already-warmed PSO does not double-count.
+        assert!(!try_skip_warm_with(&p_hit, Mode::On, || false, || true));
+        assert_eq!(super::super::blobs::PASSED_OVER.load(Ordering::Relaxed), passed_before + 1);
+        assert_eq!(super::super::manifest::SKIPPED.load(Ordering::Relaxed), skipped_before + 1);
+
+        let mut q = Queue::new();
+        assert_eq!(q.push(&p_hit, QUEUED), None, "QUEUED push skips an already-warmed PSO");
+        p_hit.asked.store(42, Ordering::Release);
+        assert_eq!(q.push(&p_hit, REQUESTED), Some(true), "REQUESTED draw still queues cleanly");
+        assert!(Arc::ptr_eq(&q.pop(0).unwrap(), &p_hit));
     }
 }
