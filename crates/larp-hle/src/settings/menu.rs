@@ -83,6 +83,7 @@ enum ControlRow {
     WheelWeaponSwitch,
     AutoPadLayout,
     PromptStyle,
+    GtaOnline,
     Bind(usize),
     ResetDefaults,
 }
@@ -99,6 +100,7 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::WheelWeaponSwitch,
         ControlRow::AutoPadLayout,
         ControlRow::PromptStyle,
+        ControlRow::GtaOnline,
     ];
     for i in 0..mnk::CONTROLS.len() {
         rows.push(ControlRow::Bind(i));
@@ -391,7 +393,7 @@ fn control_choice_count(row: ControlRow) -> usize {
         ControlRow::SprintMode => mnk::SprintMode::ALL.len(),
         ControlRow::VehicleAutoCenter => 3,
         ControlRow::PromptStyle => mnk::PromptMode::ALL.len(),
-        ControlRow::Bind(_) | ControlRow::ResetDefaults => 0,
+        ControlRow::Bind(_) | ControlRow::ResetDefaults | ControlRow::GtaOnline => 0,
     }
 }
 
@@ -417,7 +419,7 @@ fn control_current_idx(row: ControlRow) -> usize {
             .iter()
             .position(|&m| m == mnk::prompt_mode())
             .unwrap_or(0),
-        ControlRow::Bind(_) | ControlRow::ResetDefaults => 0,
+        ControlRow::Bind(_) | ControlRow::ResetDefaults | ControlRow::GtaOnline => 0,
     }
 }
 
@@ -454,7 +456,7 @@ fn control_choice_text(row: ControlRow, idx: usize) -> String {
             .unwrap_or_default()
             .as_str()
             .to_owned(),
-        ControlRow::Bind(_) | ControlRow::ResetDefaults => String::new(),
+        ControlRow::Bind(_) | ControlRow::ResetDefaults | ControlRow::GtaOnline => String::new(),
     }
 }
 
@@ -528,7 +530,7 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
                 format!("Prompts -> {} (next start, {})", mode.as_str(), file_label(&p))
             })
         }
-        ControlRow::Bind(_) | ControlRow::ResetDefaults => return,
+        ControlRow::Bind(_) | ControlRow::ResetDefaults | ControlRow::GtaOnline => return,
     };
     s.menu.note = Some(match res {
         Ok(msg) => msg,
@@ -566,6 +568,14 @@ fn act_on_controls(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (s.menu.page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
+        // Not a Mouse & Keyboard action: it explains where the title keeps it.
+        if let ControlRow::GtaOnline = row {
+            s.menu.note = Some(
+                "GTA Online opens in the title's own pause menu (Esc); the runtime stays offline. The layer cannot add buttons there."
+                    .to_owned(),
+            );
+            return;
+        }
         if !mnk::enabled() {
             s.menu.note = Some("Mouse & Keyboard inactive (check Enabled=1 or bindings.ini syntax).".to_owned());
             return;
@@ -835,6 +845,12 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             mnk::prompt_mode().as_str().to_owned(),
             "next start",
             "On-screen icon style: auto (PC key caps with bindings.ini), keys, xbox, or playstation.",
+        ),
+        ControlRow::GtaOnline => (
+            "GTA Online",
+            "offline".to_owned(),
+            "now",
+            "GTA Online is the title's own mode: open it from its pause menu (Esc). The runtime is an offline console, so online is not reached here.",
         ),
         ControlRow::Bind(i) => {
             let m = mnk::CONTROLS[i];
@@ -1108,6 +1124,22 @@ mod tests {
         assert_eq!(control_choice_text(ControlRow::AutoPadLayout, 0), "off");
         assert_eq!(control_choice_text(ControlRow::AutoPadLayout, 1), "on");
         assert!(!mnk::CONTROLS.iter().any(|m| m.key == "AutoPadLayout"));
+    }
+
+    #[test]
+    fn gta_online_is_one_action_row_that_explains_where_the_title_keeps_it() {
+        let rows = control_rows();
+        assert_eq!(rows.iter().filter(|r| matches!(r, ControlRow::GtaOnline)).count(), 1);
+        assert_eq!(control_choice_count(ControlRow::GtaOnline), 0);
+        assert_eq!(control_choice_text(ControlRow::GtaOnline, 0), "");
+        let mut s = open_menu();
+        s.menu.page = CONTROLS_PAGE;
+        s.menu.cursor[CONTROLS_PAGE] = rows.iter().position(|r| matches!(r, ControlRow::GtaOnline)).unwrap();
+        act_on_controls(&mut s, CONFIRM);
+        // It says where the mode lives and changes nothing else.
+        assert!(s.menu.open);
+        assert!(s.menu.edit.is_none());
+        assert!(s.menu.note.as_deref().is_some_and(|n| n.contains("pause menu (Esc)")));
     }
 
     #[test]
