@@ -103,15 +103,16 @@ mod native {
 
     pub(super) fn enabled() -> bool {
         // Check the hardware selected by the host, never the console's
-        // synthetic adapter. Even an explicit "on" cannot opt other GPUs in.
-        let amd = larp_shader::emit::host_is_amd();
-        if !amd {
+        // synthetic adapter. Active on native AMD (`amdxc64.dll`) and native
+        // Intel (`igc64.dll` / `igd12um64xe*.dll`) LLVM driver compilers.
+        let guarded_vendor = larp_shader::emit::host_is_amd() || crate::host::host_is_intel();
+        if !guarded_vendor {
             return false;
         }
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
             let value = std::env::var("LARP_COMPILER_GUARD").ok();
-            policy(amd, crate::host::on_wine(), value.as_deref())
+            policy(guarded_vendor, crate::host::on_wine(), value.as_deref())
         })
     }
 
@@ -171,17 +172,34 @@ mod native {
             }
         };
         if fault.module_base != 0 {
+            let module = module_file_name(fault.module_base);
             tracing::error!(
                 mode,
                 blob,
                 shaders = %super::shader_label(blob),
-                at = %format_args!("amdxc64.dll+{:#x}", fault.instruction - fault.module_base),
+                at = %format_args!("{module}+{:#x}", fault.instruction.saturating_sub(fault.module_base)),
                 read = %format_args!("{:#x}", fault.read_address),
-                "host pipeline: driver shader compiler fault caught by LARP_COMPILER_GUARD (0xc0000005)"
+                "host pipeline: driver shader compiler fault caught by LARP_COMPILER_GUARD"
             );
         }
         // SAFETY: this call requested ID3D12PipelineState.
         unsafe { finish(hr, out) }
+    }
+
+    fn module_file_name(module_base: usize) -> String {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+        let mut buf = [0u16; 260];
+        // SAFETY: `buf` is a valid writable UTF-16 buffer for `GetModuleFileNameW`.
+        let len = unsafe { GetModuleFileNameW(module_base as _, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len == 0 || len >= buf.len() {
+            return "driver_compiler.dll".to_owned();
+        }
+        let full = String::from_utf16_lossy(&buf[..len]);
+        std::path::Path::new(&full)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("driver_compiler.dll")
+            .to_owned()
     }
 
     // Preserve the exact HRESULT on ordinary failure and only take
@@ -267,6 +285,44 @@ mod native {
             r.NumberParameters = 2;
             r.ExceptionCode = 0xe06d7363u32 as i32; // MSVC C++ exception
             assert!(!accepts(&r, image));
+        }
+
+        #[test]
+        fn intel_compiler_guard_accepts_module_av_and_uncaught_cxx_throws() {
+            unsafe extern "C" {
+                fn larp_intel_compiler_filter(
+                    record: *const EXCEPTION_RECORD,
+                    compiler: HMODULE,
+                    fault: *mut Fault,
+                ) -> i32;
+            }
+            let image = unsafe { GetModuleHandleW(std::ptr::null()) };
+            assert!(!image.is_null());
+            let other = unsafe { GetModuleHandleW(windows::core::w!("ntdll.dll").as_ptr()) };
+            assert!(!other.is_null() && other != image);
+            let accepts = |r: &EXCEPTION_RECORD, module| {
+                let mut fault = Fault::default();
+                unsafe { larp_intel_compiler_filter(r, module, &mut fault) == 1 }
+            };
+
+            let mut r: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+            r.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+            r.ExceptionAddress = image.cast();
+            r.NumberParameters = 2;
+            r.ExceptionInformation[0] = 1; // write fault inside igc64 / igd12um64xeh
+            r.ExceptionInformation[1] = 0xDEAD_BEEF;
+            assert!(accepts(&r, image));
+            assert!(!accepts(&r, other));
+
+            // Uncaught Win64 MSVC `_CxxThrowException` (`0xE06D7363`) thrown from `image`:
+            let mut cxx: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+            cxx.ExceptionCode = 0xe06d7363u32 as i32;
+            cxx.ExceptionAddress = other.cast(); // RaiseException in KERNELBASE
+            cxx.NumberParameters = 4;
+            cxx.ExceptionInformation[0] = 0x1993_0520;
+            cxx.ExceptionInformation[3] = image as usize;
+            assert!(accepts(&cxx, image));
+            assert!(!accepts(&cxx, other));
         }
     }
 }

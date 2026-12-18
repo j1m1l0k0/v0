@@ -3570,7 +3570,26 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         } else {
             larp_shader::GraphicsRuntime::NativeWindowsD3d12
         };
-        let capabilities = larp_shader::GpuCapabilities::select(identity, runtime);
+        let mut capabilities = larp_shader::GpuCapabilities::select(identity, runtime);
+        let mut o0 = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        let double_precision = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS,
+                (&raw mut o0).cast(),
+                size_of_val(&o0) as u32,
+            )
+            .ok()
+            .map(|()| o0.DoublePrecisionFloatShaderOps.as_bool());
+        let mut o9 = D3D12_FEATURE_DATA_D3D12_OPTIONS9::default();
+        let typed64_atomics = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS9,
+                (&raw mut o9).cast(),
+                size_of_val(&o9) as u32,
+            )
+            .ok()
+            .map(|()| o9.AtomicInt64OnTypedResourceSupported.as_bool());
+        capabilities = capabilities.with_d3d12_features(double_precision, typed64_atomics);
         let nvidia = identity.is_nvidia();
         let amd = identity.is_amd();
         let rdna2 = amd && larp_shader::emit::rdna2_device(desc.DeviceId);

@@ -2316,7 +2316,7 @@ fn in_structure_memory(at: u64) -> bool {
 fn drop_unbuilt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| drop_unbuilt_for(
-        larp_shader::emit::host_is_amd(),
+        larp_shader::emit::host_is_amd() || crate::host::host_is_intel(),
         std::env::var("LARP_DROP_UNBUILT_RT").ok().as_deref(),
     ))
 }

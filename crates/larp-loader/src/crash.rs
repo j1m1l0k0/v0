@@ -14,7 +14,7 @@ use std::io::Write;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
-    EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
+    EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, HMODULE,
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -131,13 +131,14 @@ pub fn report_crashes() {
     crate::tls_watch::install();
 }
 
-/// What the vectored handler reports as it happens.
-const FATAL: [i32; 6] = [
+/// What the vectored handler reports as it happens (`EXCEPTION_STACK_OVERFLOW`
+/// is excluded from first-chance VEH reporting so `report()` never exhausts the
+/// remaining ~4 KiB guard page before `UnhandledExceptionFilter` runs).
+const FATAL: [i32; 5] = [
     EXCEPTION_ACCESS_VIOLATION,
     EXCEPTION_ILLEGAL_INSTRUCTION,
     EXCEPTION_PRIV_INSTRUCTION,
     EXCEPTION_INT_DIVIDE_BY_ZERO,
-    EXCEPTION_STACK_OVERFLOW,
     EXCEPTION_BREAKPOINT,
 ];
 

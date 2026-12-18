@@ -107,7 +107,8 @@ fn preload_no_depth_mode() -> PreloadNoDepthMode {
     static MODE: OnceLock<PreloadNoDepthMode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let env = std::env::var("LARP_PRELOAD_NO_DEPTH").ok();
-        let mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine());
+        let lean_default = crate::host::on_wine() || crate::host::host_is_intel();
+        let mode = parse_preload_no_depth_mode(env.as_deref(), lean_default);
         tracing::info!(?mode, "pipelines: graphics_no_depth startup preload mode");
         mode
     })
@@ -1137,6 +1138,33 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// here, the title's next need is a compiler of its own beside the
 /// workers. (The budgeted waits leave compute to the workers: a compile
 /// can take many seconds, and those waits can end.)
+/// True when the calling thread has a large enough stack reservation to enter
+/// `larp_shader` + the driver's JIT shader compiler (`igc64.dll` / `amdxc64.dll`)
+/// inline without risking `STATUS_STACK_OVERFLOW (0xC00000FD)` on small console
+/// title threads. On Intel GPUs we require >= 32 MiB (our 64 MiB worker threads);
+/// on other hosts >= 8 MiB.
+fn caller_has_compiler_stack() -> bool {
+    #[cfg(windows)]
+    {
+        let (mut low, mut high) = (0usize, 0usize);
+        // SAFETY: queries the current Win32 thread's stack bounds from its TEB.
+        unsafe {
+            windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high);
+        }
+        let reserved = high.saturating_sub(low);
+        let min_bytes = if crate::host::host_is_intel() {
+            32 << 20
+        } else {
+            8 << 20
+        };
+        reserved == 0 || reserved >= min_bytes
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 fn wait_for(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
     feeder();
@@ -1159,11 +1187,12 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    let made_here_flag = claim(p);
+    let made_here_flag = caller_has_compiler_stack() && claim(p);
     if made_here_flag {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else if p.made.get().is_none() {
+        bump(p);
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         let _waiter = DoneWaiter::enter();
         let (lock, done) = &DONE;
@@ -1311,6 +1340,8 @@ fn feeder() {
                     && (WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
+                        || LISTING.load(Ordering::Acquire)
+                        || HOLD.load(Ordering::Relaxed)
                         || feeds_always())
                 {
                     // SAFETY: the heartbeat of this build of the title
@@ -1467,7 +1498,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         return;
     }
     let started = Instant::now();
-    if !p.computes() && claim(p) {
+    if !p.computes() && caller_has_compiler_stack() && claim(p) {
         make_here(p);
     } else {
         bump(p);
@@ -1850,7 +1881,8 @@ fn select_lazy(
 fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
     let listing = Listing::begin(&LISTING);
     set_worker_phase(&HOLD, true);
-    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
+    feeder();
+    let spawned = super::worker_builder().name("larp-pipelines-listed".into()).spawn(move || {
         let _listing = listing;
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names with a blob on
@@ -2087,7 +2119,12 @@ pub fn wait_until_all_made() {
     feeder();
     set_worker_phase(&AT_PHASES, true);
     sync_driver_compiler_priority(true);
+    let mut ticks = 0u32;
     while phases_pending(&LISTING, &WAITING) {
+        if ticks % 10 == 0 {
+            crate::ram_pressure::tick();
+        }
+        ticks = ticks.wrapping_add(1);
         std::thread::sleep(Duration::from_millis(50));
     }
     set_worker_phase(&AT_PHASES, false);
@@ -2590,7 +2627,7 @@ static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// with nothing counted yet and waited the whole half second, 2.5 s of
 /// waiting in every frame in which pipelines were being made (several runs:
 /// "2504 ms waiting for pipelines" in each such frame).
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
@@ -2610,9 +2647,10 @@ fn wait(p: &Pending, frame: u64) {
     let started = Instant::now();
     // (A graphics pipeline takes a driver well under the budget mostly;
     // one made here can take longer, and the frame's budget is spent then.)
-    if !p.computes() && claim(p) {
+    if !p.computes() && caller_has_compiler_stack() && claim(p) {
         make_here(p);
     } else {
+        bump(p);
         until_made(p, left);
     }
     let waited = started.elapsed().min(left);
@@ -3302,16 +3340,17 @@ fn worker_count() -> WorkerPlan {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
-    let avail_phys = memory_status().map(|m| m.ull_avail_phys);
+    let avail_headroom = avail_memory_headroom().map(|(commit, phys)| commit.min(phys));
     let in_world = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
         .ok().and_then(|n| n.trim().parse::<usize>().ok());
     let recover = startup_active()
         && std::env::var_os("LARP_PIPELINE_RECOVERY").is_some_and(|v| v == "1")
         && !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).reserves_retired;
-    let plan = worker_plan(logical, ram_gib, asked, larp_shader::emit::host_is_amd(), avail_phys, in_world, recover);
+    let capped_driver = larp_shader::emit::host_is_amd() || crate::host::host_is_intel();
+    let plan = worker_plan(logical, ram_gib, asked, capped_driver, avail_headroom, in_world, recover);
     tracing::info!(
         workers = plan.steady, while_held = plan.initial, logical,
-        ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
+        ram_gib = ?ram_gib, avail_headroom_mb = ?avail_headroom.map(|b| b >> 20),
         "host pipeline workers: started"
     );
     plan

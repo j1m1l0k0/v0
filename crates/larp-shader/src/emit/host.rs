@@ -246,7 +246,7 @@ impl Host {
                         Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                             ShaderRegister: u32::from(slot),
                             RegisterSpace: super::ROOT_CBV_SPACE,
-                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
                         },
                     },
                     ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
@@ -388,6 +388,14 @@ impl Host {
                 });
             }
         }
+        let has_vs = stages
+            .iter()
+            .any(|&(_, vis)| vis == D3D12_SHADER_VISIBILITY_VERTEX);
+        let mut flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+        if has_vs {
+            flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        }
         let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
             Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
             Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -396,9 +404,7 @@ impl Host {
                     pParameters: params.as_ptr(),
                     NumStaticSamplers: samplers.len() as u32,
                     pStaticSamplers: samplers.as_ptr(),
-                    Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
-                        | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                    Flags: flags,
                 },
             },
         };
@@ -409,10 +415,13 @@ impl Host {
             D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error))
                 .map_err(err)?;
             let blob: ID3DBlob = blob.ok_or("no root signature blob")?;
-            let bytes = std::slice::from_raw_parts(
-                blob.GetBufferPointer().cast::<u8>(),
-                blob.GetBufferSize(),
-            );
+            let ptr = blob.GetBufferPointer().cast::<u8>();
+            let len = blob.GetBufferSize();
+            let bytes = if len == 0 || ptr.is_null() {
+                &[]
+            } else {
+                std::slice::from_raw_parts(ptr, len)
+            };
             let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes).map_err(err)?;
             Ok(root)
         }
@@ -603,6 +612,7 @@ impl Host {
             mask: Sub<u32>,
             raster: Sub<D3D12_RASTERIZER_DESC>,
             depth: Sub<D3D12_DEPTH_STENCIL_DESC>,
+            topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
             targets: Sub<D3D12_RT_FORMAT_ARRAY>,
             dsv: Sub<DXGI_FORMAT>,
             samples: Sub<DXGI_SAMPLE_DESC>,
@@ -653,6 +663,10 @@ impl Host {
                 },
             ),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, depth),
+            topology: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            ),
             targets: Sub(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
                 targets,

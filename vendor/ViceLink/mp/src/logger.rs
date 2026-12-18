@@ -208,6 +208,7 @@ fn prune_coop_logs(main: &std::path::Path, keep: usize) {
 /// Logs every Rust panic in the mod (thread, file:line, message and backtrace) to `log` and
 /// flushes at once. Panics are otherwise caught at the hook boundaries and would leave no trace.
 pub fn install_panic_hook(log: LogHandle) {
+    let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let thread = std::thread::current();
         let name = thread.name().unwrap_or("unnamed");
@@ -223,6 +224,7 @@ pub fn install_panic_hook(log: LogHandle) {
         let bt = std::backtrace::Backtrace::force_capture();
         log.error(format!("PANIC in thread '{name}' at {at}: {msg}\n{bt}"));
         log.flush();
+        prev(info);
     }));
 }
 

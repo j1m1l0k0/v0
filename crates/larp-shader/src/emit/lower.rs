@@ -3756,6 +3756,19 @@ impl<'a> Lower<'a> {
             s.threads = Some(cs.threads);
             // (by hash: more than the header's, for code that keeps more there: `LDS_BYTES`)
             s.lds_dwords = super::by_hash::lds_bytes(&x.native.code, &cs) / 4;
+            let has_ray_query = crate::host_capabilities().intel
+                && insts().any(|i| super::sites::Synthetic::of(&i.machine).is_some());
+            if has_ray_query
+                && !insts().any(|i| {
+                    matches!(i.fields, Fields::Ds { .. })
+                        && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
+                })
+            {
+                // `sites` replaced the console walk's software BVH stack in LDS with host
+                // `RayQuery`: clear dead LDS so line 3985 does not force `[WaveSize(32)]` on
+                // Intel Xe-HPG (where RTU synchronous traversal prefers 16-lane SIMD16).
+                s.lds_dwords = 0;
+            }
             // by hash: the LDS the program's own arrays take, short of what the console allocates
             let own_barriers = super::by_hash::current_lowering().own_barriers;
             if let Some(own) = own_barriers {
@@ -3942,7 +3955,10 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-            if ROWS.get() {
+            let alchemist_rq_rows = has_ray_query
+                && crate::host_identity().is_some_and(|id| id.is_intel_alchemist())
+                && crate::host_wave_capabilities().supports_wave16();
+            if ROWS.get() || alchemist_rq_rows {
                 let fits = !x.native.wave64
                     && console_lanes
                     && s.lds_dwords == 0
@@ -4698,6 +4714,9 @@ impl<'a> Lower<'a> {
         let z = self.s.m.i32(0);
         let lo = self.s.m.select(c, on, lo, z);
         let hi = self.s.m.select(c, on, hi, z);
+        if crate::host_capabilities().no_double_precision {
+            return self.active_f64_sum_no_fp64(lo, hi, high);
+        }
         self.s.flags |= flags::WAVE_OPS | flags::DOUBLES;
         let f64t = self.s.m.double();
         let i32t = self.s.t.i32;
@@ -4738,6 +4757,204 @@ impl<'a> Lower<'a> {
             r_hi = self.s.m.extract(c, split, 1);
         }
         Ok(if high { r_hi } else { r_lo })
+    }
+
+    /// Compensated float-float (`hi_f32 + lo_f32`) `WaveActiveSum` of IEEE-754 binary64
+    /// `(lo, hi)` values for GPUs without hardware FP64 (`ISA_TYPE_DF` absent on Intel Arc
+    /// Alchemist / Xe-HPG `0x56A0`). Never emits `TypeDef::Double`, `f64` intrinsics, or
+    /// `flags::DOUBLES`.
+    fn active_f64_sum_no_fp64(&mut self, lo: V, hi: V, high: bool) -> Result<V, Why> {
+        self.s.flags |= flags::WAVE_OPS;
+        let c = self.cur;
+        let f32t = self.s.t.f32;
+        let k0 = self.s.m.i32(0);
+        let sign_mask = self.s.m.i32(0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, hi, sign_mask);
+        let k20 = self.s.m.i32(20);
+        let k7ff = self.s.m.i32(0x7FF);
+        let exp64 = self.s.m.bin(c, Bin::LShr, hi, k20);
+        let exp64 = self.s.m.bin(c, Bin::And, exp64, k7ff);
+
+        // Split normal f64 (exp64 in 897..=1150) into exact truncated top-24-bit f32 + signed
+        // 29-bit remainder f32; outside that range use rounded f64_to_f32_bits with 0 remainder.
+        let rounded_bits = self.f64_to_f32_bits(lo, hi);
+        let k896 = self.s.m.i32(896);
+        let k897 = self.s.m.i32(897);
+        let k1150 = self.s.m.i32(1150);
+        let k23 = self.s.m.i32(23);
+        let k3 = self.s.m.i32(3);
+        let k29 = self.s.m.i32(29);
+        let frac_mask = self.s.m.i32(0x000F_FFFF);
+        let frac_hi = self.s.m.bin(c, Bin::And, hi, frac_mask);
+        let m23_hi = self.s.m.bin(c, Bin::Shl, frac_hi, k3);
+        let m23_lo = self.s.m.bin(c, Bin::LShr, lo, k29);
+        let m23 = self.s.m.bin(c, Bin::Or, m23_hi, m23_lo);
+        let exp32_norm = self.s.m.bin(c, Bin::Sub, exp64, k896);
+        let exp32_sh = self.s.m.bin(c, Bin::Shl, exp32_norm, k23);
+        let trunc_body = self.s.m.bin(c, Bin::Or, exp32_sh, m23);
+        let trunc_bits = self.s.m.bin(c, Bin::Or, sign, trunc_body);
+        let ge_897 = self.s.m.cmp(c, pred::IUGE, exp64, k897);
+        let le_1150 = self.s.m.cmp(c, pred::IULE, exp64, k1150);
+        let in_norm = self.s.m.bin(c, Bin::And, ge_897, le_1150);
+        let head_bits = self.s.m.select(c, in_norm, trunc_bits, rounded_bits);
+        let x_hi = self.as_float(head_bits);
+
+        let rem_mask = self.s.m.i32(0x1FFF_FFFF);
+        let rem29 = self.s.m.bin(c, Bin::And, lo, rem_mask);
+        let rem_f = self.s.m.cast(c, Cast::UiToFp, rem29, f32t);
+        let k948 = self.s.m.i32(948);
+        let k949 = self.s.m.i32(949);
+        let ge_949 = self.s.m.cmp(c, pred::IUGE, exp64, k949);
+        let scale_ok = self.s.m.bin(c, Bin::And, ge_949, le_1150);
+        let scale_exp = self.s.m.bin(c, Bin::Sub, exp64, k948);
+        let scale_sh = self.s.m.bin(c, Bin::Shl, scale_exp, k23);
+        let scale_bits = self.s.m.select(c, scale_ok, scale_sh, k0);
+        let scale_f = self.as_float(scale_bits);
+        let rem_scaled = self.s.m.bin(c, Bin::Mul, rem_f, scale_f);
+        let rem_scaled_i = self.as_int(rem_scaled);
+        let rem_signed_bits = self.s.m.bin(c, Bin::Or, sign, rem_scaled_i);
+        let rem_signed_f = self.as_float(rem_signed_bits);
+        let fz = self.s.m.f32(0);
+        let x_lo = self.s.m.select(c, scale_ok, rem_signed_f, fz);
+
+        let (op_sum, signed_flag) = (self.s.m.i8(0), self.s.m.i8(0));
+        let mut sum_hi = self
+            .s
+            .op(c, "waveActiveOp.f32", Attr::NoUnwind, f32t, 119, &[x_hi, op_sum, signed_flag]);
+        let mut sum_lo = self
+            .s
+            .op(c, "waveActiveOp.f32", Attr::NoUnwind, f32t, 119, &[x_lo, op_sum, signed_flag]);
+
+        if self.exchange.is_some() {
+            if !self.all_lanes(self.cur_ir) {
+                need(self.cur_ir);
+                return Err("a wave reduction where not every lane runs");
+            }
+            let hi_i = self.as_int(sum_hi);
+            let lo_i = self.as_int(sum_lo);
+            let ((h0, h1), (l0, l1)) = self.exchange_halves_2(self.cur, hi_i, lo_i);
+            let c = self.cur;
+            let (h0, h1) = (self.as_float(h0), self.as_float(h1));
+            let (l0, l1) = (self.as_float(l0), self.as_float(l1));
+            // Knuth TwoSum(h0, h1) + (l0 + l1)
+            let s = self.s.m.bin(c, Bin::Add, h0, h1);
+            let v = self.s.m.bin(c, Bin::Sub, s, h0);
+            let s_sub_v = self.s.m.bin(c, Bin::Sub, s, v);
+            let e0 = self.s.m.bin(c, Bin::Sub, h0, s_sub_v);
+            let e1 = self.s.m.bin(c, Bin::Sub, h1, v);
+            let err = self.s.m.bin(c, Bin::Add, e0, e1);
+            let l_sum = self.s.m.bin(c, Bin::Add, l0, l1);
+            sum_hi = s;
+            sum_lo = self.s.m.bin(c, Bin::Add, l_sum, err);
+        }
+
+        // Normalize (sum_hi, sum_lo) and pack into IEEE-754 binary64 (r_lo, r_hi).
+        let c = self.cur;
+        let t = self.s.m.bin(c, Bin::Add, sum_hi, sum_lo);
+        let t_sub_hi = self.s.m.bin(c, Bin::Sub, t, sum_hi);
+        let err = self.s.m.bin(c, Bin::Sub, sum_lo, t_sub_hi);
+        let (r_lo, r_hi) = self.f32_pair_to_f64_words(t, err);
+        Ok(if high { r_hi } else { r_lo })
+    }
+
+    /// Packs a normalized `(head: f32, tail: f32)` pair into IEEE-754 binary64 `(lo, hi)` words
+    /// using only `i32` and `f32` operations.
+    fn f32_pair_to_f64_words(&mut self, head: V, tail: V) -> (V, V) {
+        let c = self.cur;
+        let f32t = self.s.t.f32;
+        let i32t = self.s.t.i32;
+        let bits = self.as_int(head);
+        let k0 = self.s.m.i32(0);
+        let k1 = self.s.m.i32(1);
+        let k3 = self.s.m.i32(3);
+        let k20 = self.s.m.i32(20);
+        let k23 = self.s.m.i32(23);
+        let k29 = self.s.m.i32(29);
+        let k31 = self.s.m.i32(31);
+        let kff = self.s.m.i32(0xFF);
+        let sign_mask = self.s.m.i32(0x8000_0000);
+        let frac23_mask = self.s.m.i32(0x007F_FFFF);
+
+        let sign = self.s.m.bin(c, Bin::And, bits, sign_mask);
+        let exp32_raw = self.s.m.bin(c, Bin::LShr, bits, k23);
+        let exp32 = self.s.m.bin(c, Bin::And, exp32_raw, kff);
+        let frac23 = self.s.m.bin(c, Bin::And, bits, frac23_mask);
+
+        // Normal f32 (`1 <= exp32 <= 254`): base f64 + signed 29-bit tail contribution.
+        let k896 = self.s.m.i32(896);
+        let exp64_norm = self.s.m.bin(c, Bin::Add, exp32, k896);
+        let exp64_sh = self.s.m.bin(c, Bin::Shl, exp64_norm, k20);
+        let frac23_hi = self.s.m.bin(c, Bin::LShr, frac23, k3);
+        let norm_hi_u = self.s.m.bin(c, Bin::Or, exp64_sh, frac23_hi);
+        let norm_lo_u = self.s.m.bin(c, Bin::Shl, frac23, k29);
+
+        // Scale `tail` into units of 1 f64 ULP of `head`: 2^(52 - (exp32 - 127)) -> biased exp `306 - exp32`.
+        let k53 = self.s.m.i32(53);
+        let k254 = self.s.m.i32(254);
+        let k306 = self.s.m.i32(306);
+        let exp_ge_53 = self.s.m.cmp(c, pred::IUGE, exp32, k53);
+        let exp_le_254 = self.s.m.cmp(c, pred::IULE, exp32, k254);
+        let tail_scale_ok = self.s.m.bin(c, Bin::And, exp_ge_53, exp_le_254);
+        let tail_exp = self.s.m.bin(c, Bin::Sub, k306, exp32);
+        let tail_exp_sh = self.s.m.bin(c, Bin::Shl, tail_exp, k23);
+        let tail_scale_bits = self.s.m.select(c, tail_scale_ok, tail_exp_sh, k0);
+        let tail_scale_f = self.as_float(tail_scale_bits);
+        let tail_ulp_f = self.s.m.bin(c, Bin::Mul, tail, tail_scale_f);
+        let tail_ord = self.s.m.cmp(c, pred::ORD, tail_ulp_f, tail_ulp_f);
+        let lim = self.s.m.f32(536_870_912.0_f32.to_bits());
+        let neg_lim = self.s.m.f32((-536_870_912.0_f32).to_bits());
+        let lt_lim = self.s.m.cmp(c, pred::OLT, tail_ulp_f, lim);
+        let gt_neg_lim = self.s.m.cmp(c, pred::OGT, tail_ulp_f, neg_lim);
+        let in_lim = self.s.m.bin(c, Bin::And, lt_lim, gt_neg_lim);
+        let tail_valid = self.s.m.bin(c, Bin::And, tail_ord, in_lim);
+        let fz = self.s.m.f32(0);
+        let safe_ulp_f = self.s.m.select(c, tail_valid, tail_ulp_f, fz);
+        let raw_delta = self.s.m.cast(c, Cast::FpToSi, safe_ulp_f, i32t);
+        // Signed delta relative to `head`'s magnitude direction: same sign adds, opposite sign subtracts.
+        let head_neg = self.s.m.cmp(c, pred::NE, sign, k0);
+        let neg_delta = self.s.m.bin(c, Bin::Sub, k0, raw_delta);
+        let mag_delta = self.s.m.select(c, head_neg, neg_delta, raw_delta);
+        let delta_hi = self.s.m.bin(c, Bin::AShr, mag_delta, k31);
+        let adj_lo = self.s.m.bin(c, Bin::Add, norm_lo_u, mag_delta);
+        let lo_wrapped = self.s.m.cmp(c, pred::IULT, adj_lo, norm_lo_u);
+        let carry = self.s.m.select(c, lo_wrapped, k1, k0);
+        let hi_plus_delta = self.s.m.bin(c, Bin::Add, norm_hi_u, delta_hi);
+        let adj_hi_u = self.s.m.bin(c, Bin::Add, hi_plus_delta, carry);
+        let norm_hi = self.s.m.bin(c, Bin::Or, sign, adj_hi_u);
+
+        // Subnormal f32 (`exp32 == 0 && frac23 != 0`): hardware-normalized via `UiToFp(frac23)`.
+        let sub_f = self.s.m.cast(c, Cast::UiToFp, frac23, f32t);
+        let sub_b = self.as_int(sub_f);
+        let n_exp_raw = self.s.m.bin(c, Bin::LShr, sub_b, k23);
+        let n_exp = self.s.m.bin(c, Bin::And, n_exp_raw, kff);
+        let n_frac = self.s.m.bin(c, Bin::And, sub_b, frac23_mask);
+        let k747 = self.s.m.i32(747);
+        let sub_exp64 = self.s.m.bin(c, Bin::Add, n_exp, k747);
+        let sub_exp64_sh = self.s.m.bin(c, Bin::Shl, sub_exp64, k20);
+        let n_frac_hi = self.s.m.bin(c, Bin::LShr, n_frac, k3);
+        let sub_body = self.s.m.bin(c, Bin::Or, sub_exp64_sh, n_frac_hi);
+        let sub_hi = self.s.m.bin(c, Bin::Or, sign, sub_body);
+        let sub_lo = self.s.m.bin(c, Bin::Shl, n_frac, k29);
+        let frac_nz = self.s.m.cmp(c, pred::NE, frac23, k0);
+        let zero_or_sub_hi = self.s.m.select(c, frac_nz, sub_hi, sign);
+        let zero_or_sub_lo = self.s.m.select(c, frac_nz, sub_lo, k0);
+
+        // Inf / NaN (`exp32 == 255`).
+        let inf_exp = self.s.m.i32(0x7FF0_0000);
+        let k_qnan = self.s.m.i32(0x0008_0000);
+        let qnan_bit = self.s.m.select(c, frac_nz, k_qnan, k0);
+        let special_frac = self.s.m.bin(c, Bin::Or, qnan_bit, frac23_hi);
+        let special_body = self.s.m.bin(c, Bin::Or, inf_exp, special_frac);
+        let special_hi = self.s.m.bin(c, Bin::Or, sign, special_body);
+        let special_lo = norm_lo_u;
+
+        let is_zero_exp = self.s.m.cmp(c, pred::EQ, exp32, k0);
+        let is_special = self.s.m.cmp(c, pred::EQ, exp32, kff);
+        let non_zero_hi = self.s.m.select(c, is_special, special_hi, norm_hi);
+        let r_hi = self.s.m.select(c, is_zero_exp, zero_or_sub_hi, non_zero_hi);
+        let non_zero_lo = self.s.m.select(c, is_special, special_lo, adj_lo);
+        let r_lo = self.s.m.select(c, is_zero_exp, zero_or_sub_lo, non_zero_lo);
+        (r_lo, r_hi)
     }
 
     /// The sum of two 16-bit floats (the low halves of `a` and `b`) as the console's
@@ -16310,6 +16527,9 @@ impl<'a> Lower<'a> {
                 return Err("image atomic data");
             };
             let width = if wide { 2 } else { 1 };
+            if wide && crate::host_capabilities().no_typed64_atomics {
+                return Err("a 64-bit typed image atomic on a host without AtomicInt64OnTypedResource");
+            }
             let vals = self.vgprs(inst, data, if compare { 2 * width } else { width })?;
             let (ty, component) = if wide {
                 self.s.flags |= flags::INT64 | flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64;

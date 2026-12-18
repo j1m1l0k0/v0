@@ -552,6 +552,9 @@ fn write_standalone_julia_ini(command: &Command, config: &Config, root: &Path) -
     if let Some(stream) = env_map.remove("LARP_STREAM_BUDGET_MB") {
         out.push_str(&format!("stream_budget_mb = {stream}\n"));
     }
+    if config.launch.skip_intro {
+        out.push_str("title_args = \"-skipToIIS\"\n");
+    }
 
     // Paths already emitted under [paths] do not need duplicate [env] lines.
     for handled in ["LARP_CACHE_DIR", "LARP_DATA_DIR", "LARP_SHADER_REPLACE", "LARP_GAME_DIR"] {

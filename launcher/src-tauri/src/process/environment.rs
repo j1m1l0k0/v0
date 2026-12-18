@@ -530,7 +530,7 @@ pub(super) fn build(
         if let Some(mb) = launch.card_budget {
             child.env("LARP_CARD_BUDGET_MB", mb.to_string());
         }
-        if launch.skip_intro {
+        if launch.skip_intro && child.get_program() != std::ffi::OsStr::new("powershell.exe") {
             child.arg("-skipToIIS");
         }
         return Ok(child);

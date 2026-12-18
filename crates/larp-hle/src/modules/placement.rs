@@ -511,9 +511,16 @@ pub extern "system" fn CreateThread(
     } else {
         (start, parameter, None)
     };
+    const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x0001_0000;
+    const MIN_TITLE_THREAD_RESERVE: usize = 8 << 20;
     let bind_before_start = bound_to().is_some();
-    let host_flags = if bind_before_start { flags | CREATE_SUSPENDED } else { flags };
-    let thread = create(attributes, stack, start, parameter, host_flags, id);
+    let base_flags = if bind_before_start { flags | CREATE_SUSPENDED } else { flags };
+    let (host_stack, host_flags) = if stack > 0 && stack < MIN_TITLE_THREAD_RESERVE {
+        (MIN_TITLE_THREAD_RESERVE, base_flags | STACK_SIZE_PARAM_IS_A_RESERVATION)
+    } else {
+        (stack, base_flags)
+    };
+    let thread = create(attributes, host_stack, start, parameter, host_flags, id);
     if thread.is_null() {
         if let Some(wrapped) = wrapped {
             // SAFETY: Windows did not create a thread to take ownership.

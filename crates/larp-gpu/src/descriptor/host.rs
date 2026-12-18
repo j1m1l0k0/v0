@@ -567,11 +567,12 @@ pub(crate) fn probe_view_limit() {
             made.is_ok()
         };
         // The replacement lighting shaders use the portable heap's fixed slots.
-        // On Radeon, translating for the larger heap also crashes amdxc64
-        // on RT resolves (vodka-rdna 1e96b93). Other drivers keep the probe.
+        // On Radeon and Intel Arc, translating for the larger 2M heap breaks
+        // replacement shader fixed-slot contracts (`999_999` / `606_783`) and
+        // crashes LLVM driver compilers on RT resolves (vodka-rdna 1e96b93).
         let probe = probe_large_heap(
             crate::host::on_wine(),
-            larp_shader::emit::host_is_amd(),
+            larp_shader::emit::host_is_amd() || crate::host::host_is_intel(),
             std::env::var("LARP_UNCAPPED_VIEWS").ok().as_deref(),
         );
         let views = if probe && fits(UNCAPPED_VIEWS) {

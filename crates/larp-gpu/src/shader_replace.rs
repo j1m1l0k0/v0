@@ -218,6 +218,8 @@ struct File {
     tuavs: Vec<(u8, u8, u32, u8)>,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
+    /// `SFI0` feature flags declared by the container (`0x1` = `DOUBLES`, `0x40_0000` = `ATOMIC_TYPED64`).
+    sfi0: u64,
     /// Optional Intel-specific variant (`<shader-replace>/intel/<hash>.<stage>.dxil`).
     intel: Option<Box<File>>,
     /// True when this entry exists only under `intel/` with no portable file beside it;
@@ -700,6 +702,12 @@ impl Replacements {
         if chosen.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
             return None;
         }
+        let caps = larp_shader::host_capabilities();
+        if (caps.no_double_precision && (chosen.sfi0 & 0x1) != 0)
+            || (caps.no_typed64_atomics && (chosen.sfi0 & 0x40_0000) != 0)
+        {
+            return None;
+        }
         if key == FACE_RIG && !face_rig_supported(
             larp_shader::emit::host_is_amd(),
             crate::host::on_wine(),
@@ -720,6 +728,7 @@ impl Replacements {
                         od.views.clone_from(&base.views);
                         od.interface.clone_from(&base.interface);
                         od.heap = base.heap;
+                        od.sfi0 = base.sfi0;
                         tracing::info!(file = %path.display(), "Blackwell 616-620: using -Od shadow replacement");
                         Some(od)
                     }
@@ -1419,6 +1428,10 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
     if c.part(FourCC::RTS0).is_some() {
         return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
     }
+    let sfi0 = c
+        .part(FourCC(*b"SFI0"))
+        .and_then(|p| p.data.get(..8))
+        .map_or(0, |b| u64::from_le_bytes(b.try_into().expect("8 bytes")));
     let bindings = bindings(&c)?;
     let digest = larp_shader::emit::container_digest(&bytes);
     let digest_set = bytes[4..20] != digest;
@@ -1442,6 +1455,7 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
         tsrv_shift_dword: None,
         tuavs: Vec::new(),
         interface: None,
+        sfi0,
         intel: None,
         intel_only: false,
         is_intel_variant: false,
@@ -1471,9 +1485,27 @@ fn attach_intel_variants(
             Ok((key, mut variant)) => {
                 variant.is_intel_variant = true;
                 if let Some(base) = files.get_mut(&key) {
-                    variant.views.clone_from(&base.views);
-                    variant.heap = base.heap;
-                    variant.interface.clone_from(&base.interface);
+                    if variant.views.is_empty() {
+                        variant.views.clone_from(&base.views);
+                    }
+                    variant.heap |= base.heap;
+                    if variant.interface.is_none() {
+                        variant.interface.clone_from(&base.interface);
+                    }
+                    if variant.cbvs.is_empty() {
+                        variant.cbvs.clone_from(&base.cbvs);
+                    }
+                    if variant.srvs.is_empty() {
+                        variant.srvs.clone_from(&base.srvs);
+                        variant.srv_shift_dword = base.srv_shift_dword;
+                    }
+                    if variant.tsrvs.is_empty() {
+                        variant.tsrvs.clone_from(&base.tsrvs);
+                        variant.tsrv_shift_dword = base.tsrv_shift_dword;
+                    }
+                    if variant.tuavs.is_empty() {
+                        variant.tuavs.clone_from(&base.tuavs);
+                    }
                     if let Err(why) = variant.validate_sidecars(false) {
                         *refused += 1;
                         tracing::warn!(
@@ -2179,6 +2211,7 @@ mod tests {
             tsrv_shift_dword: None,
             tuavs: Vec::new(),
             interface: None,
+            sfi0: 0,
             intel: None,
             intel_only: false,
             is_intel_variant: false,
@@ -2556,6 +2589,7 @@ mod tests {
             tsrvs: Vec::new(),
             tsrv_shift_dword: None,
             tuavs,
+            sfi0: 0,
             intel: None,
             intel_only: false,
             is_intel_variant: false,

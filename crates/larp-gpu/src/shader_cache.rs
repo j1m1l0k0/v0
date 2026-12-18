@@ -375,8 +375,12 @@ pub(crate) fn hash_gpu_profile_settings(hash: &mut blake3::Hasher) {
     let waves = larp_shader::host_wave_capabilities();
     let wave16 = larp_shader::emit::host_wave16_cache_bytes();
     if caps.intel || waves.supports_wave16() || wave16.is_some() {
-        hash.update(b"gpu_caps_v1:");
+        hash.update(b"gpu_caps_v2:");
         hash.update(&caps.to_cache_bytes());
+        if let Some(id) = larp_shader::host_identity() {
+            hash.update(&id.vendor_id.to_le_bytes());
+            hash.update(&id.device_id.to_le_bytes());
+        }
         hash.update(&waves.min_lanes.to_le_bytes());
         hash.update(&waves.max_lanes.to_le_bytes());
         hash.update(&waves.selected_lanes.to_le_bytes());

@@ -57,8 +57,6 @@ impl Module {
                     .map(|(_, code)| code);
                 match self.funcs[*f as usize].attr {
                     Some(Attr::ReadNone) => code.is_some_and(plain_opcode),
-                    // a sample at a given level or with given gradients, at any coordinates
-                    Some(Attr::ReadOnly) => matches!(code, Some(62 | 63 | 65)),
                     _ => false,
                 }
             }

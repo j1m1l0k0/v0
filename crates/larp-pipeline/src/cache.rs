@@ -143,6 +143,14 @@ pub struct VfsCacheStats {
     pub crc32_failures: u64,
 }
 
+/// Byte threshold on `VfsStore::pending` that triggers automatic settling once
+/// the background writer has committed a new batch on disk (32 MiB bounds
+/// large full-ISA driver PSO blobs such as Intel Arc `zebin` payloads).
+const STORE_SETTLE_PENDING_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Entry-count threshold on `VfsStore::pending` that triggers automatic settling.
+const SHADER_SETTLE_PENDING_THRESHOLD: usize = 512;
+
 /// One payload queued for the writer, readable before it reaches the file.
 #[derive(Clone, Debug)]
 struct PendingEntry {
@@ -150,6 +158,9 @@ struct PendingEntry {
     /// shader cache, `[0, 0]` for other stores.
     meta: [u64; 2],
     payload: Vec<u8>,
+    /// Set to `true` by the background writer only after this entry's batch
+    /// TOC and footer have been written to the `.pak` on disk.
+    published: Arc<AtomicBool>,
 }
 
 /// The shared `.pak` machinery: an append-only file of payloads with a
@@ -172,6 +183,10 @@ pub struct VfsStore {
     entries: DashMap<u64, PakEntry>,
     /// Entries queued in the writer and not yet flushed.
     pending: DashMap<u64, PendingEntry>,
+    /// Approximate uncompressed payload bytes currently held in `pending`.
+    pending_bytes: AtomicU64,
+    /// `writer.flush_count()` observed at the last `settle()`.
+    last_settled_flushes: AtomicU64,
     /// Serializes remappings so an older mapping never replaces a newer one.
     refresh_lock: Mutex<()>,
     /// Writer generation the mapping was made from.
@@ -204,11 +219,6 @@ struct ReadOnlyShaderStore {
 enum ShaderBackend {
     ReadWrite {
         store: Arc<VfsStore>,
-        /// `writer.stats().flushes` observed at the last `settle()`.
-        last_settled_flushes: AtomicU64,
-        /// Set when an insert overwrites a key already present in the store,
-        /// deferring `settle()` until the next durable `flush()`.
-        has_overwrite: AtomicBool,
     },
     ReadOnly(Arc<ReadOnlyShaderStore>),
 }
@@ -395,6 +405,8 @@ impl VfsStore {
             map: RwLock::new(None),
             entries: DashMap::new(),
             pending: DashMap::new(),
+            pending_bytes: AtomicU64::new(0),
+            last_settled_flushes: AtomicU64::new(0),
             refresh_lock: Mutex::new(()),
             generation,
             hits: AtomicU64::new(0),
@@ -594,8 +606,40 @@ impl VfsStore {
     /// Forgets `key` in memory (a damaged or refused entry): the record stays
     /// in the file until a later insert replaces it and a vacuum drops it.
     pub fn forget(&self, key: u64) {
-        self.pending.remove(&key);
+        if let Some((_, old)) = self.pending.remove(&key) {
+            self.sub_pending_bytes(old.payload.len() as u64);
+        }
         self.entries.remove(&key);
+    }
+
+    fn sub_pending_bytes(&self, bytes: u64) {
+        let _ = self
+            .pending_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(bytes))
+            });
+    }
+
+    /// Drops already-flushed entries from `pending` once either the entry count
+    /// or resident byte threshold is reached and the writer has published a new
+    /// batch footer on disk. Runs for every `VfsStore` (including pipeline PSO
+    /// blobs, where Intel `zebin` blobs are tens to hundreds of KiB each).
+    fn maybe_settle(&self) {
+        if self.pending.len() < SHADER_SETTLE_PENDING_THRESHOLD
+            && self.pending_bytes.load(Ordering::Relaxed) < STORE_SETTLE_PENDING_BYTES
+        {
+            return;
+        }
+        let flushes = self.writer.flush_count();
+        let prev = self.last_settled_flushes.load(Ordering::Relaxed);
+        if flushes > prev
+            && self
+                .last_settled_flushes
+                .compare_exchange(prev, flushes, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            let _ = self.settle();
+        }
     }
 
     /// Remaps if a vacuum changed the file since the last mapping.
@@ -612,13 +656,19 @@ impl VfsStore {
         meta: [u64; 2],
         payload: Vec<u8>,
     ) -> std::result::Result<(), VfsError> {
-        self.pending.insert(
+        let bytes = payload.len() as u64;
+        let published = Arc::new(AtomicBool::new(false));
+        self.pending_bytes.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(old) = self.pending.insert(
             key,
             PendingEntry {
                 meta,
                 payload: payload.clone(),
+                published: Arc::clone(&published),
             },
-        );
+        ) {
+            self.sub_pending_bytes(old.payload.len() as u64);
+        }
         let command = PakWrite {
             key,
             compiler_stamp: meta[1],
@@ -626,11 +676,17 @@ impl VfsStore {
             kind,
             payload,
         };
-        if let Err(e) = self.writer.write(command) {
-            self.pending.remove(&key);
+        if let Err(e) = self.writer.write_tracked(command, Arc::clone(&published)) {
+            if let Some((_, removed)) = self
+                .pending
+                .remove_if(&key, |_, cur| Arc::ptr_eq(&cur.published, &published))
+            {
+                self.sub_pending_bytes(removed.payload.len() as u64);
+            }
             return Err(e);
         }
         self.inserts.fetch_add(1, Ordering::Relaxed);
+        self.maybe_settle();
         Ok(())
     }
 
@@ -643,13 +699,19 @@ impl VfsStore {
         meta: [u64; 2],
         payload: Vec<u8>,
     ) -> std::result::Result<(), VfsError> {
-        self.pending.insert(
+        let bytes = payload.len() as u64;
+        let published = Arc::new(AtomicBool::new(false));
+        self.pending_bytes.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(old) = self.pending.insert(
             key,
             PendingEntry {
                 meta,
                 payload: payload.clone(),
+                published: Arc::clone(&published),
             },
-        );
+        ) {
+            self.sub_pending_bytes(old.payload.len() as u64);
+        }
         let command = PakWrite {
             key,
             compiler_stamp: meta[1],
@@ -657,35 +719,37 @@ impl VfsStore {
             kind,
             payload,
         };
-        if let Err(e) = self.writer.try_write(command) {
-            self.pending.remove(&key);
+        if let Err(e) = self.writer.try_write_tracked(command, Arc::clone(&published)) {
+            if let Some((_, removed)) = self
+                .pending
+                .remove_if(&key, |_, cur| Arc::ptr_eq(&cur.published, &published))
+            {
+                self.sub_pending_bytes(removed.payload.len() as u64);
+            }
             return Err(e);
         }
         self.inserts.fetch_add(1, Ordering::Relaxed);
+        self.maybe_settle();
         Ok(())
     }
 
     /// Waits for the writer to put every queued entry on disk, then remaps.
     pub fn flush(&self) -> std::result::Result<(), VfsError> {
         self.writer.flush()?;
-        self.refresh()?;
-        self.settle_pending();
-        Ok(())
+        self.settle_published()
     }
 
     /// Compacts the `.pak` now and remaps it.
     pub fn vacuum(&self) -> std::result::Result<VacuumOutcome, VfsError> {
         let outcome = self.writer.vacuum()?;
-        self.refresh()?;
-        self.settle_pending();
+        self.settle_published()?;
         Ok(outcome)
     }
 
     /// Keeps only `keep`'s entries, compacts the `.pak` and remaps it.
     pub fn prune(&self, keep: &BTreeSet<u64>) -> std::result::Result<VacuumOutcome, VfsError> {
         let outcome = self.writer.prune(keep)?;
-        self.refresh()?;
-        self.settle_pending();
+        self.settle_published()?;
         Ok(outcome)
     }
 
@@ -759,9 +823,7 @@ impl VfsStore {
     /// durable flush: the mapping is refreshed and settled pending entries are
     /// dropped. Cheap enough to call when `pending` grows.
     pub fn settle(&self) -> std::result::Result<(), VfsError> {
-        self.refresh()?;
-        self.settle_pending();
-        Ok(())
+        self.settle_published()
     }
 
     /// Whether `entry` is still the mapped record of `key`: a refresh may have
@@ -770,22 +832,28 @@ impl VfsStore {
         self.entries.get(&key).is_some_and(|current| *current == *entry)
     }
 
-    /// Drops pending entries the writer has published.
-    fn settle_pending(&self) {
-        let published: Vec<u64> = self
+    /// Snapshots pending entries whose batch footer is already on disk,
+    /// refreshes the `.pak` mapping + TOC, and drops only the exact pending
+    /// handles that were snapshotted (preserving any newer concurrent overwrite).
+    fn settle_published(&self) -> std::result::Result<(), VfsError> {
+        let ready: Vec<(u64, Arc<AtomicBool>)> = self
             .pending
             .iter()
-            .filter(|pending| {
-                self.entries.get(pending.key()).is_some_and(|entry| {
-                    entry.feature_mask == pending.meta[0]
-                        && entry.compiler_stamp == pending.meta[1]
-                })
-            })
-            .map(|pending| *pending.key())
+            .filter(|pending| pending.published.load(Ordering::Acquire))
+            .map(|pending| (*pending.key(), Arc::clone(&pending.published)))
             .collect();
-        for key in published {
-            self.pending.remove(&key);
+        self.refresh()?;
+        self.last_settled_flushes
+            .store(self.writer.flush_count(), Ordering::Release);
+        for (key, flag) in ready {
+            if let Some((_, removed)) = self
+                .pending
+                .remove_if(&key, |_, current| Arc::ptr_eq(&current.published, &flag))
+            {
+                self.sub_pending_bytes(removed.payload.len() as u64);
+            }
         }
+        Ok(())
     }
 
     fn refresh_if_vacuumed(&self) -> std::result::Result<(), VfsError> {
@@ -1091,10 +1159,6 @@ impl ReadOnlyShaderStore {
 const SHADER_LOCK_RETRY_ATTEMPTS: usize = 10;
 const SHADER_LOCK_RETRY_DELAY: Duration = Duration::from_millis(50);
 
-/// Pending-entry watermark above which [`VfsShaderCache`] calls `settle()` once
-/// the writer has flushed a new batch, keeping RAM bounded during bulk writes.
-const SHADER_SETTLE_PENDING_THRESHOLD: usize = 512;
-
 fn lock_path_for(path: &Path) -> PathBuf {
     let mut lock_path = path.as_os_str().to_owned();
     lock_path.push(".lock");
@@ -1122,15 +1186,10 @@ impl VfsShaderCache {
         loop {
             match VfsStore::open(&path) {
                 Ok(store) => {
-                    let flushes = store.writer.stats().flushes;
                     let store = Arc::new(store);
                     register_rw_shader_cache(path, &store);
                     return Ok(VfsShaderCache {
-                        backend: ShaderBackend::ReadWrite {
-                            store,
-                            last_settled_flushes: AtomicU64::new(flushes),
-                            has_overwrite: AtomicBool::new(false),
-                        },
+                        backend: ShaderBackend::ReadWrite { store },
                     });
                 }
                 Err(VfsError::Busy { .. }) if attempt < SHADER_LOCK_RETRY_ATTEMPTS => {
@@ -1381,34 +1440,6 @@ impl VfsShaderCache {
         }
     }
 
-    /// Drops settled entries from `pending` once enough unique inserts have
-    /// accumulated and the writer has published a new batch.
-    fn maybe_settle(&self) {
-        let ShaderBackend::ReadWrite {
-            store,
-            last_settled_flushes,
-            has_overwrite,
-        } = &self.backend
-        else {
-            return;
-        };
-        if has_overwrite.load(Ordering::Acquire) {
-            return;
-        }
-        if store.pending.len() < SHADER_SETTLE_PENDING_THRESHOLD {
-            return;
-        }
-        let flushes = store.writer.stats().flushes;
-        let prev = last_settled_flushes.load(Ordering::Relaxed);
-        if flushes > prev
-            && last_settled_flushes
-                .compare_exchange(prev, flushes, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            let _ = store.settle();
-        }
-    }
-
     /// Queues a translation; the stamp is computed from `features`.
     pub fn insert(
         &self,
@@ -1429,17 +1460,8 @@ impl VfsShaderCache {
         payload: Vec<u8>,
     ) -> std::result::Result<(), VfsError> {
         match &self.backend {
-            ShaderBackend::ReadWrite {
-                store,
-                has_overwrite,
-                ..
-            } => {
-                if store.contains(key) {
-                    has_overwrite.store(true, Ordering::Release);
-                }
-                store.insert(key, KIND_SHADER, [features.bits(), compiler_stamp], payload)?;
-                self.maybe_settle();
-                Ok(())
+            ShaderBackend::ReadWrite { store } => {
+                store.insert(key, KIND_SHADER, [features.bits(), compiler_stamp], payload)
             }
             ShaderBackend::ReadOnly(ro) => Err(VfsError::Busy {
                 path: ro.lock_path.clone(),
@@ -1456,23 +1478,12 @@ impl VfsShaderCache {
         payload: Vec<u8>,
     ) -> std::result::Result<(), VfsError> {
         match &self.backend {
-            ShaderBackend::ReadWrite {
-                store,
-                has_overwrite,
-                ..
-            } => {
-                if store.contains(key) {
-                    has_overwrite.store(true, Ordering::Release);
-                }
-                store.try_insert(
-                    key,
-                    KIND_SHADER,
-                    [features.bits(), compute_compiler_stamp(features)],
-                    payload,
-                )?;
-                self.maybe_settle();
-                Ok(())
-            }
+            ShaderBackend::ReadWrite { store } => store.try_insert(
+                key,
+                KIND_SHADER,
+                [features.bits(), compute_compiler_stamp(features)],
+                payload,
+            ),
             ShaderBackend::ReadOnly(ro) => Err(VfsError::Busy {
                 path: ro.lock_path.clone(),
             }),
@@ -1482,16 +1493,7 @@ impl VfsShaderCache {
     /// Waits for the writer to put every queued entry on disk, then remaps.
     pub fn flush(&self) -> std::result::Result<(), VfsError> {
         match &self.backend {
-            ShaderBackend::ReadWrite {
-                store,
-                last_settled_flushes,
-                has_overwrite,
-            } => {
-                store.flush()?;
-                has_overwrite.store(false, Ordering::Release);
-                last_settled_flushes.store(store.writer.stats().flushes, Ordering::Release);
-                Ok(())
-            }
+            ShaderBackend::ReadWrite { store } => store.flush(),
             ShaderBackend::ReadOnly(ro) => Err(VfsError::Busy {
                 path: ro.lock_path.clone(),
             }),
@@ -1501,16 +1503,7 @@ impl VfsShaderCache {
     /// Compacts the `.pak` now and remaps it.
     pub fn vacuum(&self) -> std::result::Result<VacuumOutcome, VfsError> {
         match &self.backend {
-            ShaderBackend::ReadWrite {
-                store,
-                last_settled_flushes,
-                has_overwrite,
-            } => {
-                let outcome = store.vacuum()?;
-                has_overwrite.store(false, Ordering::Release);
-                last_settled_flushes.store(store.writer.stats().flushes, Ordering::Release);
-                Ok(outcome)
-            }
+            ShaderBackend::ReadWrite { store } => store.vacuum(),
             ShaderBackend::ReadOnly(ro) => Err(VfsError::Busy {
                 path: ro.lock_path.clone(),
             }),
@@ -1522,11 +1515,7 @@ impl VfsShaderCache {
     /// survive, so a version bump never wipes the cache whole.
     pub fn prune_stale(&self) -> std::result::Result<Option<VacuumOutcome>, VfsError> {
         match &self.backend {
-            ShaderBackend::ReadWrite {
-                store,
-                last_settled_flushes,
-                has_overwrite,
-            } => {
+            ShaderBackend::ReadWrite { store } => {
                 let keep: BTreeSet<u64> = store
                     .entries
                     .iter()
@@ -1537,8 +1526,6 @@ impl VfsShaderCache {
                     return Ok(None);
                 }
                 let outcome = store.prune(&keep)?;
-                has_overwrite.store(false, Ordering::Release);
-                last_settled_flushes.store(store.writer.stats().flushes, Ordering::Release);
                 Ok(Some(outcome))
             }
             ShaderBackend::ReadOnly(ro) => Err(VfsError::Busy {
@@ -1550,16 +1537,7 @@ impl VfsShaderCache {
     /// Keeps only `keep`'s entries, compacts the `.pak` and remaps it.
     pub fn prune(&self, keep: &BTreeSet<u64>) -> std::result::Result<VacuumOutcome, VfsError> {
         match &self.backend {
-            ShaderBackend::ReadWrite {
-                store,
-                last_settled_flushes,
-                has_overwrite,
-            } => {
-                let outcome = store.prune(keep)?;
-                has_overwrite.store(false, Ordering::Release);
-                last_settled_flushes.store(store.writer.stats().flushes, Ordering::Release);
-                Ok(outcome)
-            }
+            ShaderBackend::ReadWrite { store } => store.prune(keep),
             ShaderBackend::ReadOnly(ro) => Err(VfsError::Busy {
                 path: ro.lock_path.clone(),
             }),
@@ -1603,15 +1581,7 @@ impl VfsShaderCache {
     /// pending entries.
     pub fn settle(&self) -> std::result::Result<(), VfsError> {
         match &self.backend {
-            ShaderBackend::ReadWrite {
-                store,
-                last_settled_flushes,
-                ..
-            } => {
-                store.settle()?;
-                last_settled_flushes.store(store.writer.stats().flushes, Ordering::Release);
-                Ok(())
-            }
+            ShaderBackend::ReadWrite { store } => store.settle(),
             ShaderBackend::ReadOnly(_) => Ok(()),
         }
     }
@@ -2113,6 +2083,37 @@ mod vfs_cache_tests {
             );
         }
         cache.shutdown().unwrap();
+    }
+
+    #[test]
+    fn vfs_store_byte_threshold_settles_large_driver_blobs_and_overwrites() {
+        let dir = TempDir::new();
+        let pak = dir.pak();
+        let store = VfsStore::open(&pak).unwrap();
+
+        // Simulate 160 large Intel Arc `zebin` PSO blobs (256 KiB each = 40 MiB > 32 MiB threshold),
+        // including overwrites on key 1, without ever calling `flush()` manually.
+        let blob = vec![0x5Au8; 256 * 1024];
+        store.insert(1, 2, [0, 0], vec![0x11; 1024]).unwrap();
+        for i in 0..160u64 {
+            let mut b = blob.clone();
+            b[0..8].copy_from_slice(&i.to_le_bytes());
+            store.insert(50_000 + i, 2, [0, 0], b).unwrap();
+            if i == 128 {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        }
+        store.insert(1, 2, [0, 0], vec![0x22; 2048]).unwrap();
+        let stats = store.stats();
+        assert!(
+            stats.pending < 161,
+            "raw VfsStore should auto-settle large PSO blobs by byte threshold (pending={})",
+            stats.pending
+        );
+        store.flush().unwrap();
+        let entry1 = store.entry(1).expect("overwritten key 1 present");
+        assert_eq!(store.read(1, &entry1).unwrap(), Some(vec![0x22; 2048]));
+        store.shutdown().unwrap();
     }
 
     #[test]

@@ -1464,11 +1464,13 @@ pub fn left_out_on_amd(hash: &str) -> bool {
 
 /// Shader translation and pipeline creation can share a deferred list
 /// worker's stack (#481). Reserve 8 MiB by default, or 64 MiB on Wine
-/// for vkd3d's DXIL-to-SPIR-V compiler (PR #204). An explicit zero in
-/// LARP_WORKER_STACK_MB leaves the stack size to Rust.
+/// (for vkd3d's DXIL-to-SPIR-V compiler, PR #204) and on Intel GPUs
+/// (for `igc64.dll`'s recursive LLVM + multi-SIMD vISA JIT passes on megashaders).
+/// An explicit zero in LARP_WORKER_STACK_MB leaves the stack size to Rust.
 pub fn worker_builder() -> std::thread::Builder {
     let builder = std::thread::Builder::new();
-    let mb = worker_stack_mb(crate::host::on_wine(), std::env::var("LARP_WORKER_STACK_MB").ok().as_deref());
+    let large_compiler = crate::host::on_wine() || crate::host::host_is_intel();
+    let mb = worker_stack_mb(large_compiler, std::env::var("LARP_WORKER_STACK_MB").ok().as_deref());
     if mb == 0 { builder } else { builder.stack_size(mb << 20) }
 }
 

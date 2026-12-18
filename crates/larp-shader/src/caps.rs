@@ -198,6 +198,12 @@ pub struct GpuCapabilities {
     pub native_max_min: bool,
     pub geometry_float_cuts: bool,
     pub mesh_alloc: bool,
+    /// True when the GPU lacks hardware IEEE-754 FP64 (`f64`) shader operations
+    /// (such as Intel Arc Alchemist / Xe-HPG `0x56A0`, where `ISA_TYPE_DF` is absent).
+    pub no_double_precision: bool,
+    /// True when the GPU lacks `AtomicInt64OnTypedResourceSupported` (`D3D12_OPTIONS9`,
+    /// unsupported on Intel Arc Alchemist / Xe-HPG `0x56A0`).
+    pub no_typed64_atomics: bool,
 }
 
 impl GpuCapabilities {
@@ -209,6 +215,9 @@ impl GpuCapabilities {
     ///   `precise_fma`, `native_f16_trunc`, `offset_guard_base`.
     /// - Battlemage-only optimizations are NEVER enabled on `0x56A0`:
     ///   `rcp_one_step`, `native_max_min`, `geometry_float_cuts`, `mesh_alloc`.
+    /// - Alchemist silicon lacks hardware FP64 (`no_double_precision = true`) and
+    ///   64-bit typed UAV atomics (`no_typed64_atomics = true`), preventing illegal
+    ///   DXIL from entering `igc64.dll`.
     /// - Battlemage optimizations are enabled ONLY on verified Battlemage PCI IDs,
     ///   never inferred from `vendor_id == 0x8086` alone.
     pub const fn select(identity: GpuIdentity, runtime: GraphicsRuntime) -> Self {
@@ -228,6 +237,8 @@ impl GpuCapabilities {
                 native_max_min: battlemage,
                 geometry_float_cuts: battlemage,
                 mesh_alloc: battlemage,
+                no_double_precision: !battlemage,
+                no_typed64_atomics: !battlemage,
             };
         }
 
@@ -245,7 +256,25 @@ impl GpuCapabilities {
             native_max_min: false,
             geometry_float_cuts: false,
             mesh_alloc: !identity.is_intel(),
+            no_double_precision: false,
+            no_typed64_atomics: false,
         }
+    }
+
+    /// Refines `no_double_precision` and `no_typed64_atomics` from live D3D12
+    /// `CheckFeatureSupport` queries (`D3D12_OPTIONS` and `D3D12_OPTIONS9`).
+    pub const fn with_d3d12_features(
+        mut self,
+        double_precision: Option<bool>,
+        typed64_atomics: Option<bool>,
+    ) -> Self {
+        if let Some(dp) = double_precision {
+            self.no_double_precision = !dp;
+        }
+        if let Some(t64) = typed64_atomics {
+            self.no_typed64_atomics = !t64;
+        }
+        self
     }
 
     /// Names of enabled capability flags for structured startup observability.
@@ -265,7 +294,7 @@ impl GpuCapabilities {
     }
 
     /// Canonical fixed-width byte encoding for shader and manifest cache keys.
-    pub const fn to_cache_bytes(self) -> [u8; 12] {
+    pub const fn to_cache_bytes(self) -> [u8; 14] {
         [
             self.intel as u8,
             self.heap_first_lane as u8,
@@ -279,10 +308,12 @@ impl GpuCapabilities {
             self.native_max_min as u8,
             self.geometry_float_cuts as u8,
             self.mesh_alloc as u8,
+            self.no_double_precision as u8,
+            self.no_typed64_atomics as u8,
         ]
     }
 
-    const fn all_flags(self) -> [(&'static str, bool); 11] {
+    const fn all_flags(self) -> [(&'static str, bool); 13] {
         [
             ("heap_first_lane", self.heap_first_lane),
             ("table_words", self.table_words),
@@ -295,6 +326,8 @@ impl GpuCapabilities {
             ("native_max_min", self.native_max_min),
             ("geometry_float_cuts", self.geometry_float_cuts),
             ("mesh_alloc", self.mesh_alloc),
+            ("no_double_precision", self.no_double_precision),
+            ("no_typed64_atomics", self.no_typed64_atomics),
         ]
     }
 }
@@ -385,6 +418,8 @@ mod tests {
             assert!(!caps.native_max_min);
             assert!(!caps.geometry_float_cuts);
             assert!(!caps.mesh_alloc);
+            assert!(caps.no_double_precision);
+            assert!(caps.no_typed64_atomics);
         }
     }
 

@@ -542,7 +542,11 @@ impl Module {
     /// Marks every `FMad` (`dx.op.tertiary.f32`, opcode 46) call in the module with
     /// `dx.precise` (`LARP_PRECISE_FMA`), preventing driver-dependent unfusing/reassociation.
     pub fn precise_fmad(&mut self) {
-        if self.precise.is_none() && (0..self.insts.len() as u32).any(|i| self.is_fmad(i)) {
+        let has_live_fmad = self
+            .blocks
+            .iter()
+            .any(|b| b.phis.iter().chain(&b.body).any(|&i| self.is_fmad(i)));
+        if self.precise.is_none() && has_live_fmad {
             let one = self.i32(1);
             let one = self.md_value(one);
             self.precise = Some(self.md_node(vec![Some(one)]));

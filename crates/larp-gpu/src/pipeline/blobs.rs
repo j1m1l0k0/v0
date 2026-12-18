@@ -142,9 +142,14 @@ fn vkd3d_host() -> Option<&'static str> {
         };
         // SAFETY: a live pipeline; the header is copied out before the blob is let go.
         let header = unsafe { pso.GetCachedBlob() }.ok().and_then(|blob| {
-            // SAFETY: the blob's own bytes, alive until it is released.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+            // SAFETY: the blob's own bytes, alive until it is released; guard empty/null blobs.
+            let ptr = unsafe { blob.GetBufferPointer() }.cast::<u8>();
+            let len = unsafe { blob.GetBufferSize() };
+            let bytes = if len == 0 || ptr.is_null() {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(ptr, len) }
+            };
             // Version, vendor, device (12 bytes), a checksum of the
             // contents (4), then build, interface key and UUID (32).
             (bytes.len() >= 48).then(|| [&bytes[..12], &bytes[16..48]].concat())
@@ -1143,8 +1148,14 @@ pub(super) fn pipeline(
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
     // SAFETY: a live pipeline; the blob is copied out before it is let go.
     let blob = unsafe { pso.GetCachedBlob() }.map(|blob| {
-        // SAFETY: the blob's own bytes, alive until it is released.
-        let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+        // SAFETY: the blob's own bytes, alive until it is released; guard empty/null blobs.
+        let ptr = unsafe { blob.GetBufferPointer() }.cast::<u8>();
+        let len = unsafe { blob.GetBufferSize() };
+        let bytes = if len == 0 || ptr.is_null() {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
         Arc::<[u8]>::from(bytes)
     });
     drop(getting);

@@ -49,15 +49,23 @@ fn ps_quote(text: &str) -> String {
 }
 
 /// Starts the title through its registered package identity (mirroring
-/// `Play-GTAVI-Xbox.ps1`) and monitors its PID until exit so the launcher
-/// tracks the full game session without opening a SYNCHRONIZE handle on the
-/// desktop-package process.
-fn identity_script(title: &Path, game_dir: &Path, identity: &PackageIdentity, console: &str) -> String {
+/// `Play-GTAVI-Xbox.ps1`) when registered on the PC, falling back to direct
+/// title execution when `Add-AppxPackage` is unavailable (e.g. Windows
+/// Developer Mode off), and propagates the game's exit code when accessible.
+fn identity_script(
+    title: &Path,
+    game_dir: &Path,
+    identity: &PackageIdentity,
+    console: &str,
+    skip_intro: bool,
+) -> String {
     let exe = ps_quote(&title.display().to_string());
     let manifest = ps_quote(&game_dir.join("appxmanifest.xml").display().to_string());
     let name = ps_quote(&identity.name);
     let app = ps_quote(&identity.app_id);
     let console = ps_quote(if console.is_empty() { "series-s" } else { console });
+    let invoke_args = if skip_intro { " -Args '-skipToIIS'" } else { "" };
+    let direct_args = if skip_intro { " '-skipToIIS'" } else { "" };
     let process = ps_quote(
         title
             .file_stem()
@@ -82,11 +90,13 @@ fn identity_script(title: &Path, game_dir: &Path, identity: &PackageIdentity, co
            $pkg = Get-AppxPackage -Name $packageName -ErrorAction SilentlyContinue | Select-Object -First 1\n\
          }}\n\
          if (-not $pkg) {{\n\
-           Write-Error \"Pacote $packageName nao registrado. Registre o appxmanifest.xml antes de jogar.\"\n\
-           exit 1\n\
+           Write-Output \"Pacote $packageName nao registrado; iniciando executavel diretamente.\"\n\
+           & $exe{direct_args}\n\
+           if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}\n\
+           exit 0\n\
          }}\n\
          $before = @(Get-Process -Name {process} -ErrorAction SilentlyContinue | ForEach-Object {{ $_.Id }})\n\
-         Invoke-CommandInDesktopPackage -PackageFamilyName $pkg.PackageFamilyName -AppId $appId -Command $exe\n\
+         Invoke-CommandInDesktopPackage -PackageFamilyName $pkg.PackageFamilyName -AppId $appId -Command $exe{invoke_args}\n\
          Start-Sleep -Seconds 2\n\
          $game = @(Get-Process -Name {process} -ErrorAction SilentlyContinue | Where-Object {{ $before -notcontains $_.Id }})\n\
          if ($game.Count -eq 0) {{\n\
@@ -102,7 +112,9 @@ fn identity_script(title: &Path, game_dir: &Path, identity: &PackageIdentity, co
          while (Get-Process -Id $gamePid -ErrorAction SilentlyContinue) {{\n\
            Start-Sleep -Seconds 1\n\
          }}\n\
-         exit 0\n"
+         $exitCode = 0\n\
+         try {{ if ($latest.HasExited) {{ $exitCode = [int]$latest.ExitCode }} }} catch {{}}\n\
+         exit $exitCode\n"
     )
 }
 
@@ -127,7 +139,13 @@ impl LaunchContext {
                             "Hidden",
                             "-Command",
                         ])
-                        .arg(identity_script(&title, &c.paths.game_dir, &identity, &c.launch.console));
+                        .arg(identity_script(
+                            &title,
+                            &c.paths.game_dir,
+                            &identity,
+                            &c.launch.console,
+                            c.launch.skip_intro,
+                        ));
                         cmd
                     }
                     None => command(title),
@@ -274,9 +292,13 @@ mod tests {
             "RockstarGamesInc.28872443D20A7",
             "'GTAO'",
             "GTA VI iniciado com identidade de pacote",
+            "iniciando executavel diretamente",
+            "-Args '-skipToIIS'",
+            "& $exe '-skipToIIS'",
         ] {
             assert!(script.contains(expected), "{expected} missing from {script}");
         }
+        assert_eq!(args.len(), 7, "powershell.exe args must stop at the -Command script");
         assert_eq!(
             PackageIdentity::of(&game),
             Some(PackageIdentity {

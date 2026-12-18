@@ -26,7 +26,7 @@ use std::collections::btree_map::Entry;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -43,6 +43,9 @@ use crate::pak_format::{
 pub enum WriterCommand {
     /// Append one entry at the next batch flush.
     Write(PakWrite),
+    /// Append one entry and mark the flag `true` once its batch footer is written on disk.
+    #[doc(hidden)]
+    WriteTracked(PakWrite, Arc<AtomicBool>),
     /// Flush the pending batch, then acknowledge.
     Flush(Sender<Result<(), VfsError>>),
     /// Flush, then compact the file, then acknowledge.
@@ -264,6 +267,8 @@ pub struct VfsWriter {
     budget: Arc<ByteBudget>,
     /// Bumped on every atomic vacuum, so mapped readers remap.
     pub(crate) generation: Arc<AtomicU64>,
+    /// Bumped lock-free after every batch/durable footer write on disk.
+    pub(crate) flushes: Arc<AtomicU64>,
     /// Counters shared with the writer thread.
     pub(crate) stats: Arc<Mutex<WriterStats>>,
     /// The writer thread, joined on shutdown.
@@ -313,6 +318,7 @@ impl VfsWriter {
         };
 
         let generation = Arc::new(AtomicU64::new(0));
+        let flushes = Arc::new(AtomicU64::new(0));
         let stats = Arc::new(Mutex::new(WriterStats {
             dead_bytes: footer.map_or(0, |footer| footer.dead_bytes),
             ..WriterStats::default()
@@ -327,6 +333,7 @@ impl VfsWriter {
             footer,
             pending: Vec::new(),
             generation: Arc::clone(&generation),
+            flushes: Arc::clone(&flushes),
             stats: Arc::clone(&stats),
             budget: Arc::clone(&budget),
         };
@@ -339,6 +346,7 @@ impl VfsWriter {
             tx,
             budget,
             generation,
+            flushes,
             stats,
             join: Some(join),
         })
@@ -352,6 +360,11 @@ impl VfsWriter {
     /// Generation of the mapped file: changes after every vacuum.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    /// Lock-free count of completed batch/durable flushes on disk.
+    pub(crate) fn flush_count(&self) -> u64 {
+        self.flushes.load(Ordering::Acquire)
     }
 
     /// A copy of the writer counters.
@@ -371,6 +384,22 @@ impl VfsWriter {
     /// is backpressure, not a deadlock); returns an error once the writer is
     /// gone, including when a shutdown wakes the wait.
     pub fn write(&self, entry: PakWrite) -> Result<(), VfsError> {
+        self.write_cmd(entry, None)
+    }
+
+    pub(crate) fn write_tracked(
+        &self,
+        entry: PakWrite,
+        published: Arc<AtomicBool>,
+    ) -> Result<(), VfsError> {
+        self.write_cmd(entry, Some(published))
+    }
+
+    fn write_cmd(
+        &self,
+        entry: PakWrite,
+        published: Option<Arc<AtomicBool>>,
+    ) -> Result<(), VfsError> {
         let bytes = entry.payload.len() as u64;
         match self.budget.reserve(bytes) {
             Ok(()) => {}
@@ -379,7 +408,11 @@ impl VfsWriter {
             Err(BudgetError::Closed) => return Err(VfsError::Stopped),
             Err(BudgetError::Full) => unreachable!("reserve only returns once it fits"),
         }
-        if self.tx.send(WriterCommand::Write(entry)).is_err() {
+        let cmd = match published {
+            Some(flag) => WriterCommand::WriteTracked(entry, flag),
+            None => WriterCommand::Write(entry),
+        };
+        if self.tx.send(cmd).is_err() {
             self.budget.release(bytes);
             return Err(self.worker_gone());
         }
@@ -391,6 +424,22 @@ impl VfsWriter {
     /// while the channel or the payload-byte budget is full, so a
     /// best-effort import can be dropped instead of stalling the caller.
     pub fn try_write(&self, entry: PakWrite) -> Result<(), VfsError> {
+        self.try_write_cmd(entry, None)
+    }
+
+    pub(crate) fn try_write_tracked(
+        &self,
+        entry: PakWrite,
+        published: Arc<AtomicBool>,
+    ) -> Result<(), VfsError> {
+        self.try_write_cmd(entry, Some(published))
+    }
+
+    fn try_write_cmd(
+        &self,
+        entry: PakWrite,
+        published: Option<Arc<AtomicBool>>,
+    ) -> Result<(), VfsError> {
         let bytes = entry.payload.len() as u64;
         match self.budget.try_reserve(bytes) {
             Ok(()) => {}
@@ -401,7 +450,11 @@ impl VfsWriter {
             }
             Err(BudgetError::Closed) => return Err(VfsError::Stopped),
         }
-        match self.tx.try_send(WriterCommand::Write(entry)) {
+        let cmd = match published {
+            Some(flag) => WriterCommand::WriteTracked(entry, flag),
+            None => WriterCommand::Write(entry),
+        };
+        match self.tx.try_send(cmd) {
             Ok(()) => {
                 update_stats(&self.stats, |stats| stats.entries += 1);
                 Ok(())
@@ -495,8 +548,9 @@ struct Worker {
     /// Footer of the last committed TOC, if the file had one.
     footer: Option<PakFooter>,
     /// Writes received but not yet appended.
-    pending: Vec<PakWrite>,
+    pending: Vec<(PakWrite, Option<Arc<AtomicBool>>)>,
     generation: Arc<AtomicU64>,
+    flushes: Arc<AtomicU64>,
     stats: Arc<Mutex<WriterStats>>,
     /// Payload-byte budget, released as commands are consumed.
     budget: Arc<ByteBudget>,
@@ -524,10 +578,17 @@ impl Worker {
                     // The payload now belongs to this thread: the queued-byte
                     // budget is free for the next foreground write.
                     self.budget.release(write.payload.len() as u64);
-                    self.pending.push(write);
+                    self.pending.push((write, None));
                     if self.pending.len() >= BATCH_MAX_ENTRIES && self.flush_batch().is_err() {
                         // The file may be inconsistent: stop answering.
                         // Foreground callers observe the disconnect.
+                        break;
+                    }
+                }
+                Ok(WriterCommand::WriteTracked(write, published)) => {
+                    self.budget.release(write.payload.len() as u64);
+                    self.pending.push((write, Some(published)));
+                    if self.pending.len() >= BATCH_MAX_ENTRIES && self.flush_batch().is_err() {
                         break;
                     }
                 }
@@ -558,7 +619,7 @@ impl Worker {
                     // Writes queued before the prune are kept: they were asked
                     // for after the caller built its set.
                     let mut keep = keep;
-                    keep.extend(self.pending.iter().map(|write| write.key));
+                    keep.extend(self.pending.iter().map(|(write, _)| write.key));
                     match self.flush_batch() {
                         Err(e) => {
                             let _ = ack.send(Err(e));
@@ -631,12 +692,12 @@ impl Worker {
         // bytes and are not dead bytes either: the dead-byte count below only
         // measures what is actually on disk.
         let mut last: BTreeMap<u64, usize> = BTreeMap::new();
-        for (i, write) in pending.iter().enumerate() {
+        for (i, (write, _)) in pending.iter().enumerate() {
             last.insert(write.key, i);
         }
         let mut offset = self.file_len;
         let mut written = 0u64;
-        for (i, write) in pending.iter().enumerate() {
+        for (i, (write, _)) in pending.iter().enumerate() {
             if last.get(&write.key) != Some(&i) {
                 continue;
             }
@@ -707,6 +768,12 @@ impl Worker {
 
         self.file_len = footer_offset + FOOTER_SIZE as u64;
         self.footer = Some(footer);
+        for (_, published) in &pending {
+            if let Some(flag) = published {
+                flag.store(true, Ordering::Release);
+            }
+        }
+        self.flushes.fetch_add(1, Ordering::Release);
         update_stats(&self.stats, |stats| {
             stats.flushes += 1;
             stats.bytes_written += written;
@@ -1478,6 +1545,7 @@ mod tests {
             tx,
             budget: Arc::clone(&budget),
             generation: Arc::new(AtomicU64::new(0)),
+            flushes: Arc::new(AtomicU64::new(0)),
             stats: Arc::new(Mutex::new(WriterStats::default())),
             join: None,
         };

@@ -468,8 +468,8 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     // This pool starts before discovery, so unlike a batch it cannot cap
     // an excessive --jobs value by the number of containers in advance.
-    let amd = emit::host_is_amd();
-    let threads = worker_threads(jobs, logical, pipelines, amd, |n| n).min(logical.max(24));
+    let capped_driver = emit::host_is_amd() || larp_gpu::host_is_intel();
+    let threads = worker_threads(jobs, logical, pipelines, capped_driver, |n| n).min(logical.max(24));
     let slots = || larp_gpu::pipeline::compile_budget(threads);
     let queue = Queue::default();
     let stats = Mutex::new(Stats::default());

@@ -1351,7 +1351,7 @@ fn texture_shards() -> &'static [Arc<Shard>] {
             let shard = Arc::new(Shard::default());
             let reader = shard.clone();
             let name = format!("larp-textures-{i}");
-            let builder = std::thread::Builder::new().name(name.clone());
+            let builder = crate::pipeline::worker_builder().name(name.clone());
             let run = move || {
                 start_texture_worker(&name);
                 reader.run();

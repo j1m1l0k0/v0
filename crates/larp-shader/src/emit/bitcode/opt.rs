@@ -4098,13 +4098,15 @@ impl Module {
                     }
                 }
             }
-            if let Some(&[op, cond]) = self.call_args(v, "dx.op.waveAnyTrue")
+            if !self.pixel_stage
+                && let Some(&[op, cond]) = self.call_args(v, "dx.op.waveAnyTrue")
                 && self.int_value(op) == Some(113)
                 && let Some((1, k)) = self.int_k(cond)
             {
                 return Some(self.bool(k != 0));
             }
-            if let Some(&[op, cond]) = self.call_args(v, "dx.op.waveAllTrue")
+            if !self.pixel_stage
+                && let Some(&[op, cond]) = self.call_args(v, "dx.op.waveAllTrue")
                 && self.int_value(op) == Some(114)
                 && let Some((1, k)) = self.int_k(cond)
             {
@@ -12192,6 +12194,7 @@ impl Module {
     /// covering `tid`) into a 32-lane wave-cooperative scan.
     fn rewrite_interval_scan_loops(&mut self) -> bool {
         if self.blocks.len() < 5
+            || crate::host_wave_capabilities().supports_wave16()
             || !self
                 .funcs
                 .iter()
@@ -18062,6 +18065,60 @@ mod pr3145_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn arc_a770_pixel_shader_heap_handle_preserves_helper_lane_guard() {
+        let a770 = crate::GpuIdentity::new(crate::VENDOR_INTEL, crate::DEVICE_INTEL_ARC_A770);
+        let a770_profile = crate::HostGpuProfile {
+            identity: a770,
+            runtime: crate::GraphicsRuntime::NativeWindowsD3d12,
+            waves: crate::WaveCapabilities::configure(16, 32, None),
+            capabilities: crate::GpuCapabilities::select(
+                a770,
+                crate::GraphicsRuntime::NativeWindowsD3d12,
+            ),
+        };
+        crate::with_host_profile(a770_profile, || {
+            let mut s = crate::emit::shader::Shader::new(true);
+            let entry = s.entry;
+            let i32t = s.t.i32;
+            let idx = s.op(
+                entry,
+                "waveGetLaneIndex",
+                Attr::ReadNone,
+                i32t,
+                111,
+                &[],
+            );
+            let h = s.heap_handle(entry, idx, false, false, (0x100B, 0));
+            let void = s.t.void;
+            let z = s.m.i32(0);
+            let u = s.m.undef(i32t);
+            let mask = s.m.i8(1);
+            let align = s.m.i32(4);
+            let _ = s.op(
+                entry,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[h, z, u, z, u, u, u, mask, align],
+            );
+            s.m.terminate(entry, Term::Ret);
+            s.m.optimise(crate::emit::shader_opt());
+            let select_count = s
+                .m
+                .blocks
+                .iter()
+                .flat_map(|b| b.body.iter())
+                .filter(|&&i| matches!(s.m.insts[i as usize].op, Op::Select(..)))
+                .count();
+            assert!(
+                select_count >= 2,
+                "pixel-stage wave32_intrinsics must preserve live-lane select guards (got {select_count})"
+            );
+        });
     }
 
     #[test]
