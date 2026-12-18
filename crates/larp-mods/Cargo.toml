@@ -8,7 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-menyoo-dx12 = { path = "../../../menyoo-dx12", default-features = false }
+menyoo-dx12 = { path = "../../../menyoo-dx12", features = ["coop"] }
 vicelink-mp = { path = "../../../ViceLink-v0.24.0/mp", default-features = false }
 vicelink-hookhub = { path = "../../../ViceLink-v0.24.0/crates/vicelink-hookhub" }
 tracing.workspace = true

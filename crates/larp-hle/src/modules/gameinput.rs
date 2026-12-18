@@ -451,9 +451,15 @@ fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
         (LEFT_SHOULDER, menu::PREV_PAGE),
         (RIGHT_SHOULDER, menu::NEXT_PAGE),
     ];
+    let menyoo_vk = larp_mods::menyoo_open_vk();
     let mut held = KEYS
         .iter()
-        .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
+        .filter(|(vk, _)| {
+            // When Menyoo owns F7 (`0x76`), F7 toggles Menyoo instead of First-Person.
+            !(*vk == 0x76 && menyoo_vk == 0x76)
+                && (*vk == 0x79 || !larp_mods::menyoo_blocks_key(u32::from(*vk)))
+                && keys.iter().any(|k| k.virtual_key == *vk)
+        })
         .fold(0, |all, (_, action)| all | action);
     held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
     // The left stick as a d-pad.
@@ -598,15 +604,39 @@ fn menu_input(
     if chord && closing & crate::settings::TOGGLE != 0 {
         pad.buttons &= !(VIEW | MENU);
     }
+    let menyoo_open = if !taken && larp_mods::menyoo_running() {
+        let open = larp_mods::menyoo_feed_gamepad(pad.buttons, pad.pressed() || back.ids.iter().any(|&id| id != 0));
+        keys.retain(|k| {
+            let vk = u32::from(k.virtual_key);
+            vk != larp_mods::menyoo_open_vk() && !larp_mods::menyoo_blocks_key(vk)
+        });
+        if larp_mods::menyoo_blocks_dpad() {
+            pad.buttons &= !(UP | DOWN | LEFT | RIGHT);
+        }
+        if open || larp_mods::menyoo_blocks_pad_capture() {
+            pad.buttons &= !(A | B | X | Y | LEFT_SHOULDER | RIGHT_SHOULDER | UP | DOWN | LEFT | RIGHT);
+        }
+        if larp_mods::menyoo_blocks_pad_analog() {
+            pad.left_x = 0.0;
+            pad.left_y = 0.0;
+            pad.right_x = 0.0;
+            pad.right_y = 0.0;
+            pad.left_trigger = 0.0;
+            pad.right_trigger = 0.0;
+        }
+        open || larp_mods::menyoo_blocks_mouse_or_analog()
+    } else {
+        false
+    };
     mnk::CLOSING_INPUTS.store(closing, Ordering::Release);
-    mnk::MENU_OPEN.store(taken, Ordering::Release);
-    mnk::update_pad_cursor(pad.pressed(), !raw_vks.is_empty());
+    mnk::MENU_OPEN.store(taken || menyoo_open, Ordering::Release);
+    mnk::update_pad_cursor(pad.pressed(), !keys.is_empty());
     let holding = larp_gpu::pipeline::holding_input();
-    larp_gpu::framewarp::set_menu_locked(taken || holding);
+    larp_gpu::framewarp::set_menu_locked(taken || holding || menyoo_open);
     if taken {
         (PadState::default(), Vec::new())
     } else {
-        if !holding {
+        if !holding && !menyoo_open {
             if larp_gpu::framewarp::active() {
                 larp_gpu::framewarp::set_vehicle(!matches!(crate::vehicle::seat(), crate::vehicle::Seat::None));
             }

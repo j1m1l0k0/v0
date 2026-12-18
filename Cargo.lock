@@ -635,6 +635,7 @@ dependencies = [
  "larp-gpu",
  "larp-hle",
  "larp-loader",
+ "larp-mods",
  "larp-pe",
  "larp-shader",
  "larp-tracy",
@@ -714,6 +715,7 @@ dependencies = [
  "larp-game",
  "larp-gpu",
  "larp-loader",
+ "larp-mods",
  "larp-opus",
  "larp-pe",
  "larp-pipeline",
@@ -917,10 +919,23 @@ name = "menyoo-dx12"
 version = "4.3.1"
 dependencies = [
  "anyhow",
+ "menyoo-mp-proto",
+ "menyoo-relay",
  "tracing",
  "windows",
  "windows-sys",
  "zlib-rs",
+]
+
+[[package]]
+name = "menyoo-mp-proto"
+version = "4.3.1"
+
+[[package]]
+name = "menyoo-relay"
+version = "4.3.1"
+dependencies = [
+ "menyoo-mp-proto",
 ]
 
 [[package]]

@@ -211,6 +211,19 @@ fn is_blocked_mfg_unlocker_mod(path: &Path, intel_gpu: bool) -> bool {
             })
 }
 
+fn is_embedded_duplicate_mod(path: &Path, menyoo_embedded: bool, vicelink_embedded: bool) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    (menyoo_embedded
+        && (stem.eq_ignore_ascii_case("menyoodx12")
+            || stem.eq_ignore_ascii_case("menyoo")
+            || stem.eq_ignore_ascii_case("menyoo-dx12")))
+        || (vicelink_embedded
+            && (stem.eq_ignore_ascii_case("vicelink")
+                || stem.eq_ignore_ascii_case("gottwoapplesmp")))
+}
+
 /// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), unless
 /// `LARP_NO_MODS=1`.
 pub fn load_mods() {
@@ -219,6 +232,8 @@ pub fn load_mods() {
         return;
     }
     let intel_gpu = larp_gpu::host_is_intel();
+    let menyoo_embedded = larp_mods::menyoo_wanted();
+    let vicelink_embedded = larp_mods::vicelink_wanted();
     let folders: Vec<Vec<PathBuf>> = mod_dirs()
         .iter()
         .filter_map(|dir| std::fs::read_dir(dir).ok())
@@ -234,6 +249,13 @@ pub fn load_mods() {
                         tracing::info!(
                             path = %p.display(),
                             "mods: skipping MFG-Unlocker on Intel GPU (0x8086)"
+                        );
+                        return false;
+                    }
+                    if is_embedded_duplicate_mod(p, menyoo_embedded, vicelink_embedded) {
+                        tracing::info!(
+                            path = %p.display(),
+                            "mods: skipping external DLL already hosted natively in julia_core"
                         );
                         return false;
                     }
@@ -324,5 +346,22 @@ mod tests {
         }
         assert!(!is_blocked_mfg_unlocker_mod(Path::new("mods/ViceHook.dll"), true));
         assert!(!is_blocked_mfg_unlocker_mod(Path::new("mods/trainer.asi"), true));
+    }
+
+    #[test]
+    fn embedded_mods_skip_external_duplicates_only_when_active() {
+        use super::is_embedded_duplicate_mod;
+        use std::path::Path;
+
+        for menyoo in ["mods/MenyooDX12.dll", "mods/menyoo.dll", "mods/menyoo-dx12.asi"] {
+            assert!(is_embedded_duplicate_mod(Path::new(menyoo), true, false), "{menyoo}");
+            assert!(!is_embedded_duplicate_mod(Path::new(menyoo), false, true), "{menyoo}");
+        }
+        for vicelink in ["mods/ViceLink.dll", "mods/GotTwoApplesMP.dll"] {
+            assert!(is_embedded_duplicate_mod(Path::new(vicelink), false, true), "{vicelink}");
+            assert!(!is_embedded_duplicate_mod(Path::new(vicelink), true, false), "{vicelink}");
+        }
+        assert!(!is_embedded_duplicate_mod(Path::new("mods/ViceHook.dll"), true, true));
+        assert!(!is_embedded_duplicate_mod(Path::new("mods/custom_plugin.asi"), true, true));
     }
 }

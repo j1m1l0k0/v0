@@ -19245,18 +19245,10 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     if shown != 0 && hwnd as usize == shown && matches!(message, WM_ACTIVATE | WM_SIZE) {
         CHECK_FULLSCREEN.store(true, Ordering::Relaxed);
     }
-    // The embedded trainer's input follows the presentation window: its open
-    // key comes from here, and its open menu takes the keyboard focus state.
+    // The embedded trainer's input follows the presentation window's focus.
     #[cfg(windows)]
-    if shown != 0 && hwnd as usize == shown {
-        match message {
-            WM_ACTIVATE => {
-                larp_mods::menyoo_window(shown, (wparam & 0xFFFF) != WA_INACTIVE as usize);
-            }
-            WM_KEYDOWN | WM_SYSKEYDOWN => larp_mods::menyoo_key(wparam as u32, true),
-            WM_KEYUP | WM_SYSKEYUP => larp_mods::menyoo_key(wparam as u32, false),
-            _ => {}
-        }
+    if shown != 0 && hwnd as usize == shown && message == WM_ACTIVATE {
+        larp_mods::menyoo_window(shown, (wparam & 0xFFFF) != WA_INACTIVE as usize);
     }
     if message == WM_APP_BORDERLESS && hwnd as usize == shown {
         if wparam == REFIT {
@@ -19411,6 +19403,13 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         _ => false,
     };
     if !enter || lparam & ALT == 0 || hwnd as usize != shown {
+        #[cfg(windows)]
+        if shown != 0
+            && hwnd as usize == shown
+            && larp_mods::menyoo_wndproc(shown, message, wparam, lparam)
+        {
+            return true;
+        }
         return false;
     }
     if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
