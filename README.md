@@ -213,7 +213,7 @@ The loose fanout/entry files of the earlier layout stay readable: the first open
 
 The runtime serves one local offline user to the title through the XUser interface (`QueryApiImpl`): gamertag `Player`, the XUID of the active profile (a deterministic hash of the gamertag; the default profile keeps the legacy `0x0009000000000001` so old saves stay valid), never a guest, every privilege granted. Token requests answer with the documented offline failure - tokens come from the service.
 
-The account picker and sign-in window are Microsoft's TCUI, provided by Gaming Services outside the runtime: a title started without package identity fails there with `0x80004005`. Signing into the Xbox app on Windows is what makes that window usable. OAuth tokens, when the launcher uses the Microsoft account mode, are stored only in the Windows Credential Manager - never in environment variables, logs or the launcher's web frontend.
+The account picker and sign-in window are Microsoft's TCUI, provided by Gaming Services outside the runtime: a title started without package identity fails there with `0x80004005`. Signing into the Xbox app on Windows is what makes that window usable; started through its package identity, the title opens without asking for sign-in. OAuth tokens, when the launcher uses the Microsoft account mode, are stored only in the Windows Credential Manager - never in environment variables, logs or the launcher's web frontend.
 
 ## Performance
 
