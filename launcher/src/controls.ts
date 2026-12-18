@@ -553,7 +553,7 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
   rain_fix: 'Auto follows the launcher toggle. On or Off overrides it and is saved by F10.',
-  display_mode: 'Press Alt+Enter to switch between windowed and borderless.',
+  display_mode: 'Alt+Enter toggles windowed and borderless. Fullscreen is exclusive and switches the display to the game mode.',
   hdr: 'Turn on HDR in your display settings first.',
   resolution: '',
   frame_rate: '',
@@ -615,6 +615,7 @@ export const automaticSwitchOptions: SegmentedOption[] = [
 export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   display_mode: [
     { value: 'default', label: 'Borderless', matches: ['default', 'borderless'] },
+    { value: 'fullscreen', label: 'Fullscreen' },
     { value: 'windowed', label: 'Windowed' },
   ],
   frame_rate: [

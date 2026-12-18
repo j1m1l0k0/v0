@@ -75,7 +75,8 @@ pub enum Target {
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
     /// How the presentation window is shown (`larp_gpu::ask_display_mode`):
-    /// 0 windowed, 1 borderless fullscreen (default; Alt+Enter toggles).
+    /// 0 windowed, 1 borderless fullscreen (default), 2 exclusive
+    /// fullscreen. Alt+Enter toggles windowed and borderless.
     DisplayMode,
     /// HDR10 output (`larp_gpu::hdr::ask_hdr`): 0 off (SDR), 1 on (HDR10).
     Hdr,
@@ -451,9 +452,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "display_mode",
         page: Page::Picture,
         label: "Window mode",
-        about: "Borderless: fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed: standard movable window with a frame. Alt+Enter toggles while playing.",
+        about: "Borderless: fills the whole monitor with Direct Flip and instant Alt+Tab (default). Fullscreen: exclusive, the display switches to the game's mode (lowest latency). Windowed: standard movable window with a frame. Alt+Enter toggles windowed and borderless while playing.",
         target: Target::DisplayMode,
-        choices: &[c("borderless", 1.0), c("windowed", 0.0)],
+        choices: &[c("borderless", 1.0), c("fullscreen", 2.0), c("windowed", 0.0)],
         when: When::Now,
         env: Some("LARP_DISPLAY_MODE"),
     },

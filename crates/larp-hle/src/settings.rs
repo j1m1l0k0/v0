@@ -277,9 +277,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         }
         Target::DisplayMode => match text.trim().to_ascii_lowercase().as_str() {
             "windowed" | "window" | "0" => Some(0.0),
-            "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" | "1" => {
-                Some(1.0)
-            }
+            "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "1" => Some(1.0),
+            "fullscreen" | "exclusive" | "2" => Some(2.0),
             _ => None,
         },
         Target::FirstPersonFov | Target::NeuralRendering | Target::NeuralRenderingScale | Target::RainFix => None,
@@ -336,8 +335,13 @@ fn ours(target: Target, value: Option<f64>) {
                 ScreenEffect::AimVignette => {}
             }
         }
-        // Borderless fullscreen by default unless windowed is chosen.
-        Target::DisplayMode => larp_gpu::ask_display_mode(value.is_none_or(|v| v >= 0.5)),
+        // Borderless fullscreen by default; 0 windowed, 1 borderless,
+        // 2 exclusive fullscreen.
+        Target::DisplayMode => larp_gpu::ask_display_mode(match value.unwrap_or(1.0) {
+            v if v >= 1.5 => larp_gpu::DisplayMode::Fullscreen,
+            v if v >= 0.5 => larp_gpu::DisplayMode::Borderless,
+            _ => larp_gpu::DisplayMode::Windowed,
+        }),
         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
@@ -1280,6 +1284,24 @@ mod tests {
         rate.running = parse(rate.def, "default").unwrap();
         assert_eq!(rate.written(), None);
         assert_eq!(rate.title, Some(40.0));
+    }
+
+    #[test]
+    fn display_mode_takes_windowed_borderless_and_fullscreen_by_text_or_number() {
+        let display = SETTINGS.iter().find(|s| s.key == "display_mode").unwrap();
+        let at = |text: &str| display.choices.iter().position(|c| c.text == text);
+        for (text, choice) in [
+            ("windowed", "windowed"),
+            ("0", "windowed"),
+            ("borderless", "borderless"),
+            ("1", "borderless"),
+            ("fullscreen", "fullscreen"),
+            ("2", "fullscreen"),
+        ] {
+            assert_eq!(parse(display, text), Some(at(choice)), "{text}");
+        }
+        assert_eq!(parse(display, "default"), Some(None));
+        assert_eq!(parse(display, "stretched"), None);
     }
 
     #[test]
