@@ -19,6 +19,7 @@ larp-pe.workspace = true
 larp-loader.workspace = true
 larp-hle.workspace = true
 larp-gpu.workspace = true
+larp-mods.workspace = true
 larp-game.workspace = true
 larp-tracy.workspace = true
 mimalloc.workspace = true

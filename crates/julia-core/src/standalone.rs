@@ -90,6 +90,13 @@ pub fn bootstrap_if_title(paths: &ModulePaths, ini: &JuliaIni) -> Result<()> {
     // Optional Ultrawide and ASI/DLL mods, matching `shader_compiler.exe run --execute`.
     larp::mods::start_ultrawide(Some(&paths.exe_dir));
     larp::mods::load_mods();
+    // The embedded Menyoo trainer, hosted natively by this runtime instead of
+    // an external dxgi proxy: its core is handed the title's image base here
+    // and the back buffer at each Present ([`larp_gpu::host`]).
+    larp_mods::start_menyoo(main_module as usize, &paths.exe_dir);
+    // The embedded ViceLink multiplayer (its in-process server included),
+    // driven from the same Present path through its HookHub.
+    larp_mods::start_vicelink(main_module as usize);
 
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;

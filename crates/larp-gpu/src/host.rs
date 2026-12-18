@@ -17826,6 +17826,26 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
+            // The embedded mods draw over the picture in RENDER_TARGET,
+            // then the present's transition below takes it to PRESENT.
+            #[cfg(windows)]
+            if larp_mods::any_running() {
+                if state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                    list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                }
+                larp_mods::present_all(
+                    &self.device,
+                    self.presentation_queue(),
+                    list,
+                    &back,
+                    &p.swap_chain,
+                    p.hwnd.0 as usize,
+                    format,
+                    (width, height),
+                    index,
+                );
+            }
             if state != D3D12_RESOURCE_STATE_PRESENT {
                 list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_PRESENT)]);
             }
@@ -17880,6 +17900,11 @@ impl Host {
     pub(crate) fn graphics_timestamp_frequency(&self) -> Option<u64> {
         // SAFETY: live graphics command queue.
         unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency().ok() }.filter(|&f| f > 0)
+    }
+
+    /// The queue presents run on (the graphics queue).
+    pub(crate) fn presentation_queue(&self) -> &ID3D12CommandQueue {
+        &self.queues[crate::queues::GRAPHICS]
     }
 
     fn presenter(
@@ -17994,6 +18019,7 @@ impl Host {
                 Ordering::Release,
             );
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            larp_mods::menyoo_window(hwnd.0 as usize, true);
             // Apply startup window mode asynchronously via PostMessageW to the
             // window thread so we never deadlock the Win32 message loop from
             // the render thread. Defaults to borderless fullscreen unless
@@ -19218,6 +19244,19 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     #[cfg(windows)]
     if shown != 0 && hwnd as usize == shown && matches!(message, WM_ACTIVATE | WM_SIZE) {
         CHECK_FULLSCREEN.store(true, Ordering::Relaxed);
+    }
+    // The embedded trainer's input follows the presentation window: its open
+    // key comes from here, and its open menu takes the keyboard focus state.
+    #[cfg(windows)]
+    if shown != 0 && hwnd as usize == shown {
+        match message {
+            WM_ACTIVATE => {
+                larp_mods::menyoo_window(shown, (wparam & 0xFFFF) != WA_INACTIVE as usize);
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => larp_mods::menyoo_key(wparam as u32, true),
+            WM_KEYUP | WM_SYSKEYUP => larp_mods::menyoo_key(wparam as u32, false),
+            _ => {}
+        }
     }
     if message == WM_APP_BORDERLESS && hwnd as usize == shown {
         if wparam == REFIT {

@@ -1306,6 +1306,14 @@ impl Presenting {
         };
         let Ok(back) = back else { return };
         let (size, format) = self.window;
+        // For the embedded mods, inside the recorded list: the swap chain
+        // itself is borrowed mutably by `run`, so its handle and index are
+        // read here first.
+        let swap_chain = self.swap_chain.clone();
+        // SAFETY: our swap chain.
+        let back_index = unsafe { swap_chain.GetCurrentBackBufferIndex() };
+        // SAFETY: our swap chain, a plain query.
+        let hwnd = unsafe { swap_chain.GetHwnd() }.map(|h| h.0 as usize).unwrap_or(0);
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
         // The layer's panel over the picture, if one shows: its buffer.
@@ -1339,6 +1347,20 @@ impl Presenting {
                 if crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
+                }
+                if larp_mods::any_running() {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    larp_mods::present_all(
+                        &host.device,
+                        host.presentation_queue(),
+                        list,
+                        &back,
+                        &swap_chain,
+                        hwnd,
+                        format,
+                        (size[0], size[1]),
+                        back_index,
+                    );
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
