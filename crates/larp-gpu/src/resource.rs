@@ -2724,7 +2724,7 @@ fn committed(
         iid,
         out,
     );
-    if made == S_OK {
+    if made == S_OK && !out.is_null() {
         // SAFETY: on success the title's out pointer holds the resource.
         evented_from_creation(unsafe { out.read() }, Creation::Committed);
     }
@@ -3347,7 +3347,7 @@ pub(crate) extern "system" fn create_placed(
         iid,
         out,
     );
-    if made == S_OK {
+    if made == S_OK && !out.is_null() {
         // SAFETY: on success the title's out pointer holds the resource.
         evented_from_creation(unsafe { out.read() }, Creation::Heap);
     }
