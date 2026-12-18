@@ -45,7 +45,13 @@ try {
             'test', '--locked', '--lib',
             '-p', 'larp-core', '-p', 'larp-loader', '-p', 'larp-pipeline', '-p', 'larp-formats',
             '-p', 'larp-deflate', '-p', 'larp-opus',
-            '-p', 'larp-gpu', '-p', 'larp-shader', '-p', 'larp-hle', '-p', 'larp-game', '-p', 'larp-ultrawide'
+            '-p', 'larp-gpu', '-p', 'larp-shader', '-p', 'larp-hle', '-p', 'larp-game', '-p', 'larp-ultrawide',
+            '-p', 'julia-abi', '-p', 'julia-core'
+        )
+        Invoke-Check $cargo @(
+            'check', '--locked',
+            '-p', 'd3d12_xs', '-p', 'xg_xs', '-p', 'xapu', '-p', 'acphal', '-p', 'chad',
+            '-p', 'xmem', '-p', 'gameinput', '-p', 'xcrdapi', '-p', 'xgameruntime'
         )
         Invoke-Check $cargo @('test', '--locked', '-p', 'larp')
 

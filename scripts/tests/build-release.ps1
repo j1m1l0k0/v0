@@ -259,7 +259,21 @@ try {
     Set-FixtureFile 'target/shader-replace/bbbbbbbbbbbbbbbb.compute.dxil' ('1' * 32)
     Set-FixtureFile "target/shader-replace/$shadow.dxil" ('0' * 32)
     Set-FixtureFile "target/$odName" ('2' * 32)
-    & $packager -TargetDir $target -SkipBuild -SkipInstaller -AllowDirty
+    try {
+        & $packager -TargetDir $target -SkipBuild -SkipInstaller -AllowDirty -ReleaseVersion 'not-a-semver'
+        throw 'Accepted an invalid ReleaseVersion.'
+    } catch {
+        if ($_.Exception.Message -notmatch 'Invalid ReleaseVersion') { throw }
+    }
+    Set-FixtureFile 'target/x86_64-pc-windows-msvc/release/julia_core.dll' ''
+    try {
+        & $packager -TargetDir $target -SkipBuild -SkipInstaller -AllowDirty
+        throw 'Accepted an empty runtime DLL.'
+    } catch {
+        if ($_.Exception.Message -notmatch 'Release DLL missing or empty') { throw }
+    }
+    Set-FixtureFile 'target/x86_64-pc-windows-msvc/release/julia_core.dll' 'MZ julia_core.dll'
+    & $packager -TargetDir $target -SkipBuild -SkipInstaller -AllowDirty -ReleaseVersion '1.2.99-develop'
     Write-Host 'Release packaging checks passed.'
 } finally {
     if ((Test-Path -LiteralPath $fixture) -and (Resolve-Path -LiteralPath $fixture).ProviderPath -eq $fixture -and

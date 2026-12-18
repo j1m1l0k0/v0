@@ -1,9 +1,9 @@
 ; JULIA-NG per-user Windows installer (NSIS 3.x / MUI2)
 ; Built by scripts\build-release.ps1 with:
-;   /DVERSION=x.y.z /DPAYLOAD=<staged-julia-ng-win64-dir> /DICON=<icon.ico> /DOUTFILE=<JULIA-NG-Setup.exe>
+;   /DVERSION=x.y.z /DPAYLOAD=<staged-julia-ng-win64-dir> /DICON=<icon.ico> /DOUTFILE=<JULIA-NG-Setup.exe> /DUNINSTALL_FILES=<uninstall-files.nsh>
 ;
 ; Installs into %LOCALAPPDATA%\JULIA-NG (no admin / UAC required) so JULIA-NG's
-; built-in self-updater can update julia-launcher.exe and shader_compiler.exe in place.
+; built-in self-updater can update julia-launcher.exe, shader_compiler.exe and the runtime DLLs in place.
 
 Unicode True
 
@@ -20,6 +20,9 @@ Unicode True
 !endif
 !ifndef OUTFILE
   !error "OUTFILE must be defined (/DOUTFILE=path)"
+!endif
+!ifndef UNINSTALL_FILES
+  !error "UNINSTALL_FILES must be defined (/DUNINSTALL_FILES=path)"
 !endif
 
 !define APP_NAME "JULIA-NG"
