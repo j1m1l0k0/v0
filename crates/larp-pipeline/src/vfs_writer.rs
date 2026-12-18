@@ -34,8 +34,8 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use thiserror::Error;
 
 use crate::pak_format::{
-    COMPRESSION_LZ4, COMPRESSION_NONE, FOOTER_SIZE, PakEntry, PakError, PakFooter, align_up_64,
-    find_latest_footer, open_toc, payload_crc32, serialize_toc,
+    COMPRESSION_LZ4, COMPRESSION_NONE, FOOTER_SIZE, PAK_MAGIC, PakEntry, PakError, PakFooter,
+    align_up_64, parse_toc, payload_crc32, serialize_toc,
 };
 
 /// Commands the writer thread consumes.
@@ -306,13 +306,11 @@ impl VfsWriter {
             .create(true)
             .open(&path)?;
         let file_len = file.metadata()?.len();
-        let data = if file_len == 0 {
-            Vec::new()
+        let (toc, footer) = if file_len == 0 {
+            (BTreeMap::new(), None)
         } else {
-            std::fs::read(&path)?
+            read_index_from_file(&file, file_len)?
         };
-        let (toc, footer) = read_index(&data)?;
-        drop(data);
 
         let generation = Arc::new(AtomicU64::new(0));
         let stats = Arc::new(Mutex::new(WriterStats {
@@ -761,17 +759,116 @@ impl Worker {
     }
 }
 
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut out: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !out.is_empty() {
+        match file.seek_read(out, offset)? {
+            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            n => {
+                out = &mut out[n..];
+                offset += n as u64;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, out: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(out, offset)
+}
+
+/// Finds the newest valid footer in `file` without reading the entire `.pak`
+/// into memory.
+fn find_footer_in_file(file: &File, file_len: u64) -> std::io::Result<Option<PakFooter>> {
+    if file_len < FOOTER_SIZE as u64 {
+        return Ok(None);
+    }
+    let mut tail = [0u8; FOOTER_SIZE];
+    read_exact_at(file, &mut tail, file_len - FOOTER_SIZE as u64)?;
+    if let Ok(footer) = PakFooter::from_bytes(&tail)
+        && footer.validate().is_ok()
+        && footer.validate_index(file_len).is_ok()
+    {
+        return Ok(Some(footer));
+    }
+    // Torn-tail fallback: scan backwards in bounded 4 MiB windows with
+    // `FOOTER_SIZE - 1` overlap so a footer straddling a boundary is found.
+    const WINDOW: u64 = 4 * 1024 * 1024;
+    let overlap = (FOOTER_SIZE - 1) as u64;
+    let mut end = file_len;
+    let mut buf = Vec::new();
+    while end >= FOOTER_SIZE as u64 {
+        let start = end.saturating_sub(WINDOW);
+        let len = (end - start) as usize;
+        buf.resize(len, 0);
+        read_exact_at(file, &mut buf, start)?;
+        if len >= FOOTER_SIZE {
+            for pos in (0..=len - FOOTER_SIZE).rev() {
+                if buf[pos..pos + 8] != PAK_MAGIC {
+                    continue;
+                }
+                if let Ok(footer) = PakFooter::from_bytes(&buf[pos..pos + FOOTER_SIZE])
+                    && footer.validate().is_ok()
+                    && footer.validate_index(file_len).is_ok()
+                {
+                    return Ok(Some(footer));
+                }
+            }
+        }
+        if start == 0 {
+            break;
+        }
+        end = start.saturating_add(overlap).min(file_len);
+    }
+    Ok(None)
+}
+
+/// Reads the newest valid footer and its TOC out of `file` using positional
+/// reads, without reading payload bytes into memory.
+///
+/// Returns an empty index when the file has no footer yet (fresh or fully
+/// corrupt cache); later TOC records for a key replace earlier ones.
+fn read_index_from_file(
+    file: &File,
+    file_len: u64,
+) -> Result<(BTreeMap<u64, PakEntry>, Option<PakFooter>), PakError> {
+    let Some(footer) = find_footer_in_file(file, file_len)? else {
+        return Ok((BTreeMap::new(), None));
+    };
+    footer.validate()?;
+    footer.validate_index(file_len)?;
+    let index_size = usize::try_from(footer.index_size).map_err(|_| PakError::IndexOutOfBounds {
+        offset: footer.index_offset,
+        size: footer.index_size,
+        file_len,
+    })?;
+    let mut toc_bytes = vec![0u8; index_size];
+    if index_size > 0 {
+        read_exact_at(file, &mut toc_bytes, footer.index_offset)?;
+    }
+    let entries = parse_toc(&toc_bytes, footer.entry_count)?;
+    Ok((retain_valid_entries(entries, file_len), Some(footer)))
+}
+
 /// Reads the newest valid footer and its TOC out of `data`.
 ///
 /// Returns an empty index when the file has no footer yet (fresh or fully
 /// corrupt cache); later TOC records for a key replace earlier ones.
+#[cfg(test)]
 fn read_index(data: &[u8]) -> Result<(BTreeMap<u64, PakEntry>, Option<PakFooter>), PakError> {
     // A fresh (or fully corrupt) file has no footer: start with an empty index
     // and let the first flush append one.
-    if find_latest_footer(data).is_none() {
+    if crate::pak_format::find_latest_footer(data).is_none() {
         return Ok((BTreeMap::new(), None));
     }
-    let (footer, entries) = open_toc(data)?;
+    let (footer, entries) = crate::pak_format::open_toc(data)?;
+    Ok((retain_valid_entries(entries, data.len() as u64), Some(footer)))
+}
+
+fn retain_valid_entries(entries: Vec<PakEntry>, file_len: u64) -> BTreeMap<u64, PakEntry> {
     let mut toc = BTreeMap::new();
     for entry in entries {
         insert_latest(&mut toc, entry);
@@ -779,7 +876,6 @@ fn read_index(data: &[u8]) -> Result<(BTreeMap<u64, PakEntry>, Option<PakFooter>
     // A record whose payload lies outside the file (a torn append, a
     // truncated copy) can never be served: drop it here, so a lookup does not
     // discover it one entry at a time and a later vacuum does not carry it.
-    let file_len = data.len() as u64;
     let before = toc.len();
     toc.retain(|_, entry| entry.validate_data(file_len).is_ok());
     if toc.len() != before {
@@ -790,7 +886,7 @@ fn read_index(data: &[u8]) -> Result<(BTreeMap<u64, PakEntry>, Option<PakFooter>
             "shader cache: entries whose payload is outside the .pak were dropped"
         );
     }
-    Ok((toc, Some(footer)))
+    toc
 }
 
 /// Keeps the entry with the highest `data_offset` for a key: the file is
@@ -1104,6 +1200,59 @@ mod tests {
         assert!(footer.is_some());
         assert!(toc.contains_key(&1), "the entry inside the file stays");
         assert!(!toc.contains_key(&2), "the entry outside it is dropped");
+
+        let path = temp_pak("out-of-bounds-file");
+        std::fs::write(&path, &bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        let (file_toc, file_footer) = read_index_from_file(&file, bytes.len() as u64).unwrap();
+        assert_eq!(file_footer, footer);
+        assert_eq!(file_toc, toc);
+    }
+
+    #[test]
+    fn positional_index_recovers_a_footer_straddling_a_4_mib_window_boundary() {
+        const WINDOW: usize = 4 * 1024 * 1024;
+        let path = temp_pak("boundary-recovery");
+        let payload = b"recovered payload";
+        let first = PakEntry {
+            key: 11,
+            compiler_stamp: 1,
+            data_offset: 0,
+            compressed_size: 4,
+            uncompressed_size: 4,
+            ..Default::default()
+        };
+        let second = PakEntry {
+            key: 11,
+            compiler_stamp: 2,
+            data_offset: 64,
+            compressed_size: payload.len() as u32,
+            uncompressed_size: payload.len() as u32,
+            ..Default::default()
+        };
+        let toc = serialize_toc(&[first, second]);
+        // Place the 48-byte footer so it straddles the 4 MiB backwards-scan
+        // window boundary (`file_len - WINDOW`) by 17 bytes.
+        let index_offset = 128u64;
+        let footer = PakFooter::new(2, index_offset, toc.len() as u64, 0);
+        let footer_offset = index_offset as usize + toc.len();
+        let file_len = footer_offset + 17 + WINDOW;
+        let mut bytes = vec![0u8; file_len];
+        bytes[..4].copy_from_slice(b"old!");
+        bytes[64..64 + payload.len()].copy_from_slice(payload);
+        bytes[index_offset as usize..footer_offset].copy_from_slice(&toc);
+        bytes[footer_offset..footer_offset + FOOTER_SIZE].copy_from_slice(&footer.to_bytes());
+        // Corrupt trailing bytes to simulate a multi-megabyte torn append.
+        bytes[file_len - 16..].copy_from_slice(b"torn-append-tail");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let file = File::open(&path).unwrap();
+        let (from_file, file_footer) = read_index_from_file(&file, file_len as u64).unwrap();
+        let (from_slice, slice_footer) = read_index(&bytes).unwrap();
+        assert_eq!(file_footer, Some(footer));
+        assert_eq!(file_footer, slice_footer);
+        assert_eq!(from_file, from_slice);
+        assert_eq!(from_file[&11].compiler_stamp, 2, "latest data_offset wins");
     }
 
     #[test]

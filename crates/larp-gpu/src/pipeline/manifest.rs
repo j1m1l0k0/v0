@@ -43,7 +43,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use larp_pipeline::VfsStore;
 use larp_shader::emit::Strips;
@@ -297,7 +297,7 @@ type Entries = HashMap<[u8; 16], [u8; 16]>;
 struct Loaded {
     mode: Mode,
     identity: [u8; IDENTITY],
-    state: Mutex<State>,
+    state: RwLock<State>,
 }
 
 struct State {
@@ -310,8 +310,12 @@ static MANIFEST: OnceLock<Loaded> = OnceLock::new();
 /// One save at a time, in the order their contents were taken.
 static FLUSHING: Mutex<()> = Mutex::new(());
 
-fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
-    loaded.state.lock().unwrap_or_else(|e| e.into_inner())
+fn read_state(loaded: &Loaded) -> std::sync::RwLockReadGuard<'_, State> {
+    loaded.state.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_state(loaded: &Loaded) -> std::sync::RwLockWriteGuard<'_, State> {
+    loaded.state.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Reads the manifest of this build, if it is on (`make::listed`, before
@@ -337,7 +341,7 @@ pub(crate) fn load() {
     let began = std::time::Instant::now();
     let Some(identity) = identity_now(dir) else { return };
     let (loaded, found) = load_from(store, identity, mode);
-    let count = state(&loaded).entries.len();
+    let count = read_state(&loaded).entries.len();
     if MANIFEST.set(loaded).is_err() {
         return;
     }
@@ -370,7 +374,7 @@ fn load_from(store: &VfsStore, identity: [u8; IDENTITY], mode: Mode) -> (Loaded,
         Ok(entries) => (entries, "current"),
         Err(reason) => (Entries::new(), reason),
     };
-    let state = Mutex::new(State { entries, dirty: false });
+    let state = RwLock::new(State { entries, dirty: false });
     (Loaded { mode, identity, state }, found)
 }
 
@@ -381,9 +385,12 @@ pub(crate) fn mode() -> Mode {
 
 /// The blob's name the manifest has for the title pipeline with `key`.
 pub(crate) fn expected(key: &str) -> Option<String> {
-    let loaded = MANIFEST.get()?;
+    expected_in(MANIFEST.get()?, key)
+}
+
+fn expected_in(loaded: &Loaded, key: &str) -> Option<String> {
     let key = hex16(key)?;
-    let name = *state(loaded).entries.get(&key)?;
+    let name = *read_state(loaded).entries.get(&key)?;
     Some(to_hex(&name))
 }
 
@@ -395,8 +402,20 @@ pub(crate) fn expected(key: &str) -> Option<String> {
 /// and would pass the pipeline over for an older one of another name.
 pub(crate) fn note(key: &str, name: Option<String>, run_own: bool) {
     let Some(loaded) = MANIFEST.get() else { return };
-    let mut state = state(loaded);
-    if described_into(&mut state.entries, key, name.as_deref(), run_own) {
+    note_loaded(loaded, key, name.as_deref(), run_own);
+}
+
+fn note_loaded(loaded: &Loaded, key: &str, name: Option<&str>, run_own: bool) {
+    if !run_own {
+        let (Some(k), Some(n)) = (hex16(key), name.and_then(hex16)) else {
+            return;
+        };
+        if read_state(loaded).entries.get(&k) == Some(&n) {
+            return;
+        }
+    }
+    let mut state = write_state(loaded);
+    if described_into(&mut state.entries, key, name, run_own) {
         state.dirty = true;
     }
 }
@@ -418,7 +437,10 @@ fn note_into(entries: &mut Entries, key: &str, name: &str) -> bool {
 /// Drops the entry of the title pipeline with `key`.
 pub(crate) fn forget(key: &str) {
     let (Some(loaded), Some(key)) = (MANIFEST.get(), hex16(key)) else { return };
-    let mut state = state(loaded);
+    if !read_state(loaded).entries.contains_key(&key) {
+        return;
+    }
+    let mut state = write_state(loaded);
     if state.entries.remove(&key).is_some() {
         state.dirty = true;
     }
@@ -445,7 +467,7 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
 /// An executable change can rebuild the manifest entirely from existing
 /// blobs. Neither new blob writes nor new title creations are required.
 pub(super) fn waiting() -> bool {
-    MANIFEST.get().is_some_and(|loaded| state(loaded).dirty)
+    MANIFEST.get().is_some_and(|loaded| read_state(loaded).dirty)
 }
 
 /// Writes the manifest if it changed (`blobs::save_created`): the number of
@@ -459,7 +481,7 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
 fn flush_loaded(store: &VfsStore, loaded: &Loaded) -> Option<io::Result<usize>> {
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
     let (count, mut bytes) = {
-        let mut state = state(loaded);
+        let mut state = write_state(loaded);
         if !state.dirty {
             return None;
         }
@@ -488,7 +510,7 @@ fn flush_loaded(store: &VfsStore, loaded: &Loaded) -> Option<io::Result<usize>> 
             Some(Ok(count))
         }
         Err(e) => {
-            state(loaded).dirty = true;
+            write_state(loaded).dirty = true;
             Some(Err(as_io(e)))
         }
     }
@@ -1036,14 +1058,14 @@ mod tests {
         assert_ne!(a, b);
         for (id, blob) in [(a, name(2)), (b, name(3))] {
             let (loaded, _) = load_from(&store, id, Mode::On);
-            assert!(state(&loaded).entries.is_empty());
+            assert!(read_state(&loaded).entries.is_empty());
             assert!(flush_loaded(&store, &loaded).is_none());
-            *state(&loaded) = State { entries: Entries::from([(name(1), blob)]), dirty: true };
+            *write_state(&loaded) = State { entries: Entries::from([(name(1), blob)]), dirty: true };
             assert_eq!(flush_loaded(&store, &loaded).unwrap()?, 1);
         }
         for (id, blob) in [(a, name(2)), (b, name(3))] {
             let (loaded, _) = load_from(&store, id, Mode::On);
-            let listed = state(&loaded).entries.get(&name(1)).copied();
+            let listed = read_state(&loaded).entries.get(&name(1)).copied();
             assert_eq!(listed, Some(blob));
             assert_eq!(warm_decision(loaded.mode, true, listed.is_some(), false), Warm::Normal);
             assert_eq!(warm_decision(loaded.mode, true, listed.is_some(), true), Warm::Skip);
@@ -1072,15 +1094,15 @@ mod tests {
         store.flush().unwrap();
         let (loaded, found) = load_from(&store, identity, Mode::Verify);
         assert_eq!(found, "none", "a v1 manifest is never imported");
-        assert!(state(&loaded).entries.is_empty());
+        assert!(read_state(&loaded).entries.is_empty());
         assert!(flush_loaded(&store, &loaded).is_none());
-        *state(&loaded) = State { entries: Entries::from([(name(1), name(3))]), dirty: true };
+        *write_state(&loaded) = State { entries: Entries::from([(name(1), name(3))]), dirty: true };
         assert_eq!(flush_loaded(&store, &loaded).unwrap()?, 1);
         let bytes = encode(&identity, vec![(name(1), name(3))]);
         for _ in 0..2 {
             let (again, found) = load_from(&store, identity, Mode::On);
             assert_eq!(found, "current");
-            assert_eq!(state(&again).entries.get(&name(1)), Some(&name(3)));
+            assert_eq!(read_state(&again).entries.get(&name(1)), Some(&name(3)));
             assert!(flush_loaded(&store, &again).is_none());
         }
         assert_eq!(cache_pak::read(&store, Kind::Manifest, &identity, [0; 2]).unwrap(), Some(bytes));
@@ -1104,14 +1126,14 @@ mod tests {
             store.flush().unwrap();
             let (loaded, found) = load_from(&store, id, Mode::On);
             assert_eq!(found, "invalid manifest");
-            assert!(state(&loaded).entries.is_empty());
-            let listed = state(&loaded).entries.contains_key(&name(1));
+            assert!(read_state(&loaded).entries.is_empty());
+            let listed = read_state(&loaded).entries.contains_key(&name(1));
             assert_eq!(warm_decision(loaded.mode, true, listed, true), Warm::Normal);
             assert!(flush_loaded(&store, &loaded).is_none());
-            *state(&loaded) = State { entries: Entries::from([(name(1), name(4))]), dirty: true };
+            *write_state(&loaded) = State { entries: Entries::from([(name(1), name(4))]), dirty: true };
             assert_eq!(flush_loaded(&store, &loaded).unwrap()?, 1);
             let (recovered, _) = load_from(&store, id, Mode::On);
-            assert_eq!(state(&recovered).entries, Entries::from([(name(1), name(4))]));
+            assert_eq!(read_state(&recovered).entries, Entries::from([(name(1), name(4))]));
             assert!(flush_loaded(&store, &recovered).is_none());
         }
         store.shutdown().unwrap();
@@ -1288,5 +1310,44 @@ mod tests {
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
+    }
+
+    #[test]
+    fn concurrent_reads_and_unchanged_notes_do_not_take_a_write_lock_or_dirty() {
+        let key = "0123456789abcdef0123456789abcdef";
+        let blob = "fedcba9876543210fedcba9876543210";
+        let other = "00112233445566778899aabbccddeeff";
+        let loaded = Loaded {
+            mode: Mode::On,
+            identity: [5; IDENTITY],
+            state: RwLock::new(State {
+                entries: Entries::from([(hex16(key).unwrap(), hex16(blob).unwrap())]),
+                dirty: false,
+            }),
+        };
+
+        // Hold a read guard across concurrent readers and an unchanged `note_loaded`:
+        // acquiring `.write()` here would block forever.
+        let held = read_state(&loaded);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    assert_eq!(expected_in(&loaded, key).as_deref(), Some(blob));
+                    note_loaded(&loaded, key, Some(blob), false);
+                });
+            }
+        });
+        assert!(!held.dirty);
+        drop(held);
+
+        // Changing the mapped blob name or dropping via `run_own` still marks dirty.
+        note_loaded(&loaded, key, Some(other), false);
+        assert!(read_state(&loaded).dirty);
+        assert_eq!(expected_in(&loaded, key).as_deref(), Some(other));
+
+        write_state(&loaded).dirty = false;
+        note_loaded(&loaded, key, Some(other), true);
+        assert!(read_state(&loaded).dirty);
+        assert_eq!(expected_in(&loaded, key), None);
     }
 }
