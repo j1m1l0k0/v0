@@ -32,6 +32,21 @@ pub enum IntelGeneration {
     Other,
 }
 
+/// DG2 die variant of an Alchemist PCI ID, as the i915 driver's subplatform
+/// bits classify it (`drivers/gpu/drm/i915/intel_device_info.c`).
+///
+/// The full ACM-G10 is the 512-EU (32 DSS x 16 EU/DSS) part that the Arc
+/// A770 `0x56A0` belongs to; G11 and G12 are the smaller dies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IntelDg2Variant {
+    /// ACM-G10 (and the ATS-M150 workstation parts).
+    G10,
+    /// ACM-G11 (and the ATS-M75 workstation parts).
+    G11,
+    /// ACM-G12.
+    G12,
+}
+
 /// Hardware PCI identity of the selected graphics adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct GpuIdentity {
@@ -75,22 +90,32 @@ impl GpuIdentity {
         if self.vendor_id != VENDOR_INTEL {
             return None;
         }
-        // Alchemist / Xe-HPG (DG2): desktop, mobile, and workstation ACM-G10/G11/G12 PCI IDs.
+        // Alchemist / Xe-HPG (DG2): the exact DG2 and ATS-M PCI IDs of the
+        // i915 driver (`include/drm/intel/pciids.h`, INTEL_DG2_IDS and
+        // INTEL_ATS_M_IDS): G10 0x5690-0x5692, 0x56A0-0x56A2, 0x56BE, 0x56BF;
+        // G11 0x5693-0x5695, 0x56A5, 0x56A6, 0x56B0, 0x56B1, 0x56BA-0x56BD;
+        // G12 0x5696, 0x5697, 0x56A3, 0x56A4, 0x56B2, 0x56B3; ATS-M (Arc Pro)
+        // 0x56C0-0x56C2. 0x5698 is not a DG2 ID and stays unclassified.
         if matches!(
             self.device_id,
-            0x5690..=0x5698 | 0x56a0..=0x56a6 | 0x56b0..=0x56b3 | 0x56c0..=0x56c2
+            0x5690..=0x5697
+                | 0x56a0..=0x56a6
+                | 0x56b0..=0x56b3
+                | 0x56ba..=0x56bf
+                | 0x56c0..=0x56c2
         ) {
             return Some(IntelGeneration::Alchemist);
         }
-        // Battlemage / Xe2-HPG: exact verified PCI ID allowlist from larc-a770
-        // (`larp-gpu/src/host.rs:rcp_one_step_wanted`).
+        // Battlemage / Xe2-HPG (BMG-G21): the kernel's INTEL_BMG_IDS list
+        // (`include/drm/intel/pciids.h`) is the authority, not a range: it
+        // does not contain 0xE215, so that ID must not enable Battlemage-only
+        // optimizations.
         if matches!(
             self.device_id,
             0xe202
                 | 0xe209
                 | 0xe20b..=0xe20d
                 | 0xe210..=0xe212
-                | 0xe215
                 | 0xe216
                 | 0xe220..=0xe223
         ) {
@@ -109,10 +134,37 @@ impl GpuIdentity {
         matches!(self.intel_generation(), Some(IntelGeneration::Battlemage))
     }
 
+    /// DG2 die variant for an Alchemist PCI ID, using the i915 driver's
+    /// subplatform mapping (`intel_device_info.c`): G10 (with ATS-M150),
+    /// G11 (with ATS-M75) or G12.
+    pub const fn dg2_variant(self) -> Option<IntelDg2Variant> {
+        if self.vendor_id != VENDOR_INTEL {
+            return None;
+        }
+        match self.device_id {
+            // G10: 0x5690-0x5692, 0x56A0-0x56A2, 0x56BE, 0x56BF, ATS-M150 0x56C0/0x56C2.
+            0x5690..=0x5692 | 0x56a0..=0x56a2 | 0x56be | 0x56bf | 0x56c0 | 0x56c2 => {
+                Some(IntelDg2Variant::G10)
+            }
+            // G11: 0x5693-0x5695, 0x56A5, 0x56A6, 0x56B0, 0x56B1, 0x56BA-0x56BD, ATS-M75 0x56C1.
+            0x5693..=0x5695 | 0x56a5 | 0x56a6 | 0x56b0 | 0x56b1 | 0x56ba..=0x56bd | 0x56c1 => {
+                Some(IntelDg2Variant::G11)
+            }
+            // G12: 0x5696, 0x5697, 0x56A3, 0x56A4, 0x56B2, 0x56B3.
+            0x5696 | 0x5697 | 0x56a3 | 0x56a4 | 0x56b2 | 0x56b3 => Some(IntelDg2Variant::G12),
+            _ => None,
+        }
+    }
+
     /// Human-readable architecture label for diagnostics and startup logs.
     pub const fn architecture_name(self) -> &'static str {
         match self.intel_generation() {
-            Some(IntelGeneration::Alchemist) => "Intel Alchemist / Xe-HPG (DG2)",
+            Some(IntelGeneration::Alchemist) => match self.dg2_variant() {
+                Some(IntelDg2Variant::G10) => "Intel Alchemist / Xe-HPG (DG2-G10)",
+                Some(IntelDg2Variant::G11) => "Intel Alchemist / Xe-HPG (DG2-G11)",
+                Some(IntelDg2Variant::G12) => "Intel Alchemist / Xe-HPG (DG2-G12)",
+                None => "Intel Alchemist / Xe-HPG (DG2)",
+            },
             Some(IntelGeneration::Battlemage) => "Intel Battlemage / Xe2-HPG",
             Some(IntelGeneration::Other) => "Intel Graphics (unclassified generation)",
             None if self.is_nvidia() => "NVIDIA Direct3D 12",
@@ -509,5 +561,54 @@ mod tests {
         );
         assert_ne!(a770.to_cache_bytes(), b570.to_cache_bytes());
         assert_ne!(a770.to_cache_bytes(), nv.to_cache_bytes());
+    }
+
+    /// The DG2 and ATS-M PCI IDs of the i915 driver
+    /// (`include/drm/intel/pciids.h`) must classify as Alchemist with the
+    /// die variant the kernel's subplatform bits assign them.
+    #[test]
+    fn alchemist_pci_ids_follow_the_i915_dg2_and_ats_m_lists() {
+        let g10 = [
+            0x5690u32, 0x5691, 0x5692, 0x56a0, 0x56a1, 0x56a2, 0x56be, 0x56bf, 0x56c0, 0x56c2,
+        ];
+        let g11 = [
+            0x5693u32, 0x5694, 0x5695, 0x56a5, 0x56a6, 0x56b0, 0x56b1, 0x56ba, 0x56bb, 0x56bc,
+            0x56bd, 0x56c1,
+        ];
+        let g12 = [0x5696u32, 0x5697, 0x56a3, 0x56a4, 0x56b2, 0x56b3];
+        for (variant, ids) in [
+            (IntelDg2Variant::G10, &g10[..]),
+            (IntelDg2Variant::G11, &g11[..]),
+            (IntelDg2Variant::G12, &g12[..]),
+        ] {
+            for &id in ids {
+                let gpu = GpuIdentity::new(VENDOR_INTEL, id);
+                assert!(gpu.is_intel_alchemist(), "{id:#x} must be Alchemist");
+                assert_eq!(gpu.dg2_variant(), Some(variant), "{id:#x}");
+            }
+        }
+        let a770 = GpuIdentity::new(VENDOR_INTEL, DEVICE_INTEL_ARC_A770);
+        assert_eq!(a770.dg2_variant(), Some(IntelDg2Variant::G10));
+        assert_eq!(a770.architecture_name(), "Intel Alchemist / Xe-HPG (DG2-G10)");
+        // 0x5698 is not in the kernel's DG2 list.
+        let unknown = GpuIdentity::new(VENDOR_INTEL, 0x5698);
+        assert!(!unknown.is_intel_alchemist());
+        assert_eq!(unknown.dg2_variant(), None);
+    }
+
+    /// Battlemage is the kernel's exact `INTEL_BMG_IDS` list; an ID it does
+    /// not list must never enable Battlemage-only optimizations.
+    #[test]
+    fn battlemage_ids_follow_the_kernel_bmg_list() {
+        for id in [
+            0xe202u32, 0xe209, 0xe20b, 0xe20c, 0xe20d, 0xe210, 0xe211, 0xe212, 0xe216, 0xe220, 0xe221,
+            0xe222, 0xe223,
+        ] {
+            assert!(
+                GpuIdentity::new(VENDOR_INTEL, id).is_intel_battlemage(),
+                "{id:#x} is in INTEL_BMG_IDS"
+            );
+        }
+        assert!(!GpuIdentity::new(VENDOR_INTEL, 0xe215).is_intel_battlemage());
     }
 }
