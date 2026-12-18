@@ -1,0 +1,15 @@
+/target
+/dist
+Cargo.lock
+**/*.rs.bk
+*.pdb
+*.log
+*.tmp
+menyooStuff/rvas.json
+menyooStuff/Outfits/*.json
+menyooStuff/Vehicles/*.json
+menyooStuff/Spooner/*.json
+!config/rvas.example.json
+
+crates/*/target/
+

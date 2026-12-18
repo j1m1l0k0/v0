@@ -1,0 +1,27 @@
+[workspace]
+members = [
+    "crates/vicelink-diag",
+    "crates/vicelink-game",
+    "crates/vicelink-hookhub",
+    "crates/vicelink-icons",
+    "crates/vicelink-luau",
+    "crates/vicelink-mp-proto",
+    "crates/vicelink-mp-ui",
+    "crates/vicelink-report",
+    "master",
+    "mp",
+    "mp-server",
+]
+default-members = [
+    "crates/vicelink-diag",
+    "crates/vicelink-mp-proto",
+    "mp",
+    "mp-server",
+    "master",
+]
+resolver = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

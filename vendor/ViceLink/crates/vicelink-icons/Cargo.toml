@@ -1,0 +1,9 @@
+[package]
+name = "vicelink-icons"
+version = "0.24.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+description = "Builds the Vice Link icon atlas from the player's own GTA VI game files."
+
+[dependencies]

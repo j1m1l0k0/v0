@@ -1,0 +1,42 @@
+/target
+/dist
+**/*.rs.bk
+*.pdb
+*.log
+*.tmp
+*.zip
+GotTwoApples.ini
+vicelink-mp-server.ini
+cloudflared.exe
+tunnel-url.txt
+# Legacy (pre-rename) local configs kept ignored for compatibility
+TidesTrainer.ini
+tides-server.ini
+menyooConfig.ini
+!config/*.example.ini
+menyooStuff/rvas.json
+menyooStuff/Outfits/*.json
+menyooStuff/Vehicles/*.json
+menyooStuff/Spooner/*.json
+!config/rvas.example.json
+
+__pycache__/
+*.pyc
+
+# Local deploy settings
+.env
+
+# Vice Link: never commit local or private files
+node_modules/
+.wrangler/
+.dev.vars
+account.dat
+bans.txt
+icons.rgba
+# Log reports and the team's private report key (docs/REPORTS.md)
+*.vlr
+vicelink-report.key
+
+# Cloudflare: your own ids (never committed)
+cloud/wrangler.local.toml
+cloud/.wrangler/

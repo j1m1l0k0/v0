@@ -1,0 +1,7 @@
+# What the server shows the owner, and what this script may do.
+name = "Welcome and dice"
+version = "1.0.0"
+author = "Vice Link"
+# The scripting API this script was written for (see docs/SCRIPTING.md, "Updates and compatibility").
+api = 1
+permissions = ["chat"]

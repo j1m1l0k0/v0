@@ -1,0 +1,11 @@
+# Build context is the repository root; send only what the server image needs.
+*
+!Cargo.lock
+!crates/vicelink-mp-proto/
+!crates/vicelink-report/
+!crates/vicelink-diag/
+!crates/vicelink-luau/
+!mp-server/
+!mp/src/weapons_table.rs
+**/target/
+mp-server/deploy/.env

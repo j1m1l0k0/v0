@@ -1,0 +1,1224 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Built-in Empty World [`SyncModule`] (`sync_empty_world`).
+//!
+//! Forces zero ambient traffic and pedestrians while in an MP session (hosting or joined) so
+//! GotTwoApples MP works standalone without requiring the trainer menu:
+//! - While a session is active and `empty_world` is enabled in MP Settings (`mp.ini`, default `on`):
+//!   - Writes ped and vehicle population densities to `0.0` every game tick (cheap VEH writes).
+//!   - Runs [`vicelink_game::population::AmbientClearer`] incrementally (`radius = 400 m`, only what the camera cannot
+//!     show; trains never),
+//!     excluding all live MP copies (`sync::world::with_world`: `vehicle_copies[*].entity`,
+//!     `player_copies[*].entity`) and `local_vehicle_entity` (in addition to `AmbientClearer`'s
+//!     built-in skips for local ped, local vehicle + occupants, dead slots, and player peds).
+//! - Turning the setting off mid-session restores density to `1.0` once on the next game tick and
+//!   stops clearing immediately.
+//! - On [`SyncModule::on_session_end`], restores density to `1.0` once: immediately when invoked on
+//!   the game thread, or deferred to the next game tick when invoked off the game thread (matching
+//!   [`crate::sync::world_env`] and [`crate::sync::mission_lock`]).
+//! - Logs one line on session enter, one line on session leave, and a 30-second summary of removed
+//!   ambient entities.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::ThreadId;
+use std::time::{Duration, Instant};
+
+use vicelink_game::budget::FrameBudget;
+use vicelink_game::entity::GameThread;
+use vicelink_game::mem::{PoolSlabDiscovery, USER_MIN_ADDR};
+use vicelink_game::population::{
+    AmbientClearer, ClearConfig, ClearEarlyReturn, ClearStepReport,
+    set_ped_density, set_vehicle_density,
+};
+use vicelink_game::rva::RvaTable;
+
+use crate::config::live_empty_world;
+use crate::logger::LogHandle;
+use crate::sync::world;
+use crate::sync::{SessionStartInfo, SyncModule, TickCtx};
+
+/// Periodic summary logging cadence while Empty World is active.
+pub const SUMMARY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Clear radius (meters) around the local player used by [`EmptyWorldModule`]: the whole pool.
+/// At 400 m, traffic beyond the ring drove in and stayed once near (0.14.0 test); the game only
+/// keeps entities around the player anyway, so no distance limit is needed.
+pub const EMPTY_WORLD_CLEAR_RADIUS_M: f32 = 100_000.0;
+
+/// Game-thread population backend driven by [`EmptyWorldModule`].
+///
+/// Implemented by [`LivePopulationBackend`] in production and replaceable in headless unit tests.
+pub trait PopulationBackend: Send {
+    /// Returns `true` only for test backends that can execute without `&GameThread` / `title_base`.
+    fn allows_headless(&self) -> bool {
+        false
+    }
+
+    fn set_ped_density(
+        &mut self,
+        gt: Option<&GameThread>,
+        title_base: u64,
+        rvas: &RvaTable,
+        mult: f32,
+    ) -> bool;
+
+    fn set_vehicle_density(
+        &mut self,
+        gt: Option<&GameThread>,
+        title_base: u64,
+        rvas: &RvaTable,
+        mult: f32,
+    ) -> bool;
+
+    fn clear_ambient_step(
+        &mut self,
+        gt: Option<&GameThread>,
+        title_base: u64,
+        rvas: &RvaTable,
+        radius_m: f32,
+        exclude: &[u64],
+        budget: &mut FrameBudget,
+    ) -> ClearStepReport;
+
+    fn reset_clearer(&mut self) {}
+
+    /// Stops (`off = true`) or restores the game's own road traffic spawning. Returns a log line.
+    fn road_population(&mut self, _gt: Option<&GameThread>, _title_base: u64, _rvas: &RvaTable, _off: bool) -> Option<String> {
+        None
+    }
+
+    /// The game's "road traffic allowed this frame" byte, for the 30 s summary.
+    fn road_traffic_allowed(&self, _title_base: u64) -> Option<bool> {
+        None
+    }
+
+    /// The game's own population values read back, for the 30 s summary.
+    fn population_readback(&self, _title_base: u64) -> Option<String> {
+        None
+    }
+
+    /// Street traffic gate ([`vicelink_game::traffic_gate`]): installs it the first time (the
+    /// returned line says what was patched) and turns it on or off.
+    fn traffic_gate(&mut self, _title_base: u64, _on: bool) -> Option<String> {
+        None
+    }
+
+    /// Car requests the gate refused since the last call.
+    fn traffic_gate_refusals(&self) -> Option<String> {
+        None
+    }
+
+    /// Cars the other create calls made, by type, and the live cars by type (street car study).
+    fn car_census(&mut self, _rvas: &RvaTable) -> Option<String> {
+        None
+    }
+
+    /// People on foot near the player as the game describes them (gang/shop study).
+    fn walker_census(&self, _gt: Option<&GameThread>, _title_base: u64, _rvas: &RvaTable) -> Option<String> {
+        None
+    }
+
+    /// Most recent `vehicle_pool` slab discovery outcome from the clearer, if any.
+    fn last_veh_slab_discovery(&self) -> Option<PoolSlabDiscovery> {
+        None
+    }
+
+    /// Most recent `ped_pool` slab discovery outcome from the clearer, if any.
+    fn last_ped_slab_discovery(&self) -> Option<PoolSlabDiscovery> {
+        None
+    }
+}
+
+/// Production [`PopulationBackend`] delegating to [`vicelink_game::population`].
+#[derive(Default)]
+pub struct LivePopulationBackend {
+    clearer: AmbientClearer,
+}
+
+impl LivePopulationBackend {
+    pub fn new() -> Self {
+        let mut clearer = AmbientClearer::new(ClearConfig::default());
+        // Light World removes street walkers: the ambient models (Kerosene's list, `a_*`).
+        clearer.set_street_walker_models(Some(
+            crate::characters::all()
+                .iter()
+                .filter(|e| e.category.starts_with("Ambient"))
+                .map(|e| e.key)
+                .collect(),
+        ));
+        Self { clearer }
+    }
+}
+
+impl PopulationBackend for LivePopulationBackend {
+    fn set_ped_density(
+        &mut self,
+        gt: Option<&GameThread>,
+        title_base: u64,
+        rvas: &RvaTable,
+        mult: f32,
+    ) -> bool {
+        let Some(gt) = gt else {
+            return false;
+        };
+        if mult == 0.0 && crate::config::live_light_world() {
+            // Light World: the vehicle call below writes both kinds; scenario peds stay.
+            return true;
+        }
+        set_ped_density(gt, title_base, rvas, mult)
+    }
+
+    fn set_vehicle_density(
+        &mut self,
+        gt: Option<&GameThread>,
+        title_base: u64,
+        rvas: &RvaTable,
+        mult: f32,
+    ) -> bool {
+        let Some(gt) = gt else {
+            return false;
+        };
+        if mult == 0.0 && crate::config::live_light_world() {
+            return vicelink_game::population::set_light_world_density(gt, title_base, rvas);
+        }
+        set_vehicle_density(gt, title_base, rvas, mult)
+    }
+
+    fn clear_ambient_step(
+        &mut self,
+        gt: Option<&GameThread>,
+        title_base: u64,
+        rvas: &RvaTable,
+        radius_m: f32,
+        exclude: &[u64],
+        budget: &mut FrameBudget,
+    ) -> ClearStepReport {
+        let Some(gt) = gt else {
+            return ClearStepReport::default();
+        };
+        self.clearer.set_traffic_only(crate::config::live_light_world());
+        // Sky camera at the top: nobody sees the street, so nothing has to stay for the camera.
+        self.clearer.set_keep_in_view(!crate::sync::sky_camera::SKY_SWEEP.load(Ordering::Acquire));
+        self.clearer
+            .step(gt, title_base, rvas, radius_m, exclude, budget)
+    }
+
+    fn reset_clearer(&mut self) {
+        self.clearer.reset();
+    }
+
+    fn road_population(&mut self, gt: Option<&GameThread>, title_base: u64, rvas: &RvaTable, off: bool) -> Option<String> {
+        vicelink_game::population::road_population(gt?, title_base, rvas, off)
+    }
+
+    fn road_traffic_allowed(&self, title_base: u64) -> Option<bool> {
+        vicelink_game::population::road_traffic_allowed(title_base)
+    }
+
+    fn population_readback(&self, title_base: u64) -> Option<String> {
+        (title_base != 0).then(|| vicelink_game::population::population_readback(title_base))
+    }
+
+    fn walker_census(&self, gt: Option<&GameThread>, title_base: u64, rvas: &RvaTable) -> Option<String> {
+        Some(self.clearer.walker_census(gt?, title_base, rvas, 12))
+    }
+
+    fn traffic_gate(&mut self, title_base: u64, on: bool) -> Option<String> {
+        use vicelink_game::traffic_gate as tg;
+        let line = if on { tg::install(title_base) } else { None }.map(|r| match r.failed {
+            Some(why) => format!("[empty_world] street traffic gate not installed: {why}"),
+            None => format!(
+                "[empty_world] street traffic gate installed on {} of {} spawner calls, counting on {} of {} other create calls{}",
+                r.patched,
+                tg::SITES.len(),
+                r.counting,
+                tg::COUNT_SITES.len(),
+                if r.skipped.is_empty() { String::new() } else { format!(" (bytes differ, left alone: {})", r.skipped.join(", ")) }
+            ),
+        });
+        tg::set_active(on);
+        line
+    }
+
+    fn traffic_gate_refusals(&self) -> Option<String> {
+        vicelink_game::traffic_gate::take_refusals()
+    }
+
+    fn car_census(&mut self, rvas: &RvaTable) -> Option<String> {
+        Some(format!(
+            "other create calls by type: {}; {}",
+            vicelink_game::traffic_gate::take_type_counts().unwrap_or_else(|| "not installed".into()),
+            self.clearer.car_census(rvas)
+        ))
+    }
+
+    fn last_veh_slab_discovery(&self) -> Option<PoolSlabDiscovery> {
+        self.clearer.last_veh_slab_discovery()
+    }
+
+    fn last_ped_slab_discovery(&self) -> Option<PoolSlabDiscovery> {
+        self.clearer.last_ped_slab_discovery()
+    }
+}
+
+enum EnabledSource {
+    /// Reads the process-wide setting published by `mp.ini` and the MP Settings menu.
+    LiveConfig,
+    /// Isolated atomic flag for deterministic headless unit tests.
+    Override(Arc<AtomicBool>),
+}
+
+impl EnabledSource {
+    #[inline]
+    fn is_enabled(&self) -> bool {
+        match self {
+            Self::LiveConfig => live_empty_world(),
+            Self::Override(flag) => flag.load(Ordering::Acquire),
+        }
+    }
+}
+
+/// Built-in `empty_world` [`SyncModule`].
+pub struct EmptyWorldModule {
+    backend: Box<dyn PopulationBackend>,
+    enabled_source: EnabledSource,
+    logger: Option<LogHandle>,
+    clear_radius_m: f32,
+    session_active: bool,
+    density_suppressed: bool,
+    restore_pending: bool,
+    // Game-thread context cached for synchronous restore on `on_session_end`.
+    game_thread_id: Option<ThreadId>,
+    cached_title_base: u64,
+    cached_rvas: Option<RvaTable>,
+    // Reusable scratch buffer for `SyncWorld` copy exclusions (zero per-frame allocs).
+    exclude_scratch: Vec<u64>,
+    // The local player's most recent vehicles (newest last), kept so a car you just got out of
+    // is not cleared as ambient traffic.
+    recent_local_vehicles: Vec<u64>,
+    // Summary telemetry counters.
+    summary_window_start: Option<Instant>,
+    window_peds_removed: u64,
+    window_vehs_removed: u64,
+    /// Kept this window because the camera may show them / because they are trains.
+    window_kept_in_view: u64,
+    window_trains_kept: u64,
+    /// Removed this window by population type (index 1..=5).
+    window_vehs_by_pop: [u32; 8],
+    window_walkers_by_pop: [u32; 8],
+    window_emergency_kept: u64,
+    /// Train population types already logged this session (bit per type).
+    train_pop_logged: u16,
+    session_peds_removed: u64,
+    session_vehs_removed: u64,
+    // Once-per-session pool slab discovery & first-time-per-reason early-return diagnostics.
+    veh_slab_logged: bool,
+    ped_slab_logged: bool,
+    early_return_logged_mask: u32,
+}
+
+impl EmptyWorldModule {
+    /// Creates a production [`EmptyWorldModule`] backed by [`LivePopulationBackend`].
+    pub fn new(logger: Option<LogHandle>) -> Self {
+        Self::new_inner(
+            Box::new(LivePopulationBackend::new()),
+            EnabledSource::LiveConfig,
+            logger,
+        )
+    }
+
+    /// Creates an [`EmptyWorldModule`] with a custom [`PopulationBackend`] and an isolated
+    /// `enabled` toggle (used by headless unit tests).
+    pub fn with_backend(
+        backend: Box<dyn PopulationBackend>,
+        enabled: Arc<AtomicBool>,
+        logger: Option<LogHandle>,
+    ) -> Self {
+        Self::new_inner(backend, EnabledSource::Override(enabled), logger)
+    }
+
+    fn new_inner(
+        backend: Box<dyn PopulationBackend>,
+        enabled_source: EnabledSource,
+        logger: Option<LogHandle>,
+    ) -> Self {
+        Self {
+            backend,
+            enabled_source,
+            logger,
+            clear_radius_m: EMPTY_WORLD_CLEAR_RADIUS_M,
+            session_active: false,
+            density_suppressed: false,
+            restore_pending: false,
+            game_thread_id: None,
+            cached_title_base: 0,
+            cached_rvas: None,
+            exclude_scratch: Vec::with_capacity(64),
+            recent_local_vehicles: Vec::with_capacity(RECENT_LOCAL_VEHICLES),
+            summary_window_start: None,
+            window_peds_removed: 0,
+            window_vehs_removed: 0,
+            window_kept_in_view: 0,
+            window_trains_kept: 0,
+            window_vehs_by_pop: [0; 8],
+            window_walkers_by_pop: [0; 8],
+            window_emergency_kept: 0,
+            train_pop_logged: 0,
+            session_peds_removed: 0,
+            session_vehs_removed: 0,
+            veh_slab_logged: false,
+            ped_slab_logged: false,
+            early_return_logged_mask: 0,
+        }
+    }
+
+    /// Returns `true` when Empty World currently has density suppressed (`0.0`).
+    #[inline]
+    pub const fn is_density_suppressed(&self) -> bool {
+        self.density_suppressed
+    }
+
+    /// Returns `true` when an off-thread `on_session_end` deferred density restoration to the next
+    /// game tick.
+    #[inline]
+    pub const fn is_restore_pending(&self) -> bool {
+        self.restore_pending
+    }
+
+    #[inline]
+    fn is_enabled(&self) -> bool {
+        self.enabled_source.is_enabled()
+    }
+
+    #[inline]
+    fn can_run_game_ops(&self, ctx: &TickCtx<'_>) -> bool {
+        self.backend.allows_headless()
+            || (ctx.game.is_some() && ctx.title_base >= USER_MIN_ADDR as u64)
+    }
+
+    #[inline]
+    fn is_on_game_thread(&self) -> bool {
+        self.game_thread_id == Some(std::thread::current().id())
+    }
+
+    fn log_info(&self, ctx_logger: Option<&LogHandle>, msg: impl Into<String>) {
+        if let Some(log) = self.logger.as_ref().or(ctx_logger) {
+            log.info(msg);
+        }
+    }
+
+    fn log_warn(&self, ctx_logger: Option<&LogHandle>, msg: impl Into<String>) {
+        if let Some(log) = self.logger.as_ref().or(ctx_logger) {
+            log.warn(msg);
+        }
+    }
+
+    fn maybe_log_slab_discoveries(&mut self, ctx_logger: Option<&LogHandle>) {
+        if !self.veh_slab_logged
+            && let Some(diag) = self.backend.last_veh_slab_discovery()
+        {
+            self.veh_slab_logged = true;
+            let msg = format!("[empty_world] vehicle_pool slab: {diag}");
+            if diag.is_ok() {
+                self.log_info(ctx_logger, msg);
+            } else {
+                self.log_warn(ctx_logger, msg);
+            }
+        }
+        if !self.ped_slab_logged
+            && let Some(diag) = self.backend.last_ped_slab_discovery()
+        {
+            self.ped_slab_logged = true;
+            let msg = format!("[empty_world] ped_pool slab: {diag}");
+            if diag.is_ok() {
+                self.log_info(ctx_logger, msg);
+            } else {
+                self.log_warn(ctx_logger, msg);
+            }
+        }
+    }
+
+    fn maybe_log_early_return(&mut self, ctx_logger: Option<&LogHandle>, reason: ClearEarlyReturn) {
+        let bit = reason.bit();
+        if (self.early_return_logged_mask & bit) != 0 {
+            return;
+        }
+        self.early_return_logged_mask |= bit;
+        self.log_warn(
+            ctx_logger,
+            format!(
+                "[empty_world] clear step returned early: {}",
+                reason.as_str()
+            ),
+        );
+    }
+
+    fn restore_density_once(
+        &mut self,
+        gt: Option<&GameThread>,
+        title_base: u64,
+        rvas: &RvaTable,
+    ) -> (bool, bool) {
+        let ped_ok = self.backend.set_ped_density(gt, title_base, rvas, 1.0);
+        let veh_ok = self.backend.set_vehicle_density(gt, title_base, rvas, 1.0);
+        // Story world: the game's street spawners work again.
+        let _ = self.backend.traffic_gate(title_base, false);
+        if let Some(line) = self.backend.road_population(gt, title_base, rvas, false) {
+            self.log_info(None, line);
+        }
+        self.density_suppressed = false;
+        self.restore_pending = false;
+        self.backend.reset_clearer();
+        (ped_ok, veh_ok)
+    }
+
+    fn collect_world_exclusions(&mut self) {
+        self.exclude_scratch.clear();
+        world::with_world(|w| {
+            for vc in w.vehicle_copies.values() {
+                if vc.entity != 0 {
+                    self.exclude_scratch.push(vc.entity);
+                }
+            }
+            for pc in w.player_copies.values() {
+                if pc.entity != 0 {
+                    self.exclude_scratch.push(pc.entity);
+                }
+            }
+            if w.local_vehicle_entity != 0 {
+                self.exclude_scratch.push(w.local_vehicle_entity);
+            }
+            self.exclude_scratch.extend(w.local_character_peds.iter().copied());
+            self.exclude_scratch.extend(w.npc_copies.iter().copied());
+        });
+        let cur = world::with_world(|w| w.local_vehicle_entity);
+        remember_local_vehicle(&mut self.recent_local_vehicles, cur);
+        for &v in &self.recent_local_vehicles {
+            if !self.exclude_scratch.contains(&v) {
+                self.exclude_scratch.push(v);
+            }
+        }
+    }
+}
+
+/// How many of the local player's recent vehicles Empty World never clears.
+pub const RECENT_LOCAL_VEHICLES: usize = 3;
+
+/// Records `cur` (the local player's vehicle this frame, `0` on foot) as most recent, keeping
+/// at most [`RECENT_LOCAL_VEHICLES`] distinct entries.
+fn remember_local_vehicle(recent: &mut Vec<u64>, cur: u64) {
+    if cur == 0 || recent.last() == Some(&cur) {
+        return;
+    }
+    recent.retain(|&v| v != cur);
+    recent.push(cur);
+    if recent.len() > RECENT_LOCAL_VEHICLES {
+        recent.remove(0);
+    }
+}
+
+#[cfg(test)]
+mod recent_vehicle_tests {
+    use super::{RECENT_LOCAL_VEHICLES, remember_local_vehicle};
+
+    #[test]
+    fn keeps_last_three_distinct_vehicles() {
+        let mut r = Vec::new();
+        for v in [0, 10, 10, 0, 20, 30, 10, 40] {
+            remember_local_vehicle(&mut r, v);
+        }
+        assert_eq!(r, vec![30, 10, 40]);
+        assert_eq!(r.len(), RECENT_LOCAL_VEHICLES);
+    }
+}
+
+impl SyncModule for EmptyWorldModule {
+    fn name(&self) -> &'static str {
+        "empty_world"
+    }
+
+    fn ticks_after_session(&self) -> bool {
+        true
+    }
+
+    fn attach_logger(&mut self, logger: LogHandle) {
+        self.logger = Some(logger);
+    }
+
+    fn on_session_start(&mut self, _info: &SessionStartInfo) {
+        self.session_active = true;
+        self.train_pop_logged = 0;
+        self.summary_window_start = None;
+        self.window_peds_removed = 0;
+        self.window_vehs_removed = 0;
+        self.session_peds_removed = 0;
+        self.session_vehs_removed = 0;
+        self.veh_slab_logged = false;
+        self.ped_slab_logged = false;
+        self.early_return_logged_mask = 0;
+        let enabled = self.is_enabled();
+        self.log_info(
+            None,
+            format!(
+                "[empty_world] entered session (enabled={enabled}, mode={}, radius={:.0}m)",
+                if crate::config::live_light_world() { "light: traffic and walkers only" } else { "empty: all ambient" },
+                self.clear_radius_m
+            ),
+        );
+    }
+
+    fn on_session_end(&mut self, reason: &str) {
+        if !self.session_active && !self.density_suppressed {
+            return;
+        }
+        let total_peds = self.session_peds_removed;
+        let total_vehs = self.session_vehs_removed;
+        self.session_active = false;
+        self.summary_window_start = None;
+        self.window_peds_removed = 0;
+        self.window_vehs_removed = 0;
+        self.session_peds_removed = 0;
+        self.session_vehs_removed = 0;
+        self.veh_slab_logged = false;
+        self.ped_slab_logged = false;
+        self.early_return_logged_mask = 0;
+
+        if self.density_suppressed {
+            let can_restore_now = self.is_on_game_thread()
+                && (self.backend.allows_headless()
+                    || self.cached_title_base >= USER_MIN_ADDR as u64);
+            if can_restore_now {
+                let rvas = self.cached_rvas.clone().unwrap_or_default();
+                let base = self.cached_title_base;
+                let (ped_ok, veh_ok) = if self.backend.allows_headless() {
+                    self.restore_density_once(None, base, &rvas)
+                } else {
+                    // SAFETY: `self.game_thread_id` was recorded inside `on_tick` while holding
+                    // `ctx.game: Some(&GameThread)`, and we verified we are still on that exact
+                    // game simulation thread.
+                    let gt = unsafe { GameThread::assert_current_thread() };
+                    self.restore_density_once(Some(&gt), base, &rvas)
+                };
+                self.log_info(
+                    None,
+                    format!(
+                        "[empty_world] left session ({reason}): restored density to 1.0 (ped_ok={ped_ok}, veh_ok={veh_ok}, removed peds={total_peds}, vehs={total_vehs})"
+                    ),
+                );
+            } else {
+                self.restore_pending = true;
+                self.log_info(
+                    None,
+                    format!(
+                        "[empty_world] left session ({reason}): off game thread, deferring density restore to next game tick (removed peds={total_peds}, vehs={total_vehs})"
+                    ),
+                );
+            }
+        } else {
+            self.restore_pending = false;
+            self.backend.reset_clearer();
+            self.log_info(
+                None,
+                format!(
+                    "[empty_world] left session ({reason}): density unchanged (removed peds={total_peds}, vehs={total_vehs})"
+                ),
+            );
+        }
+    }
+
+    fn on_tick(&mut self, ctx: &mut TickCtx<'_>) {
+        if !self.can_run_game_ops(ctx) {
+            return;
+        }
+        self.game_thread_id = Some(std::thread::current().id());
+        crate::profiler::publish_title_base(ctx.title_base);
+        if self.cached_rvas.is_none() || self.cached_title_base != ctx.title_base {
+            self.cached_title_base = ctx.title_base;
+            self.cached_rvas = Some(ctx.rvas.clone());
+        }
+
+        let enabled = self.is_enabled();
+
+        // Handle a deferred density restore from an earlier off-thread `on_session_end`.
+        if self.restore_pending {
+            if !self.session_active || !enabled {
+                if self.density_suppressed {
+                    let (ped_ok, veh_ok) =
+                        self.restore_density_once(ctx.game, ctx.title_base, ctx.rvas);
+                    self.log_info(
+                        ctx.logger,
+                        format!(
+                            "[empty_world] completed deferred density restore to 1.0 (ped_ok={ped_ok}, veh_ok={veh_ok})"
+                        ),
+                    );
+                } else {
+                    self.restore_pending = false;
+                }
+                if !self.session_active {
+                    return;
+                }
+            } else {
+                // Re-entered a session with Empty World enabled before deferred restore ran;
+                // stay suppressed without bouncing 1.0 -> 0.0.
+                self.restore_pending = false;
+            }
+        }
+
+        if !self.session_active {
+            return;
+        }
+
+        if !enabled {
+            if self.density_suppressed {
+                let (ped_ok, veh_ok) =
+                    self.restore_density_once(ctx.game, ctx.title_base, ctx.rvas);
+                self.summary_window_start = None;
+                self.window_peds_removed = 0;
+                self.window_vehs_removed = 0;
+                self.log_info(
+                    ctx.logger,
+                    format!(
+                        "[empty_world] disabled mid-session: restored density to 1.0 (ped_ok={ped_ok}, veh_ok={veh_ok})"
+                    ),
+                );
+            }
+            return;
+        }
+
+        // Session active & Empty World enabled: keep density at 0.0 every frame (cheap).
+        let _ = self
+            .backend
+            .set_ped_density(ctx.game, ctx.title_base, ctx.rvas, 0.0);
+        let _ = self
+            .backend
+            .set_vehicle_density(ctx.game, ctx.title_base, ctx.rvas, 0.0);
+
+        if !self.density_suppressed {
+            if ctx.game.is_some()
+                && let Some(line) = self.backend.traffic_gate(ctx.title_base, true)
+            {
+                self.log_info(ctx.logger, line);
+            }
+            self.density_suppressed = true;
+            self.summary_window_start = Some(ctx.now);
+            if let Some(line) = self.backend.road_population(ctx.game, ctx.title_base, ctx.rvas, true) {
+                self.log_info(ctx.logger, line);
+            }
+        }
+
+        // Budgeted incremental clear around local player, excluding all MP copies & local vehicle.
+        if ctx.budget.overrun() {
+            self.maybe_log_early_return(ctx.logger, ClearEarlyReturn::BudgetOverrun);
+        } else {
+            self.collect_world_exclusions();
+            let report = self.backend.clear_ambient_step(
+                ctx.game,
+                ctx.title_base,
+                ctx.rvas,
+                self.clear_radius_m,
+                &self.exclude_scratch,
+                ctx.budget,
+            );
+            self.maybe_log_slab_discoveries(ctx.logger);
+            if let Some(reason) = report.early_return {
+                self.maybe_log_early_return(ctx.logger, reason);
+            }
+            let p = u64::from(report.peds_removed);
+            let v = u64::from(report.vehicles_removed);
+            if crate::sync::sky_camera::SKY_SWEEP.load(Ordering::Acquire) {
+                crate::sync::sky_camera::SKY_SWEEP_REMOVED.fetch_add(report.total_removed(), Ordering::AcqRel);
+            }
+            self.window_peds_removed += p;
+            self.window_vehs_removed += v;
+            self.window_kept_in_view += u64::from(report.kept_in_view);
+            self.window_trains_kept += u64::from(report.trains_kept);
+            for t in 0..8 {
+                self.window_vehs_by_pop[t] += u32::from(report.vehs_by_pop[t]);
+                self.window_walkers_by_pop[t] += u32::from(report.walkers_by_pop[t]);
+            }
+            self.window_emergency_kept += u64::from(report.emergency_kept);
+            if let Some(t) = report.train_pop_type
+                && self.train_pop_logged & (1 << t) == 0
+            {
+                self.train_pop_logged |= 1 << t;
+                self.log_info(ctx.logger, format!("[empty_world] a train has population type {t} (kept, never cleared)"));
+            }
+            self.session_peds_removed += p;
+            self.session_vehs_removed += v;
+        }
+
+        // 30-second periodic summary log.
+        let window_start = *self.summary_window_start.get_or_insert(ctx.now);
+        if ctx.now.saturating_duration_since(window_start) >= SUMMARY_INTERVAL {
+            let win_total = self.window_peds_removed + self.window_vehs_removed;
+            let ses_total = self.session_peds_removed + self.session_vehs_removed;
+            self.log_info(
+                ctx.logger,
+                format!(
+                    "[empty_world] 30s summary: removed {win_total} entities (peds={}, vehs={}; session total={ses_total}); left alone: {} checks in view, {} train checks, {} emergency vehicle checks (class 18); game road traffic allowed={:?}",
+                    self.window_peds_removed, self.window_vehs_removed, self.window_kept_in_view, self.window_trains_kept, self.window_emergency_kept,
+                    self.backend.road_traffic_allowed(ctx.title_base),
+                ),
+            );
+            // Which population type keeps coming, and what the game holds right now.
+            let by = |a: &[u32; 8]| (1..=5).map(|t| format!("{t}:{}", a[t])).collect::<Vec<_>>().join(" ");
+            self.log_info(
+                ctx.logger,
+                format!(
+                    "[empty_world] removed by population type: cars [{}], on foot [{}]; {}",
+                    by(&self.window_vehs_by_pop),
+                    by(&self.window_walkers_by_pop),
+                    self.backend.population_readback(ctx.title_base).unwrap_or_default(),
+                ),
+            );
+            if let Some(r) = self.backend.traffic_gate_refusals() {
+                self.log_info(ctx.logger, format!("[empty_world] street car requests refused (never made): {r}"));
+            }
+            if let Some(c) = self.backend.car_census(ctx.rvas) {
+                self.log_info(ctx.logger, format!("[empty_world] cars: {c}"));
+            }
+            if let Some(c) = self.backend.walker_census(ctx.game, ctx.title_base, ctx.rvas) {
+                self.log_info(ctx.logger, format!("[empty_world] people on foot within 60 m: {c}"));
+            }
+            self.window_vehs_by_pop = [0; 8];
+            self.window_walkers_by_pop = [0; 8];
+            self.window_peds_removed = 0;
+            self.window_vehs_removed = 0;
+            self.window_kept_in_view = 0;
+            self.window_trains_kept = 0;
+            self.window_emergency_kept = 0;
+            self.summary_window_start = Some(ctx.now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::NetQueues;
+    use crate::session::SessionSnapshot;
+    use crate::sync::world::{PlayerCopy, VehicleCopy};
+    use std::sync::Mutex;
+    use tempfile::tempdir;
+
+    #[derive(Clone, Debug, Default)]
+    struct FakePopState {
+        ped_densities: Vec<f32>,
+        veh_densities: Vec<f32>,
+        clear_calls: Vec<(f32, Vec<u64>)>,
+        next_report: ClearStepReport,
+        resets: u32,
+        veh_slab_diag: Option<PoolSlabDiscovery>,
+        ped_slab_diag: Option<PoolSlabDiscovery>,
+    }
+
+    struct FakePopBackend {
+        state: Arc<Mutex<FakePopState>>,
+    }
+
+    impl FakePopBackend {
+        fn new(next_report: ClearStepReport) -> (Self, Arc<Mutex<FakePopState>>) {
+            let state = Arc::new(Mutex::new(FakePopState {
+                next_report,
+                ..FakePopState::default()
+            }));
+            (
+                Self {
+                    state: Arc::clone(&state),
+                },
+                state,
+            )
+        }
+    }
+
+    impl PopulationBackend for FakePopBackend {
+        fn allows_headless(&self) -> bool {
+            true
+        }
+
+        fn set_ped_density(
+            &mut self,
+            _gt: Option<&GameThread>,
+            _title_base: u64,
+            _rvas: &RvaTable,
+            mult: f32,
+        ) -> bool {
+            self.state.lock().unwrap().ped_densities.push(mult);
+            true
+        }
+
+        fn set_vehicle_density(
+            &mut self,
+            _gt: Option<&GameThread>,
+            _title_base: u64,
+            _rvas: &RvaTable,
+            mult: f32,
+        ) -> bool {
+            self.state.lock().unwrap().veh_densities.push(mult);
+            true
+        }
+
+        fn clear_ambient_step(
+            &mut self,
+            _gt: Option<&GameThread>,
+            _title_base: u64,
+            _rvas: &RvaTable,
+            radius_m: f32,
+            exclude: &[u64],
+            _budget: &mut FrameBudget,
+        ) -> ClearStepReport {
+            let mut st = self.state.lock().unwrap();
+            let mut sorted = exclude.to_vec();
+            sorted.sort_unstable();
+            st.clear_calls.push((radius_m, sorted));
+            st.next_report
+        }
+
+        fn reset_clearer(&mut self) {
+            self.state.lock().unwrap().resets += 1;
+        }
+
+        fn last_veh_slab_discovery(&self) -> Option<PoolSlabDiscovery> {
+            self.state.lock().unwrap().veh_slab_diag
+        }
+
+        fn last_ped_slab_discovery(&self) -> Option<PoolSlabDiscovery> {
+            self.state.lock().unwrap().ped_slab_diag
+        }
+    }
+
+    fn sample_start_info() -> SessionStartInfo {
+        SessionStartInfo {
+            local_player_id: 1,
+            local_player_name: "Tide".into(),
+            server_name: "Empty World Test".into(),
+            host_name: "Tide".into(),
+            max_players: 8,
+            player_tick_hz: 30,
+            vehicle_tick_hz: 30,
+            traffic_tick_hz: 20,
+            negotiated_caps: vicelink_mp_proto::caps::ALL_V3,
+            is_hosting: true,
+        }
+    }
+
+    fn run_tick(module: &mut EmptyWorldModule, now: Instant, logger: Option<&LogHandle>) {
+        let queues = Arc::new(NetQueues::new());
+        let outbound = queues.outbound_sender();
+        let rvas = RvaTable::default();
+        let mut budget = FrameBudget::start_frame();
+        let snap = SessionSnapshot::default();
+        let mut ctx = TickCtx {
+            game: None,
+            title_base: 0,
+            rvas: &rvas,
+            budget: &mut budget,
+            outbound: &outbound,
+            session: &snap,
+            now,
+            dt_secs: 0.016,
+            logger,
+        };
+        module.on_tick(&mut ctx);
+    }
+
+    #[test]
+    fn enter_tick_leave_restores_density_once_and_passes_world_exclusions() {
+        world::clear();
+        world::with_world(|w| {
+            w.vehicle_copies.insert(
+                10,
+                VehicleCopy {
+                    entity: 0x2000_0010,
+                    owner_id: 2,
+                    model: 0xAA,
+                },
+            );
+            w.vehicle_copies.insert(
+                11,
+                VehicleCopy {
+                    entity: 0, // pending spawn -> skipped
+                    owner_id: 3,
+                    model: 0xBB,
+                },
+            );
+            w.player_copies.insert(2, PlayerCopy { entity: 0x2000_0020 });
+            w.local_vehicle_entity = 0x2000_0030;
+        });
+
+        let enabled = Arc::new(AtomicBool::new(true));
+        let (backend, state) = FakePopBackend::new(ClearStepReport {
+            peds_removed: 2,
+            vehicles_removed: 1,
+            slots_scanned: 96,
+            early_return: None,
+            ..ClearStepReport::default()
+        });
+        let mut m = EmptyWorldModule::with_backend(Box::new(backend), Arc::clone(&enabled), None);
+
+        let t0 = Instant::now();
+        // Idle ticks before session start must do nothing.
+        run_tick(&mut m, t0, None);
+        assert!(state.lock().unwrap().ped_densities.is_empty());
+
+        // Enter session and run 2 ticks.
+        m.on_session_start(&sample_start_info());
+        run_tick(&mut m, t0, None);
+        run_tick(&mut m, t0 + Duration::from_millis(16), None);
+        assert!(m.is_density_suppressed());
+
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.ped_densities, vec![0.0, 0.0]);
+            assert_eq!(st.veh_densities, vec![0.0, 0.0]);
+            assert_eq!(st.clear_calls.len(), 2);
+            assert_eq!(st.clear_calls[0].0, EMPTY_WORLD_CLEAR_RADIUS_M);
+            assert_eq!(
+                st.clear_calls[0].1,
+                vec![0x2000_0010, 0x2000_0020, 0x2000_0030]
+            );
+        }
+
+        // Leave session on same (game) thread -> restores density to 1.0 ONCE.
+        m.on_session_end("Left session");
+        assert!(!m.is_density_suppressed());
+        assert!(!m.is_restore_pending());
+
+        // Duplicate leave and subsequent ticks after leave must NOT write density again.
+        m.on_session_end("Duplicate leave");
+        run_tick(&mut m, t0 + Duration::from_millis(32), None);
+        run_tick(&mut m, t0 + Duration::from_millis(48), None);
+
+        let st = state.lock().unwrap();
+        assert_eq!(st.ped_densities, vec![0.0, 0.0, 1.0]);
+        assert_eq!(st.veh_densities, vec![0.0, 0.0, 1.0]);
+        assert_eq!(st.clear_calls.len(), 2);
+        world::clear();
+    }
+
+    #[test]
+    fn mid_session_toggle_off_restores_once_and_toggle_on_resumes() {
+        world::clear();
+        let enabled = Arc::new(AtomicBool::new(true));
+        let (backend, state) = FakePopBackend::new(ClearStepReport::default());
+        let mut m = EmptyWorldModule::with_backend(Box::new(backend), Arc::clone(&enabled), None);
+
+        let t0 = Instant::now();
+        m.on_session_start(&sample_start_info());
+        run_tick(&mut m, t0, None);
+        assert!(m.is_density_suppressed());
+
+        // Turn OFF mid-session -> next tick restores 1.0 ONCE; ticks after stay quiet.
+        enabled.store(false, Ordering::Release);
+        run_tick(&mut m, t0 + Duration::from_millis(16), None);
+        assert!(!m.is_density_suppressed());
+        run_tick(&mut m, t0 + Duration::from_millis(32), None);
+        run_tick(&mut m, t0 + Duration::from_millis(48), None);
+
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.ped_densities, vec![0.0, 1.0]);
+            assert_eq!(st.veh_densities, vec![0.0, 1.0]);
+            assert_eq!(st.clear_calls.len(), 1);
+        }
+
+        // Leaving while already disabled does NOT emit a duplicate restore.
+        m.on_session_end("Left while off");
+        assert_eq!(state.lock().unwrap().ped_densities, vec![0.0, 1.0]);
+
+        // Start a new session with setting OFF -> zero density calls.
+        m.on_session_start(&sample_start_info());
+        run_tick(&mut m, t0 + Duration::from_millis(64), None);
+        assert_eq!(state.lock().unwrap().ped_densities, vec![0.0, 1.0]);
+
+        // Toggle ON mid-session -> immediately suppresses density & clears.
+        enabled.store(true, Ordering::Release);
+        run_tick(&mut m, t0 + Duration::from_millis(80), None);
+        assert!(m.is_density_suppressed());
+        assert_eq!(state.lock().unwrap().ped_densities, vec![0.0, 1.0, 0.0]);
+        assert_eq!(state.lock().unwrap().clear_calls.len(), 2);
+
+        // Leave session -> restores 1.0 ONCE.
+        m.on_session_end("Done");
+        assert_eq!(state.lock().unwrap().ped_densities, vec![0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(state.lock().unwrap().veh_densities, vec![0.0, 1.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn off_thread_session_end_defers_restore_to_next_game_tick() {
+        world::clear();
+        let enabled = Arc::new(AtomicBool::new(true));
+        let (backend, state) = FakePopBackend::new(ClearStepReport::default());
+        let mut m = EmptyWorldModule::with_backend(Box::new(backend), Arc::clone(&enabled), None);
+
+        let t0 = Instant::now();
+        m.on_session_start(&sample_start_info());
+        run_tick(&mut m, t0, None);
+        assert!(m.is_density_suppressed());
+
+        // Move to another thread and end session -> must defer, NOT call restore off-thread.
+        let mut m = std::thread::spawn(move || {
+            m.on_session_end("Driver stopped off-thread");
+            assert!(m.is_restore_pending());
+            assert!(m.is_density_suppressed());
+            m
+        })
+        .join()
+        .expect("join thread");
+
+        assert_eq!(state.lock().unwrap().ped_densities, vec![0.0]);
+        assert_eq!(state.lock().unwrap().veh_densities, vec![0.0]);
+
+        // Next game tick performs the deferred restore ONCE.
+        run_tick(&mut m, t0 + Duration::from_millis(16), None);
+        assert!(!m.is_restore_pending());
+        assert!(!m.is_density_suppressed());
+        assert_eq!(state.lock().unwrap().ped_densities, vec![0.0, 1.0]);
+        assert_eq!(state.lock().unwrap().veh_densities, vec![0.0, 1.0]);
+
+        // Subsequent idle ticks do nothing.
+        run_tick(&mut m, t0 + Duration::from_millis(32), None);
+        run_tick(&mut m, t0 + Duration::from_millis(48), None);
+        assert_eq!(state.lock().unwrap().ped_densities, vec![0.0, 1.0]);
+        assert_eq!(state.lock().unwrap().veh_densities, vec![0.0, 1.0]);
+    }
+
+    #[test]
+    fn logs_enter_leave_and_30s_summary() {
+        world::clear();
+        let dir = tempdir().expect("tempdir");
+        let log_path = dir.path().join("mp.log");
+        let prof_path = dir.path().join("profile.log");
+        let log = LogHandle::start(log_path.clone(), prof_path);
+
+        let enabled = Arc::new(AtomicBool::new(true));
+        let (backend, _state) = FakePopBackend::new(ClearStepReport {
+            peds_removed: 3,
+            vehicles_removed: 2,
+            slots_scanned: 96,
+            early_return: None,
+            ..ClearStepReport::default()
+        });
+        let mut m = EmptyWorldModule::with_backend(
+            Box::new(backend),
+            Arc::clone(&enabled),
+            Some(log.clone()),
+        );
+
+        let t0 = Instant::now();
+        m.on_session_start(&sample_start_info());
+        run_tick(&mut m, t0, Some(&log));
+        run_tick(&mut m, t0 + Duration::from_secs(15), Some(&log));
+        run_tick(&mut m, t0 + Duration::from_secs(30), Some(&log));
+        m.on_session_end("Done");
+
+        log.shutdown();
+        let text = std::fs::read_to_string(&log_path).expect("read log");
+        assert!(text.contains("[empty_world] entered session"), "{text}");
+        assert!(
+            text.contains("[empty_world] 30s summary: removed 15 entities (peds=9, vehs=6; session total=15)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[empty_world] left session (Done): restored density to 1.0"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn modules_registry_registers_empty_world_after_copies_and_protect() {
+        let names: Vec<&'static str> = crate::sync::modules().iter().map(|m| m.name()).collect();
+        let veh_idx = names.iter().position(|&n| n == "vehicles").expect("vehicles");
+        let ped_idx = names.iter().position(|&n| n == "players").expect("players");
+        let prot_idx = names.iter().position(|&n| n == "protect").expect("protect");
+        let ew_idx = names
+            .iter()
+            .position(|&n| n == "empty_world")
+            .expect("empty_world");
+        assert!(ew_idx > veh_idx && ew_idx > ped_idx && ew_idx > prot_idx, "{names:?}");
+    }
+
+    #[test]
+    fn logs_pool_slab_discovery_once_and_early_return_first_time_per_reason() {
+        use vicelink_game::mem::{PoolLoadError, PoolLoadFailureKind, PoolSlab};
+
+        world::clear();
+        let dir = tempdir().expect("tempdir");
+        let log_path = dir.path().join("mp.log");
+        let prof_path = dir.path().join("profile.log");
+        let log = LogHandle::start(log_path.clone(), prof_path);
+
+        let veh_slab =
+            PoolSlab::from_raw(0x1000_0000, 0x2000_0000, 0x1800, 512, 0x3000_0000, 0x8000_0000)
+                .expect("veh slab");
+        let ped_err = PoolLoadError {
+            kind: PoolLoadFailureKind::FlagsHeadUnreadable,
+            probe_addr: 0x4000_0000,
+            pool_ptr: 0x1100_0000,
+            storage: 0x2100_0000,
+            elem_size: 0x2000,
+            max_count: 256,
+            flags_ptr: 0x4000_0000,
+            valid_mask: 0x8000_0000,
+        };
+
+        let enabled = Arc::new(AtomicBool::new(true));
+        let (backend, state) = FakePopBackend::new(ClearStepReport::early(
+            ClearEarlyReturn::BothPoolSlabsUnavailable,
+        ));
+        {
+            let mut st = state.lock().unwrap();
+            st.veh_slab_diag = Some(PoolSlabDiscovery::Loaded(veh_slab));
+            st.ped_slab_diag = Some(PoolSlabDiscovery::Failed(ped_err));
+        }
+
+        let mut m = EmptyWorldModule::with_backend(
+            Box::new(backend),
+            Arc::clone(&enabled),
+            Some(log.clone()),
+        );
+
+        let t0 = Instant::now();
+        // Session 1: repeat same early-return reason 3 times -> logged once; then switch reason -> logged once.
+        m.on_session_start(&sample_start_info());
+        for i in 0..3 {
+            run_tick(&mut m, t0 + Duration::from_millis(i * 16), Some(&log));
+        }
+        state.lock().unwrap().next_report =
+            ClearStepReport::early(ClearEarlyReturn::LocalPedNullOrLow);
+        for i in 3..5 {
+            run_tick(&mut m, t0 + Duration::from_millis(i * 16), Some(&log));
+        }
+        m.on_session_end("Done 1");
+
+        // Session 2: slab discovery and early-return logs reset for the new session.
+        m.on_session_start(&sample_start_info());
+        run_tick(&mut m, t0 + Duration::from_millis(100), Some(&log));
+        m.on_session_end("Done 2");
+
+        log.shutdown();
+        let text = std::fs::read_to_string(&log_path).expect("read log");
+        assert_eq!(
+            text.matches("[empty_world] vehicle_pool slab: ok (").count(),
+            2,
+            "expected once per session:\n{text}"
+        );
+        assert_eq!(
+            text.matches("[empty_world] ped_pool slab: failed (flags_head_unreadable").count(),
+            2,
+            "expected once per session:\n{text}"
+        );
+        assert_eq!(
+            text.matches("[empty_world] clear step returned early: both_pool_slabs_unavailable")
+                .count(),
+            1,
+            "expected first-time-per-reason in session 1:\n{text}"
+        );
+        assert_eq!(
+            text.matches("[empty_world] clear step returned early: local_ped_null_or_low")
+                .count(),
+            2,
+            "expected once in session 1 + once in session 2:\n{text}"
+        );
+    }
+}

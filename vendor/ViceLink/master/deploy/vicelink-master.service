@@ -1,0 +1,40 @@
+[Unit]
+Description=Vice Link Public Server List (vicelink-master, installed as vicelink-master)
+Documentation=https://github.com/GotTwoApples
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vicelink
+Group=vicelink
+
+# Listen only on localhost; Caddy terminates HTTPS on ports 80/443 and proxies here.
+Environment=BIND_ADDR=127.0.0.1:8080
+Environment=TRUSTED_PROXY=127.0.0.1,::1
+Environment=RUST_LOG=vicelink_master=info,vicelink_master=info
+# Optional file for overriding limits without editing this unit file.
+EnvironmentFile=-/etc/vicelink-master.env
+
+ExecStart=/usr/local/bin/vicelink-master
+Restart=on-failure
+RestartSec=3
+
+# Hardening (the service is stateless and needs no disk writes or root privileges)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

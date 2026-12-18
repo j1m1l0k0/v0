@@ -1,0 +1,28 @@
+# Vice Link list service + accounts. See README.md for the steps.
+name = "vicelink"
+main = "src/index.js"
+compatibility_date = "2025-06-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "vicelink"
+# Paste the id that `npx wrangler d1 create vicelink` prints:
+database_id = "PASTE-YOUR-D1-DATABASE-ID"
+
+[vars]
+# Your Worker's own address, e.g. https://vicelink.<you>.workers.dev (no trailing /).
+PUBLIC_BASE_URL = ""
+# Fluxer app (Developer settings -> Applications). The secret goes in with
+# `npx wrangler secret put FLUXER_CLIENT_SECRET`, never here. Also set TOKEN_KEY
+# (any long random text) with `npx wrangler secret put TOKEN_KEY`: it signs player tokens.
+FLUXER_CLIENT_ID = ""
+# Token and userinfo are from docs.fluxer.app (API reference). The authorize page is not on an
+# official page I could read: check it in your app's settings and change it here if it differs.
+FLUXER_AUTHORIZE_URL = "https://fluxer.app/oauth2/authorize"
+FLUXER_TOKEN_URL = "https://api.fluxer.app/v1/oauth2/token"
+FLUXER_USERINFO_URL = "https://api.fluxer.app/v1/oauth2/userinfo"
+FLUXER_SCOPE = "identify"
+
+# Clean old servers and unfinished sign-ins.
+[triggers]
+crons = ["*/15 * * * *"]

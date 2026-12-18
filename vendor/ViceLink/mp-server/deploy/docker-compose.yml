@@ -1,0 +1,55 @@
+# Vice Link 24/7 dedicated server (Linux + Docker).
+#
+#   cd mp-server/deploy
+#   cp .env.example .env      # then set PUBLIC_ADDRESS (and a name)
+#   docker compose up -d --build
+#
+# Lists itself in the in-game Server Browser through the live list service.
+# Data (server.ini, bans.txt, economy.txt, server.id, logs/, backups/) is in DATA_DIR.
+# Console: docker attach vicelink-mp, detach with Ctrl+P then Ctrl+Q (Ctrl+C stops the server).
+# Unattended console: write lines to DATA_DIR/console.cmd (deploy.sh does this).
+# Updates: ./deploy.sh <git tag> ["reason"] (60 s countdown in game, then swap and health check).
+
+name: vicelink-mp
+
+services:
+  server:
+    build:
+      context: ../..
+      dockerfile: mp-server/deploy/Dockerfile
+    image: vicelink-mp-server:${IMAGE_TAG:-current}
+    container_name: vicelink-mp
+    # Started again after any exit (also after a host reboot), until `docker compose stop`.
+    # So `restart` in the console or game works here, and `shutdown` is refused: stop it with
+    # `docker compose stop` on the host.
+    restart: unless-stopped
+    init: true
+    stdin_open: true
+    tty: true
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    # Host networking: plain UDP on the machine's own address, and the host firewall (ufw)
+    # applies as written. The server listens on GAME_PORT.
+    network_mode: host
+    environment:
+      VICELINK_SUPERVISOR: Docker
+      MP_NAME: ${SERVER_NAME:-Vice Link 24/7}
+      MP_MAX_PLAYERS: ${MAX_PLAYERS:-16}
+      MP_PUBLIC: ${LISTED:-true}
+      MP_MASTER_URL: ${MASTER_URL:-https://vicelink.vicelink-mp.workers.dev}
+      MP_PUBLIC_ADDRESS: ${PUBLIC_ADDRESS:?Set PUBLIC_ADDRESS=<this server's public IP>:27460 in .env}
+      MP_PORT: ${GAME_PORT:-27460}
+    volumes:
+      - ${DATA_DIR:-/opt/vicelink/data}:/data
+    read_only: true
+    # A small /tmp in memory: the server-list icon goes to curl through a temporary file, and
+    # SQLite (server mods' databases) may need temporary files. Without it the icon upload fails.
+    tmpfs:
+      - /tmp:size=16m,mode=1777,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

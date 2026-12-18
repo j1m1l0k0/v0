@@ -1,0 +1,43 @@
+[package]
+name = "vicelink-mp-server"
+version = "0.24.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+description = "GotTwoApples MP v3 session server (UDP + Cloudflare Tunnel WSS, immediate 30 Hz relay, reliable events, INFO query), usable in-process and standalone."
+
+[lib]
+name = "vicelink_mp_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vicelink-server"
+path = "src/main.rs"
+
+[dependencies]
+vicelink-diag = { path = "../crates/vicelink-diag" }
+vicelink-mp-proto = { path = "../crates/vicelink-mp-proto" }
+vicelink-report = { path = "../crates/vicelink-report" }
+log = "0.4"
+# `vicelink-server update`: checks the Ed25519-signed SHA256SUMS of a release (verify only).
+ed25519-dalek = { version = "2", default-features = false }
+# SHA-256: release checks (always) and script hashes.
+sha2 = "0.10"
+# Server accounts (0.20.0): Argon2id password hashes (RustCrypto, reviewed; no home-made crypto).
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
+# Server scripts (docs/SCRIPTING.md): a pure-Rust Wasm interpreter with fuel metering, no JIT.
+# SixM-style resources (docs/MODDING.md): Luau scripts (SixM's sandbox) and a SQLite file each.
+vicelink-luau = { path = "../crates/vicelink-luau", optional = true }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "hooks", "limits"], optional = true }
+wasmi = { version = "2.0.6", default-features = false, features = ["std", "stable", "validate", "auto-dispatch"], optional = true }
+
+[features]
+default = ["scripts"]
+# Owner scripts in a Wasm sandbox. In-process hosts (the mod) can turn it off with default-features = false.
+scripts = ["dep:wasmi", "dep:vicelink-luau", "dep:rusqlite"]
+
+[dev-dependencies]
+wat = "1.264"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinHttp"] }
