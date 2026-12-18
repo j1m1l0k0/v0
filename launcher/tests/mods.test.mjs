@@ -35,7 +35,7 @@ test('Mods safely renders every language and keeps file actions tied to their or
     assert.ok(html.includes(t('Inactive')))
     assert.ok(html.includes(t('Live reload is off.')))
     assert.ok(html.includes('LARP_NO_MODS=1'))
-    assert.doesNotMatch(html, /<x>|<script>/)
+    assert.doesNotMatch(html, /<x>|<script>/i)
     assert.match(html, /&lt;x&gt;&amp;\.asi/)
     const switches = inputs(html)
     assert.equal(switches.length, 6)

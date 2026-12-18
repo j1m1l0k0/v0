@@ -2862,7 +2862,7 @@ pub(crate) extern "system" fn create_at_address(
     // The title's own texture objects at addresses (not those `texture_at`
     // makes, which pass no device): placed views of their memory are
     // theirs ([`object_at`]).
-    if made == S_OK && !this.is_null() && desc.dimension != BUFFER {
+    if made == S_OK && !this.is_null() && !out.is_null() && desc.dimension != BUFFER {
         // SAFETY: on success the title's out pointer holds the resource.
         let object = unsafe { out.read() } as usize;
         ADDRESSED.lock().unwrap_or_else(|e| e.into_inner()).entry(address).or_default().push(object);
