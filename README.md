@@ -152,6 +152,69 @@ In **Settings → Graphics → Post-Processing & Screen Effects** (also in `sett
 
 All five shader/hook toggles default to **On** (leaving the title's look and full shader cache untouched until toggled off).
 
+## File layout and how the runtime works
+
+### Installation folder
+
+Everything the runtime owns lives in one installation folder (for example `D:\games\vodka-win64`):
+
+- `vodka-launcher.exe` - the Tauri launcher (settings, Xbox account, runtimes, mods).
+- `shader_compiler.exe` - the runtime command line: shader preparation, translation, `config`, and `run`. (It was `vodka.exe` before; installations that still have the old name keep working.)
+- `shader-replace/` - our replacement shaders (HLSL/DXIL pairs), read at startup.
+- `D3D12/` - the Microsoft Direct3D 12 Agility SDK, and beside it the optional `dlss/`, `dlss-int8/`, `dlss-nr-compat/`, `fsr/`, `xess/`, `streamline/` and `mfg/` runtimes the launcher downloads.
+- `mods/` - native `.dll`/`.asi` mods loaded at startup.
+- `cache_vodka/` - every cache (see below), and `data_vodka/` - the title's save, storage and settings data.
+- `bindings.ini`, `vodka.ini` - input bindings and runtime configuration.
+
+### Game folder
+
+The folder with the Xbox Series title keeps the game's own files (the title executable, `.rpf` archives, `MicrosoftGame.config`, `appxmanifest.xml`) plus the runtime DLLs the title loads when it starts directly: `vodka_core.dll`, `SDL3.dll` and the console shims (`xgameruntime.dll`, `xg_xs.dll`, `xapu.dll`, `AcpHal.dll`, `chad.dll`, `xmem.dll`, `XCRDAPI.dll`, `d3d12_xs.dll`, `GameInput.dll`, ...). The launcher checks, copies and refreshes them before every launch. A `vodka.ini` here (or in the installation folder) is read by the title's runtime, and a `shader-replace` folder beside the executable is found automatically.
+
+### `vodka.ini`
+
+The runtime reads `vodka.ini` next to the title or next to `shader_compiler.exe` (an explicit `VODKA_INI` names another one). Explicit `LARP_*` environment variables always win over it, then the per-title `settings.ini`, then built-in defaults.
+
+```ini
+[paths]
+cache_dir = D:\games\vodka-win64\cache_vodka
+data_dir = D:\games\vodka-win64\cache_vodka
+shader_replace_dir = D:\games\vodka-win64\shader-replace
+log_file = C:\path\to\runtime.log
+
+[runtime]
+console = series-s
+card_budget_mb = 8192
+
+[env]
+LARP_VFS = 1
+```
+
+### Caches: one VODKAPAK per owner
+
+Every persistent cache is a `VODKAPAK` container written through the VFS: append-only payloads, a 64-byte alignment, LZ4-compressed entries with a CRC-32 of the uncompressed payload in the table of contents, one writer thread per file, and a mapped read-only reader.
+
+| File | Owner |
+| --- | --- |
+| `cache_vodka/shaders/shaders.pak` | translated shaders (keyed by shader, translator and settings) |
+| `cache_vodka/pipelines/cache.pak` | the title's created pipelines/shaders lists, warm manifest and hints |
+| `cache_vodka/pipelines/blobs/cache.pak` | compiled host pipeline blobs |
+| `cache_vodka/dstorage/cache.pak` | decoded DirectStorage results |
+
+The loose fanout/entry files of the earlier layout stay readable: the first open imports them into the `.pak` in the background and never modifies, renames or removes them. A second instance that does not own the writer lock keeps using the loose files instead of failing. `cache_vodka/<TitleId>/` holds `settings.ini`, saves (per active XUID), storage and temp.
+
+### Launch flow
+
+1. **Play** in the launcher: the Xbox-shaped environment is set, the runtime DLLs are synced into the title folder, and the title executable is started. When the game's `appxmanifest.xml` is registered on the PC, the title is started **through that package identity** (as a packaged desktop app); Xbox services refuse a process without one. Without a registered package it starts directly.
+2. **`vodka_core.dll`** bootstraps inside the title: it identifies the build, opens the caches, mounts the title folder, patches the title's and the companion DLLs' imports to the HLE, and installs the execution hooks.
+3. **The HLE** (`larp-hle`) answers the console APIs the title calls - files, memory, the GPU (`d3d12_xs`), input, audio, storage, the Xbox runtime surface - and the GPU layer translates and caches shaders and pipelines as they are made.
+4. Closing the title's window suspends it like the console does (the save routines run) and ends the process.
+
+### Xbox identity
+
+The runtime serves one local offline user to the title through the XUser interface (`QueryApiImpl`): gamertag `Player`, the XUID of the active profile (a deterministic hash of the gamertag; the default profile keeps the legacy `0x0009000000000001` so old saves stay valid), never a guest, every privilege granted. Token requests answer with the documented offline failure - tokens come from the service.
+
+The account picker and sign-in window are Microsoft's TCUI, provided by Gaming Services outside the runtime: a title started without package identity fails there with `0x80004005`. Signing into the Xbox app on Windows is what makes that window usable. OAuth tokens, when the launcher uses the Microsoft account mode, are stored only in the Windows Credential Manager - never in environment variables, logs or the launcher's web frontend.
+
 ## Performance
 
 Measured on an **RTX 3070 8 GB** + **Ryzen 5 7600 (6C/12T)**, Xbox Series S preset, **1920×1080**, **DLSS Quality (Preset K)**, **Hardware Ray Tracing ON**, **Native / Frame Generation OFF**, 8 subrender workers, warm caches:
