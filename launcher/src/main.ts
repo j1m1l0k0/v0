@@ -533,7 +533,48 @@ async function main(): Promise<void> {
   // Keep the Play checklist visible while recommendations load in the background.
   void refreshSetup()
 
-  void detectHardware().catch(error => setNotice(error, true))
+  // The profile is applied after detection settles, and detectHardware stays
+  // self-contained (the launcher tests evaluate it alone).
+  void detectHardware()
+    .then(applyHardwareProfile)
+    .catch(error => setNotice(error, true))
+}
+
+/**
+ * Applies the conservative hardware profile once, and only where the player
+ * never chose: a launch option still at its default, a title setting absent
+ * from settings.ini. Later hardware changes never rewrite choices.
+ */
+async function applyHardwareProfile(): Promise<void> {
+  const profile = state.hardware?.recommended
+  if (!profile || state.config.autoProfile || !state.boot || !state.config.paths.dataDir) return
+  // Read the ini first: an absent key is the only proof the player never set it.
+  await refreshSettings()
+  state.config.autoProfile = true
+  const launch = state.config.launch as unknown as Record<string, unknown>
+  const defaults = state.boot.defaultLaunch as unknown as Record<string, unknown>
+  for (const [key, value] of [
+    ['console', profile.console],
+    ['dynamicScale', profile.dynamicScale],
+  ] as const) {
+    if (launch[key] === defaults[key]) launch[key] = value
+  }
+  const title: Record<string, string> = {
+    upscaler: profile.upscaler,
+    upscaler_mode: profile.upscalerMode,
+    texture_detail: profile.textureDetail,
+    draw_scale: profile.drawScale,
+    crowd_density: profile.crowdDensity,
+    traffic_density: profile.trafficDensity,
+  }
+  for (const [key, value] of Object.entries(title)) {
+    if (!Object.hasOwn(state.values, key)) saveTitleSetting(key, value, undefined, 50)
+  }
+  await saveConfig()
+  console.info('hardware profile applied', profile)
+  if (state.tab === 'Play') updateQuickGraphics()
+  else if (state.tab === 'Settings') drawSettingsTabContent()
+  updateChrome()
 }
 
 async function detectHardware(): Promise<void> {

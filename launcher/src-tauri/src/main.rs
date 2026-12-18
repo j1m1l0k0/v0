@@ -11,6 +11,7 @@ mod mods;
 mod pcsetup;
 mod platform;
 mod process;
+mod profile;
 mod quick_play;
 mod runtime_files;
 mod runtimes;
@@ -133,8 +134,8 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
 }
 
 #[tauri::command]
-async fn hardware_info() -> Reply<hardware::Hardware> {
-    async_runtime::spawn_blocking(hardware::detect).await.map_err(|e|e.to_string())
+async fn hardware_info() -> Reply<hardware::HardwareInfo> {
+    async_runtime::spawn_blocking(hardware::info).await.map_err(|e|e.to_string())
 }
 
 #[tauri::command]

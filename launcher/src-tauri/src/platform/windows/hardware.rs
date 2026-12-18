@@ -11,7 +11,9 @@ pub fn detect() -> Hardware {
                 DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
                 IDXGIFactory6,
             },
-            System::SystemInformation::OSVERSIONINFOW,
+            System::{
+                SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX, OSVERSIONINFOW},
+            },
         },
         core::Interface,
     };
@@ -67,6 +69,17 @@ pub fn detect() -> Hardware {
         let version = unsafe { device.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()? as u64;
         (version != 0).then(|| driver_version(desc.VendorId, version))
     });
+    // Physical memory, for the conservative profile's CPU/RAM tiers.
+    let ram_bytes = {
+        let mut memory = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the structure is sized and writable.
+        unsafe { GlobalMemoryStatusEx(&mut memory) }
+            .is_ok()
+            .then_some(memory.ullTotalPhys as usize)
+    };
     let adapter = adapter.map(|(_, desc)| desc);
     Hardware {
         driver,
@@ -77,6 +90,7 @@ pub fn detect() -> Hardware {
         }),
         vendor_id: adapter.as_ref().map(|desc| desc.VendorId),
         vram_bytes: adapter.map(|desc| desc.DedicatedVideoMemory),
+        ram_bytes,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os,
     }

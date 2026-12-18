@@ -409,6 +409,11 @@ pub struct Config {
     pub language: String,
     #[serde(rename = "rememberWindowState")]
     pub remember_window_state: bool,
+    /// The conservative hardware profile was applied once
+    /// ([`crate::profile`]); it is never applied again over the player's own
+    /// choices, even if the hardware changes.
+    #[serde(rename = "autoProfile")]
+    pub auto_profile: bool,
 }
 
 impl Default for Config {
@@ -422,6 +427,7 @@ impl Default for Config {
             theme: Theme::default(),
             language: default_language(),
             remember_window_state: true,
+            auto_profile: false,
         }
     }
 }

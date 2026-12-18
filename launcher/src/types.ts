@@ -143,6 +143,7 @@ export interface Config {
   linux?: LinuxOptions
   xbox?: XboxConfig
   rememberWindowState: boolean
+  autoProfile: boolean
   paths: Paths
   launch: LaunchOptions
   theme: Theme
@@ -193,12 +194,29 @@ export interface UpdateProgress {
   total: number | null
 }
 
+export interface HardwareProfile {
+  console: string
+  upscaler: string
+  upscalerMode: string
+  textureDetail: string
+  drawScale: string
+  crowdDensity: string
+  trafficDensity: string
+  dynamicScale: boolean
+  vramGib: number
+  ramGib: number
+  logicalCores: number
+  vendor: string
+}
+
 export interface Hardware {
   gpu: string | null
   vendorId: number | null
   vramBytes: number | null
+  ramBytes: number | null
   logicalCores: number
   os: string
+  recommended: HardwareProfile
 }
 
 export interface ProcessStatus {
