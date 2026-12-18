@@ -92,6 +92,12 @@ pub fn configure_fps(fps: Option<u32>) {
     clock().configured_fps = fps;
 }
 
+/// The frame cap in force for this run ([`configure_fps`]), for the dynamic
+/// performance controller's target.
+pub fn configured_fps() -> Option<u32> {
+    clock().configured_fps
+}
+
 /// Apply a live F10 cap immediately, including the title's commit window.
 pub fn apply_live_fps(fps: Option<u32>) {
     clock().apply(fps, None, current());

@@ -58,6 +58,7 @@ pub mod thermal;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+pub mod dynperf;
 pub mod framewarp;
 pub mod rr;
 pub(crate) mod mip_bias;

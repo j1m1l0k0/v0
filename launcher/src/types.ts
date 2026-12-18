@@ -59,6 +59,7 @@ export interface LaunchOptions {
   disableNativeMods: boolean
   allowTearing: boolean
   vsync: boolean
+  dynamicScale: boolean
   asyncCompute: boolean
   vfsCache: boolean
   weatherFix: boolean

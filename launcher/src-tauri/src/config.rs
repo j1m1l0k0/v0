@@ -237,6 +237,9 @@ pub struct LaunchOptions {
     pub disable_native_mods: bool,
     pub allow_tearing: bool,
     pub vsync: bool,
+    /// Move the upscaler render scale to keep the frame rate
+    /// (`LARP_DYN_PERF=1`, [`crate::dynperf`] in the runtime).
+    pub dynamic_scale: bool,
     pub async_compute: bool,
     /// Keep the shader cache in the VFS pack. Off writes the legacy entry files
     /// (`LARP_VFS=0`); the runtime's default is the pack.
@@ -282,6 +285,7 @@ impl Default for LaunchOptions {
             disable_native_mods: false,
             allow_tearing: true,
             vsync: false,
+            dynamic_scale: false,
             async_compute: true,
             vfs_cache: true,
             weather_fix: false,

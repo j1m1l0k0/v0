@@ -215,6 +215,12 @@ pub fn ask_scale(scale: f64) {
     ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
 }
 
+/// The render scale asked for now: the player's choice, or the dynamic
+/// performance controller's last step ([`crate::dynperf`]).
+pub fn asked_scale() -> f32 {
+    f32::from_bits(ASKED_SCALE.load(Relaxed))
+}
+
 /// The title's frame reset is hooked ([`resetting`] is called from it) and
 /// its request is the byte at `request`.
 pub fn reset_hooked(request: usize) {

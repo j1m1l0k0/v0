@@ -96,6 +96,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MODS_DIR",
     "LARP_NO_TEARING",
     "LARP_VSYNC",
+    "LARP_DYN_PERF",
     "LARP_ASYNC_COMPUTE",
     "LARP_VFS",
     "LARP_WEATHER_FIX",
@@ -468,6 +469,9 @@ pub(super) fn build(
     }
     if launch.vsync {
         child.env("LARP_VSYNC", "1");
+    }
+    if launch.dynamic_scale {
+        child.env("LARP_DYN_PERF", "1");
     }
     if !launch.async_compute {
         child.env("LARP_ASYNC_COMPUTE", "0");
