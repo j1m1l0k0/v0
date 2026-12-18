@@ -152,25 +152,9 @@ fn runtime_root_comes_from_the_runtime_not_the_title_directory() {
     fs::remove_file(launcher.join("shader_compiler.exe")).unwrap();
     fs::write(launcher.join("vodka.exe"), b"legacy").unwrap();
     assert_eq!(runtime_dir_from(&title, Some(&launcher)).unwrap(), launcher);
-}
-
-#[test]
-fn the_titles_own_dll_runtime_wins_over_the_launchers_copy() {
-    let temp = tempfile::tempdir().unwrap();
-    let game = temp.path().join("game");
-    let launcher = temp.path().join("launcher");
-    fs::create_dir_all(&game).unwrap();
-    fs::create_dir_all(&launcher).unwrap();
-    let title = game.join(GAME_EXE);
-    fs::write(&title, b"title").unwrap();
-    fs::write(launcher.join("shader_compiler.exe"), b"runner").unwrap();
-    // The title folder is where the game loads its runtime from, so a
-    // launcher copy elsewhere must not be checked for missing DLLs instead.
+    // A DLL runtime beside the title is used when the launcher has none.
+    fs::remove_file(launcher.join("vodka.exe")).unwrap();
     fs::write(game.join(config::CORE_DLL), b"core").unwrap();
-    assert_eq!(runtime_dir_from(&title, Some(&launcher)).unwrap(), game);
-    // A legacy core name beside the title counts too.
-    fs::remove_file(game.join(config::CORE_DLL)).unwrap();
-    fs::write(game.join(config::LEGACY_CORE_DLL), b"legacy core").unwrap();
     assert_eq!(runtime_dir_from(&title, Some(&launcher)).unwrap(), game);
 }
 

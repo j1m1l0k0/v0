@@ -91,7 +91,7 @@ fn candidate_install_roots(exe_dir: &Path, core_dir: &Path) -> Vec<PathBuf> {
         push(core_dir.to_path_buf());
     }
     if let Some(parent) = exe_dir.parent() {
-        for sibling in ["julia-ng-win64", "vodka-win64"] {
+        for sibling in ["julia-ng", "julia-ng-win64", "vodka-win64"] {
             let candidate = parent.join(sibling);
             if candidate.is_dir() {
                 push(candidate);
@@ -110,8 +110,8 @@ fn candidate_install_roots(exe_dir: &Path, core_dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Locates `julia.ini` deterministically without reading the current working directory.
-/// The legacy `vodka.ini` name and sibling installation folders (`julia-ng-win64`,
-/// `vodka-win64`) are also searched so `game_scarlett_master.exe` loads independently.
+/// The legacy `vodka.ini` name and sibling installation folders (`julia-ng`,
+/// `julia-ng-win64`, `vodka-win64`) are also searched so `game_scarlett_master.exe` loads independently.
 pub fn find_julia_ini(exe_dir: &Path, core_dir: &Path, explicit_env: Option<&Path>) -> Option<PathBuf> {
     if let Some(explicit) = explicit_env
         && explicit.is_file()

@@ -122,14 +122,12 @@ pub(crate) fn runtime_root_from(core: &Path, launcher_dir: Option<&Path>) -> Res
     if !is_title_exe(core) {
         return Ok(core_parent.to_owned());
     }
-    // When `core` is `game_scarlett_master.exe`, the runtime belongs beside
-    // the title: if `julia_core.dll` is already there, that folder is the
-    // runtime root, even when the launcher folder also holds a copy. Only
-    // fall back to the launcher folder (the distribution source) when the
-    // title folder has no DLL runtime yet.
-    if has_core_dll(core_parent) {
-        return Ok(core_parent.to_owned());
-    }
+    // When `core` is `game_scarlett_master.exe`, prefer the launcher folder if
+    // it holds the runtime installation (DLLs or shader_compiler.exe), otherwise
+    // the title's own folder when `julia_core.dll` (or `shader_compiler.exe`) is
+    // beside the title. The folder chosen here also anchors `mods`,
+    // `shader-replace` and the other install folders, so it stays the
+    // installation folder whenever that has a runtime.
     if runtime_exe_in(core_parent).is_some() {
         return Ok(core_parent.to_owned());
     }
@@ -137,6 +135,9 @@ pub(crate) fn runtime_root_from(core: &Path, launcher_dir: Option<&Path>) -> Res
         && (has_core_dll(dir) || runtime_exe_in(dir).is_some())
     {
         return Ok(dir.to_owned());
+    }
+    if has_core_dll(core_parent) {
+        return Ok(core_parent.to_owned());
     }
     anyhow::bail!(
         "{CORE_DLL} was not found beside {GAME_EXE} or in the launcher folder. Extract the full julia-ng-win64.zip archive."

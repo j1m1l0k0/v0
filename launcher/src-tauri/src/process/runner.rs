@@ -300,16 +300,26 @@ impl Runner {
                 }
                 crate::pcsetup::repair_bundled_promoted_sidecars(config, root);
                 warn_foreign_shaders(config, root, output);
-                let missing = crate::runtime_files::missing(root);
-                if !missing.is_empty() {
-                    output.note(format!(
-                        "Warning: missing runtime DLLs in {} ({}). The title runs through julia_core.dll and its shim DLLs and cannot load without them. Extract the full julia-ng-win64.zip archive.",
-                        root.display(),
-                        missing.join(", ")
-                    ));
-                }
+                // Sync from the install folder first, then report only what the
+                // title's own folder still lacks: that is where the game loads
+                // its runtime DLLs from.
                 if let Some(note) = crate::runtime_files::update_for_launch(root, &config.paths.game_dir) {
                     output.note(note);
+                }
+                let title_dir = if config.paths.game_dir.as_os_str().is_empty() {
+                    config.paths.larp_exe.parent()
+                } else {
+                    Some(config.paths.game_dir.as_path())
+                };
+                if let Some(dir) = title_dir {
+                    let missing = crate::runtime_files::missing(dir);
+                    if !missing.is_empty() {
+                        output.note(format!(
+                            "Warning: missing runtime DLLs in {} ({}). The title runs through julia_core.dll and its shim DLLs and cannot load without them. Extract the full julia-ng-win64.zip archive.",
+                            dir.display(),
+                            missing.join(", ")
+                        ));
+                    }
                 }
                 if let Err(error) = write_standalone_julia_ini(&first, config, root) {
                     output.note(format!(

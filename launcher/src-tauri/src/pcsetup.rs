@@ -378,19 +378,37 @@ pub(crate) fn setup_runner(exe: &Path) -> Result<std::path::PathBuf> {
     Ok(exe.to_path_buf())
 }
 
-/// The split runtime's DLLs: beside `shader_compiler.exe` (the release archive
-/// puts them there) and, to start the title without JULIA-NG, beside the title's
-/// executable too (`docs/hack_dlls.md`).
+/// The split runtime's DLLs: the copies the title loads from its own folder
+/// when it starts without JULIA-NG (`docs/hack_dlls.md`), with the install
+/// folder as the source that can repair them.
 pub(crate) fn check_runtime(root: &Path, game_dir: &Path) -> Check {
     let title = "Runtime DLLs";
-    let missing = crate::runtime_files::missing(root);
+    // Check the folder the title actually loads from. The install folder only
+    // matters when no separate game folder is chosen.
+    let separate = !game_dir.as_os_str().is_empty() && game_dir.is_dir();
+    let checked = if separate { game_dir } else { root };
+    let missing = crate::runtime_files::missing(checked);
     if !missing.is_empty() {
+        if separate && crate::runtime_files::missing(root).is_empty() {
+            return Check::new(
+                "runtime",
+                title,
+                Status::Warn,
+                format!(
+                    "Starting the game without JULIA-NG needs these beside {}: {}.",
+                    crate::config::GAME_EXE,
+                    missing.join(", ")
+                ),
+            )
+            .fix("Copy next to the game", false, false);
+        }
         return Check::new(
             "runtime",
             title,
             Status::Warn,
             format!(
-                "Missing next to shader_compiler.exe: {}. Extract the full julia-ng-win64.zip archive (not just the executables).",
+                "Missing runtime DLLs in {}: {}. Extract the full julia-ng-win64.zip archive (not just the executables).",
+                checked.display(),
                 missing.join(", ")
             ),
         );
@@ -846,7 +864,13 @@ mod shared_tests {
         assert_eq!(check.fix, Some("Copy next to the game"));
         crate::runtime_files::deploy(root.path(), game.path()).unwrap();
         assert_eq!(check_runtime(root.path(), game.path()).status, Status::Ok);
-        // No game folder chosen: nothing to copy, the runtime is enough.
+        // No game folder chosen: the install folder is what is checked.
         assert_eq!(check_runtime(root.path(), Path::new("")).status, Status::Ok);
+        // The title's folder is the one that matters: an install folder
+        // without copies does not warn while the game folder is complete.
+        for dll in crate::runtime_files::DLLS {
+            fs::remove_file(root.path().join(dll)).unwrap();
+        }
+        assert_eq!(check_runtime(root.path(), game.path()).status, Status::Ok);
     }
 }
