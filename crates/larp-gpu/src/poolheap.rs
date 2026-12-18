@@ -516,7 +516,7 @@ impl AliasPolicy {
             // Explicitly empty disables just this rule, leaving the older safeguards intact.
             own: own.map_or_else(|| vec![DXGI_FORMAT_R11G11B10_FLOAT.0], formats),
             whole: whole.map_or_else(Vec::new, formats),
-            // VODKA already gives each member its own memory on roomy cards.
+            // JULIA-NG already gives each member its own memory on roomy cards.
             // Do not raise the global overlap threshold on tight budgets.
             min: min.and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0),
             automatic: own.is_none(),

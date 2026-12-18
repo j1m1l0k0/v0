@@ -152,21 +152,18 @@ fn check_dir(dir: &Path) -> Result<bool> {
 }
 
 fn runner(config: &Config) -> Result<PathBuf> {
-    let exe = crate::config::checked_runtime_exe(&config.paths.larp_exe)?;
-    let dir = exe
-        .parent()
-        .context("Choose the VODKA core in Settings → Folders first")?
-        .to_owned();
+    let core = &config.paths.larp_exe;
+    let dir = crate::config::runtime_root(core)?;
     ensure!(
         check_dir(&dir)?
-            && exe
+            && core
                 .file_name()
                 .and_then(|s| s.to_str())
                 .is_some_and(safe_name)
-            && metadata(&exe)?.is_some_and(|m| m.is_file()),
+            && metadata(core)?.is_some_and(|m| m.is_file()),
         "Select an existing runner executable"
     );
-    crate::config::validate_runner_target(&exe)?;
+    crate::config::validate_runner_target(core)?;
     Ok(dir)
 }
 

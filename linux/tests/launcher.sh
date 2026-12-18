@@ -4,7 +4,7 @@ set -euo pipefail
 scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
-package="$scratch/Vodka & Games"
+package="$scratch/Julia & Games"
 game="$scratch/Title %1/game/game_scarlett_master.exe"
 mkdir -p "$package"/{linux,shader-replace} "$(dirname -- "$game")" "$scratch/bin" "$scratch/Proton"
 cp "$scripts"/{common,run,setup,build}.sh "$package/linux/"
@@ -49,7 +49,7 @@ STUB
 cp "$scratch/bin/umu-run" "$scratch/bin/wine"
 chmod +x "$scratch/bin/"*
 export HOME="$scratch/home" PATH="$scratch/bin:/usr/bin:/bin" RECORD="$scratch/args"
-export PROTONPATH="$scratch/Proton" VODKA_RUNNER=proton WINEPREFIX="$scratch/prefix"
+export PROTONPATH="$scratch/Proton" JULIA_RUNNER=proton WINEPREFIX="$scratch/prefix"
 export LARP_LINUX_DATA="$scratch/saves" LARP_LINUX_CACHE="$scratch/cache"
 export WINEDLLOVERRIDES='test=n' PRESSURE_VESSEL_FILESYSTEMS_RW='/existing'
 unset CARGO_TARGET_DIR WINE LARP_GAME_EXE LARP_LOG_FILE
@@ -65,8 +65,8 @@ reject() {
     grep -Fq -- "$expected" "$scratch/error" || { cat "$scratch/error" >&2; exit 1; }
 }
 
-reject 'selected runtime changed' env VODKA_EXPECTED_CORE="$scratch/other.exe" bash "$setup" --install-compiler
-reject 'Missing Microsoft shader compiler' env VODKA_EXPECTED_CORE="$package/shader_compiler.exe" bash "$setup" --check
+reject 'selected runtime changed' env JULIA_EXPECTED_CORE="$scratch/other.exe" bash "$setup" --install-compiler
+reject 'Missing Microsoft shader compiler' env JULIA_EXPECTED_CORE="$package/shader_compiler.exe" bash "$setup" --check
 [[ ! -e $RECORD.curl ]]
 compiler=$package/d3dcompiler_47.dll
 printf private > "$package/D3DCompiler_47.dll"
@@ -84,7 +84,7 @@ reject 'Compiler checksum mismatch' env DLL=bad bash "$setup" --install-compiler
 bash "$setup" --install-compiler
 bash "$setup" --install-compiler
 [[ $(cat "$compiler") == compiler && $(wc -l < "$RECORD.curl") == 3 ]]
-if compgen -G "$package/.vodka-compiler.*" >/dev/null; then exit 1; fi
+if compgen -G "$package/.julia-compiler.*" >/dev/null; then exit 1; fi
 
 bash "$setup" --check
 steam=$HOME/.local/share/Steam
@@ -201,7 +201,7 @@ grep -Fxq "LARP_LOG_FILE=$(< "$RECORD.log-path")" "$scratch/preview"
 ln -s "$scratch/other" "$LARP_LINUX_CACHE/last-run.log"
 bash "$run" --config 2> "$scratch/notice"
 grep -Fxq '' "$RECORD.log-path"
-grep -Fq 'Skipping non-regular VODKA log' "$scratch/notice"
+grep -Fq 'Skipping non-regular JULIA-NG log' "$scratch/notice"
 unlink "$LARP_LINUX_CACHE/last-run.log"
 printf keep > "$LARP_LINUX_CACHE/last-run.log"
 LARP_LOG_FILE='' bash "$run" --config 2> "$scratch/notice"
@@ -246,9 +246,9 @@ mapfile -d '' -t paths < <(bash "$setup" --print-layout)
 [[ ${paths[0]} == "$package/shader_compiler.exe" && ${paths[1]} == "$package/shader-replace" ]]
 env -u LARP_LINUX_DATA -u LARP_LINUX_CACHE -u WINEPREFIX XDG_DATA_HOME=bad XDG_CACHE_HOME=bad \
     bash "$setup" --check > "$scratch/xdg"
-grep -Fxq "Saves: $HOME/.local/share/vodka/data" "$scratch/xdg"
-grep -Fxq "Cache: $HOME/.cache/vodka" "$scratch/xdg"
-[[ ! -e $HOME/.cache/vodka && ! -e $HOME/.local/share/vodka ]]
+grep -Fxq "Saves: $HOME/.local/share/julia/data" "$scratch/xdg"
+grep -Fxq "Cache: $HOME/.cache/julia" "$scratch/xdg"
+[[ ! -e $HOME/.cache/julia && ! -e $HOME/.local/share/julia ]]
 for mode in prepare-shaders translate; do
     LARP_GAME_DIR=/wrong bash "$run" "--$mode" "$scratch/Title %1" -- --pipelines
     mapfile -d '' -t args < "$RECORD"
@@ -276,7 +276,7 @@ bash "$run" --config
 mapfile -d '' -t args < "$RECORD"
 [[ ${#args[@]} == 2 && ${args[0]} == "Z:${bin//\//\\}\\shader_compiler.exe" && ${args[1]} == config ]]
 
-export VODKA_RUNNER=wine
+export JULIA_RUNNER=wine
 reject 'initialized 64-bit' bash "$setup"
 mkdir -p "$WINEPREFIX"/{drive_c,dosdevices}
 ln -s / "$WINEPREFIX/dosdevices/z:"

@@ -7,7 +7,7 @@ use larp_pipeline::VfsShaderCache;
 #[test]
 fn locked_shader_pack_never_creates_loose_shard_directories() {
     let dir = std::env::temp_dir().join(format!(
-        "vodka-shader-cache-busy-{}",
+        "julia-shader-cache-busy-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);

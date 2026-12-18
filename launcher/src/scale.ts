@@ -2,7 +2,7 @@ import { renderChoices } from './ui'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 
-const UI_SCALE_KEY = 'vodka.uiScale'
+const UI_SCALE_KEY = 'julia.uiScale'
 
 const UI_SCALE_CHOICES: [string, string][] = [
   ['auto', 'Auto'],

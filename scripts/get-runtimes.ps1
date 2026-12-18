@@ -76,7 +76,7 @@ $runtimes = @{
         Label = 'NVIDIA Reflex 2 Frame Warp 310.7'
         Folder = 'dlss'
         Signer = 'NVIDIA Corporation'
-        Base = 'https://github.com/skuza-oss/vodka-runtimes/releases/download/latewarp-310.7'
+        Base = 'https://github.com/j1m1l0k0/v0-runtimes/releases/download/latewarp-310.7'
         Files = @(
             (New-RuntimeFile 'nvngx_latewarp.dll' '4cd075c1602458f731480db39c8c84965fb15c36e77c5ecc3304a6c199a893d2')
         )

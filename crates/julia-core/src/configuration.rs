@@ -1,9 +1,9 @@
-//! Deterministic standalone configuration discovery (`vodka.ini`, `settings.ini`,
+//! Deterministic standalone configuration discovery (`julia.ini`, `settings.ini`,
 //! and `LARP_*` environment variables) without relying on the process CWD.
 //!
 //! Precedence (highest to lowest):
-//! 1. Explicit `LARP_*` / `VODKA_*` process environment variables.
-//! 2. `vodka.ini` discovered via `VODKA_INI` -> `<exe_dir>\vodka.ini` -> `<core_dll_dir>\vodka.ini`.
+//! 1. Explicit `LARP_*` / `JULIA_*` process environment variables.
+//! 2. `julia.ini` discovered via `JULIA_INI` -> `<exe_dir>\julia.ini` -> `<core_dll_dir>\julia.ini`.
 //! 3. Per-title `<data_dir>\<TitleId:08X>\settings.ini` (loaded by `larp_hle::settings::load`).
 //! 4. Built-in portable or `%LOCALAPPDATA%\larp\{cache,data}` defaults.
 
@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 
 use larp_hle::console::Console;
 
-/// Parsed contents of `vodka.ini` anchored to the directory containing the file.
+/// Parsed contents of `julia.ini` anchored to the directory containing the file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct VodkaIni {
+pub struct JuliaIni {
     pub source_path: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
@@ -76,41 +76,67 @@ pub(crate) fn module_file_path(hmodule: usize) -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_wide(&buf[..len])))
 }
 
-/// Locates `vodka.ini` deterministically without reading the current working directory.
-pub fn find_vodka_ini(exe_dir: &Path, core_dir: &Path, explicit_env: Option<&Path>) -> Option<PathBuf> {
+/// Candidate installation roots for standalone title execution: the title
+/// folder, `julia_core.dll`'s folder, and sibling `julia-ng-win64` /
+/// `vodka-win64` folders beside the game folder.
+fn candidate_install_roots(exe_dir: &Path, core_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::with_capacity(6);
+    let mut push = |dir: PathBuf| {
+        if !roots.contains(&dir) {
+            roots.push(dir);
+        }
+    };
+    push(exe_dir.to_path_buf());
+    if core_dir != exe_dir {
+        push(core_dir.to_path_buf());
+    }
+    if let Some(parent) = exe_dir.parent() {
+        for sibling in ["julia-ng-win64", "vodka-win64"] {
+            let candidate = parent.join(sibling);
+            if candidate.is_dir() {
+                push(candidate);
+            }
+        }
+        if let Some(grand) = parent.parent() {
+            push(grand.to_path_buf());
+        }
+    }
+    if core_dir != exe_dir
+        && let Some(grand) = core_dir.parent().and_then(Path::parent)
+    {
+        push(grand.to_path_buf());
+    }
+    roots
+}
+
+/// Locates `julia.ini` deterministically without reading the current working directory.
+/// The legacy `vodka.ini` name and sibling installation folders (`julia-ng-win64`,
+/// `vodka-win64`) are also searched so `game_scarlett_master.exe` loads independently.
+pub fn find_julia_ini(exe_dir: &Path, core_dir: &Path, explicit_env: Option<&Path>) -> Option<PathBuf> {
     if let Some(explicit) = explicit_env
         && explicit.is_file()
     {
         return Some(explicit.to_path_buf());
     }
-    let beside_exe = exe_dir.join("vodka.ini");
-    if beside_exe.is_file() {
-        return Some(beside_exe);
-    }
-    if core_dir != exe_dir {
-        let beside_core = core_dir.join("vodka.ini");
-        if beside_core.is_file() {
-            return Some(beside_core);
+    let roots = candidate_install_roots(exe_dir, core_dir);
+    for name in ["julia.ini", "vodka.ini"] {
+        for root in &roots {
+            let candidate = root.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None
 }
 
-/// Resolves `shader-replace` across `<exe_dir>` and `<core_dir>` hierarchies
-/// when neither `LARP_SHADER_REPLACE` nor `vodka.ini` specified one.
+/// Resolves `shader-replace` across `<exe_dir>`, `<core_dir>`, and sibling
+/// installation folders when neither `LARP_SHADER_REPLACE` nor `julia.ini` specified one.
 pub fn discover_shader_replace_dir(exe_dir: &Path, core_dir: &Path) -> Option<PathBuf> {
-    let mut candidates = Vec::with_capacity(4);
-    candidates.push(exe_dir.join("shader-replace"));
-    if let Some(grand) = exe_dir.parent().and_then(Path::parent) {
-        candidates.push(grand.join("shader-replace"));
-    }
-    if core_dir != exe_dir {
-        candidates.push(core_dir.join("shader-replace"));
-        if let Some(grand) = core_dir.parent().and_then(Path::parent) {
-            candidates.push(grand.join("shader-replace"));
-        }
-    }
-    candidates.into_iter().find(|p| p.is_dir())
+    candidate_install_roots(exe_dir, core_dir)
+        .into_iter()
+        .map(|root| root.join("shader-replace"))
+        .find(|p| p.is_dir())
 }
 
 /// The console model named by an ini or environment value.
@@ -122,11 +148,11 @@ fn console_value(value: &str) -> Option<Console> {
     }
 }
 
-/// Parses `vodka.ini` text, anchoring relative path values to `ini_dir` rather than CWD.
-pub fn parse_vodka_ini(text: &str, ini_dir: &Path, source_path: Option<PathBuf>) -> VodkaIni {
-    let mut out = VodkaIni {
+/// Parses `julia.ini` text, anchoring relative path values to `ini_dir` rather than CWD.
+pub fn parse_julia_ini(text: &str, ini_dir: &Path, source_path: Option<PathBuf>) -> JuliaIni {
+    let mut out = JuliaIni {
         source_path,
-        ..VodkaIni::default()
+        ..JuliaIni::default()
     };
     let mut section = String::new();
 
@@ -148,7 +174,7 @@ pub fn parse_vodka_ini(text: &str, ini_dir: &Path, source_path: Option<PathBuf>)
             continue;
         }
 
-        if section == "env" || key.starts_with("LARP_") || key.starts_with("VODKA_") {
+        if section == "env" || key.starts_with("LARP_") || key.starts_with("JULIA_") {
             out.env_defaults.insert(key.to_owned(), val.to_owned());
             continue;
         }
@@ -295,10 +321,10 @@ pub fn parse_vodka_ini(text: &str, ini_dir: &Path, source_path: Option<PathBuf>)
 }
 
 /// Overlays explicit runtime values on `ini`. The process environment wins
-/// over `vodka.ini`, as the module precedence documents. An absent or
+/// over `julia.ini`, as the module precedence documents. An absent or
 /// unparsable value leaves the ini's choice in place.
 pub fn merge_runtime_overrides(
-    ini: &mut VodkaIni,
+    ini: &mut JuliaIni,
     console: Option<&str>,
     card_budget_mb: Option<&str>,
     stream_budget_mb: Option<&str>,
@@ -315,7 +341,7 @@ pub fn merge_runtime_overrides(
 }
 
 /// Applies [`merge_runtime_overrides`] from this process's `LARP_*` environment.
-pub fn apply_runtime_env(ini: &mut VodkaIni) {
+pub fn apply_runtime_env(ini: &mut JuliaIni) {
     let var = |key| std::env::var(key).ok();
     merge_runtime_overrides(
         ini,
@@ -325,13 +351,13 @@ pub fn apply_runtime_env(ini: &mut VodkaIni) {
     );
 }
 
-/// Applies `vodka.ini` derived environment defaults without overwriting any
+/// Applies `julia.ini` derived environment defaults without overwriting any
 /// existing process environment variables (`LARP_*` env vars always win).
 ///
 /// # Safety
 /// Must be called once during early single-threaded runtime bootstrap before
 /// worker threads are spawned.
-pub unsafe fn apply_unset_env_defaults(ini: &VodkaIni, exe_dir: &Path, core_dir: &Path) {
+pub unsafe fn apply_unset_env_defaults(ini: &JuliaIni, exe_dir: &Path, core_dir: &Path) {
     for (key, value) in &ini.env_defaults {
         if std::env::var_os(key).is_none() {
             // SAFETY: called once during single-threaded lazy bootstrap prior to spawning workers.
@@ -343,6 +369,46 @@ pub unsafe fn apply_unset_env_defaults(ini: &VodkaIni, exe_dir: &Path, core_dir:
     {
         // SAFETY: called once during single-threaded lazy bootstrap prior to spawning workers.
         unsafe { std::env::set_var("LARP_SHADER_REPLACE", dir) };
+    }
+    let mut roots = candidate_install_roots(exe_dir, core_dir);
+    if let Some(ini_parent) = ini.source_path.as_deref().and_then(Path::parent) {
+        let ini_parent = ini_parent.to_path_buf();
+        if !roots.contains(&ini_parent) {
+            roots.insert(0, ini_parent);
+        }
+    }
+    let set_found_dir = |var: &str, subdir: &str, marker: Option<&str>| {
+        if std::env::var_os(var).is_some() {
+            return;
+        }
+        for root in &roots {
+            let candidate = root.join(subdir);
+            let ok = match marker {
+                Some(file) => candidate.join(file).is_file(),
+                None => candidate.is_dir(),
+            };
+            if ok {
+                // SAFETY: single-threaded early bootstrap.
+                unsafe { std::env::set_var(var, candidate) };
+                return;
+            }
+        }
+    };
+    set_found_dir("LARP_DLSS_PATH", "dlss", Some("nvngx_dlss.dll"));
+    set_found_dir("LARP_DLSS_INT8_DIR", "dlss-int8", Some("dlssg_sm86.dll"));
+    set_found_dir("LARP_FSR_PATH", "fsr", Some("amd_fidelityfx_upscaler_dx12.dll"));
+    set_found_dir("LARP_XESS_PATH", "xess", Some("libxess.dll"));
+    set_found_dir("LARP_STREAMLINE_DIR", "streamline", Some("sl.interposer.dll"));
+    set_found_dir("LARP_MODS_DIR", "mods", None);
+    if std::env::var_os("LARP_SDL_PATH").is_none() {
+        for root in &roots {
+            let sdl = root.join("SDL3.dll");
+            if sdl.is_file() {
+                // SAFETY: single-threaded early bootstrap.
+                unsafe { std::env::set_var("LARP_SDL_PATH", sdl) };
+                break;
+            }
+        }
     }
 }
 
@@ -436,15 +502,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_vodka_ini_and_anchors_relative_paths_to_ini_dir_not_cwd() {
+    fn finds_julia_ini_first_and_still_accepts_the_legacy_vodka_name() {
+        let temp = std::env::temp_dir().join(format!("julia-ini-{}", std::process::id()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let exe_dir = temp.join("game");
+        let core_dir = temp.join("core");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&core_dir).unwrap();
+        assert_eq!(find_julia_ini(&exe_dir, &core_dir, Some(&temp.join("explicit.ini"))), None);
+
+        let legacy = exe_dir.join("vodka.ini");
+        std::fs::write(&legacy, "[paths]").unwrap();
+        assert_eq!(find_julia_ini(&exe_dir, &core_dir, None), Some(legacy));
+
+        let current = exe_dir.join("julia.ini");
+        std::fs::write(&current, "[paths]").unwrap();
+        assert_eq!(find_julia_ini(&exe_dir, &core_dir, None), Some(current));
+        std::fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[test]
+    fn parses_julia_ini_and_anchors_relative_paths_to_ini_dir_not_cwd() {
         let ini_dir = Path::new(r"E:\jogos\gta6");
         let sample = r#"
             # Standalone configuration
             [paths]
-            cache_dir = "vodka_cache"
-            data_dir = E:\vodka_data
+            cache_dir = "julia_cache"
+            data_dir = E:\julia_data
             shader_replace = .\shader-replace
-            log_file = logs\vodka.log ; inline comment
+            log_file = logs\julia.log ; inline comment
 
             [runtime]
             console = series_x
@@ -460,16 +546,16 @@ mod tests {
             LARP_PERF_OVERLAY = 1
         "#;
 
-        let parsed = parse_vodka_ini(sample, ini_dir, Some(ini_dir.join("vodka.ini")));
-        assert_eq!(parsed.cache_dir.as_deref(), Some(Path::new(r"E:\jogos\gta6\vodka_cache")));
-        assert_eq!(parsed.data_dir.as_deref(), Some(Path::new(r"E:\vodka_data")));
+        let parsed = parse_julia_ini(sample, ini_dir, Some(ini_dir.join("julia.ini")));
+        assert_eq!(parsed.cache_dir.as_deref(), Some(Path::new(r"E:\jogos\gta6\julia_cache")));
+        assert_eq!(parsed.data_dir.as_deref(), Some(Path::new(r"E:\julia_data")));
         assert_eq!(
             parsed.shader_replace_dir.as_deref(),
             Some(Path::new(r"E:\jogos\gta6\.\shader-replace"))
         );
         assert_eq!(
             parsed.log_file.as_deref(),
-            Some(Path::new(r"E:\jogos\gta6\logs\vodka.log"))
+            Some(Path::new(r"E:\jogos\gta6\logs\julia.log"))
         );
         assert_eq!(parsed.console, Some(Console::SeriesX));
         assert_eq!(parsed.card_budget_mb, Some(14_336));
@@ -501,7 +587,7 @@ mod tests {
     fn runtime_environment_overrides_the_console_and_budgets() {
         let sample =
             "[runtime]\nconsole = series_x\ncard_budget_mb = 1024\nstream_budget_mb = 2048\n";
-        let mut parsed = parse_vodka_ini(sample, Path::new("."), None);
+        let mut parsed = parse_julia_ini(sample, Path::new("."), None);
         merge_runtime_overrides(&mut parsed, Some("series-s"), Some("14336"), Some("4096"));
         assert_eq!(parsed.console, Some(Console::SeriesS));
         assert_eq!(parsed.card_budget_mb, Some(14_336));
@@ -527,7 +613,7 @@ mod tests {
             [paths]
             cache_dir = "D:\Games#1\GTA6\cache"
         "#;
-        let parsed = parse_vodka_ini(sample, ini_dir, None);
+        let parsed = parse_julia_ini(sample, ini_dir, None);
         assert_eq!(
             parsed.cache_dir.as_deref(),
             Some(Path::new(r"D:\Games#1\GTA6\cache"))
@@ -536,7 +622,7 @@ mod tests {
 
     #[test]
     fn dirs_are_anchored_to_the_game_folder_before_the_defaults() {
-        let exe = std::env::temp_dir().join(format!("vodka-core-dirs-{}", std::process::id()));
+        let exe = std::env::temp_dir().join(format!("julia-core-dirs-{}", std::process::id()));
         std::fs::create_dir_all(&exe).unwrap();
         let cache = anchored_dir(&exe, "cache", None, || Ok(PathBuf::from("default"))).unwrap();
         assert_eq!(cache, exe.join("cache"));

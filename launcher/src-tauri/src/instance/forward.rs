@@ -119,7 +119,7 @@ mod tests {
             io::{BufRead, BufReader, Write},
             process::{Command, Stdio},
         };
-        const IPC: &str = "VODKA_TEST_FORWARD";
+        const IPC: &str = "JULIA_TEST_FORWARD";
         if let Some(dir) = std::env::var_os(IPC) {
             assert_eq!(std::env::args().next().unwrap(), "launcher");
             let sender = Identity::current(&std::env::current_exe().unwrap()).unwrap();

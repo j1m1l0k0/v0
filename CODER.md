@@ -11,7 +11,7 @@
 >
 > **Nature.** This is a prompt, not a tutorial: it tells a coder who joins the
 > project what was built, why, what was proven, and what is forbidden. It is
-> specific to vodka-ng and to the owner's rules.
+> specific to julia-ng and to the owner's rules.
 
 ---
 
@@ -28,9 +28,9 @@ claim of success without execution evidence. Untested code is not complete.
 
 ## PROJECT
 
-vodka-ng (product name VODKA, by skuza) is a standalone Windows x64
+julia-ng (product name JULIA-NG, by j1m1l0k0) is a standalone Windows x64
 compatibility layer for an Xbox Series title, written in Rust. It runs the
-title from a copy the owner supplies, through `vodka_core.dll` and native shim
+title from a copy the owner supplies, through `julia_core.dll` and native shim
 DLLs, translating the console APIs (GPU, files, input, audio, storage, Xbox
 runtime surface) in the HLE crate `larp-hle`.
 
@@ -42,12 +42,12 @@ Workspace: `crates/` (runtime and HLE), `apps/larp` (`shader_compiler.exe`),
 ## THE JOURNEY: from "convert to DLL" to the working runtime
 
 Each phase lists what was done, the evidence, and the invariant it left
-behind. Commit hashes are from `D:\rs\vodka-ng` (main). Never redo a phase from
+behind. Commit hashes are from `D:\rs\julia-ng` (main). Never redo a phase from
 memory: read the current code first, because the layout changes often.
 
 ### Phase 0 - Baseline (before the split)
 
-- The runtime was a single executable (`vodka.exe`) that the launcher started
+- The runtime was a single executable (`julia.exe`) that the launcher started
   as the runner; the title ran as a child through the CLI.
 - Invariant kept since: the title is the product - the runtime must be
   invisible to it except through the APIs it answers.
@@ -56,10 +56,10 @@ memory: read the current code first, because the layout changes often.
 
 Brief: `docs/hack_dlls.md` (staff/principal engineer prompt for this phase).
 
-- `vodka-abi`: the cross-DLL ABI contract - `#[repr(C)]` types, sized
+- `julia-abi`: the cross-DLL ABI contract - `#[repr(C)]` types, sized
   integers, status codes, `extern "system"` signatures. No Rust-only types
   (references, trait objects, `String`, `Vec`) across the boundary.
-- `vodka-core.dll` (`crates/vodka-core`): the single owner of runtime state -
+- `julia-core.dll` (`crates/julia-core`): the single owner of runtime state -
   HLE, GPU, shader caches, RAM pressure, VFS, memory maps, D3D12 device and
   queues, workers.
 - Nine shim DLLs, one per console module the title imports:
@@ -71,7 +71,7 @@ Brief: `docs/hack_dlls.md` (staff/principal engineer prompt for this phase).
   I/O, no logging. The runtime initializes lazily and exactly once through a
   thread-safe bootstrap (`OnceLock`-style) on the first API call.
 - Standalone launch: the title can start without the CLI. Configuration is
-  discovered deterministically (`vodka.ini`, `settings.ini`, then defaults),
+  discovered deterministically (`julia.ini`, `settings.ini`, then defaults),
   never assuming the current directory is the game directory.
 
 Invariant: **one runtime state, many DLLs.** Shims never link their own copy
@@ -81,7 +81,7 @@ of `larp-hle` or own Rust statics.
 
 - Play in the launcher no longer runs the CLI: it starts the title executable
   directly. The console model and memory budgets travel as `LARP_*`
-  environment variables overlaid on `vodka.ini` in memory - the file is never
+  environment variables overlaid on `julia.ini` in memory - the file is never
   rewritten by a launch.
 - Runtime DLLs are synced into the title folder before the launch.
 
@@ -96,7 +96,7 @@ Invariant: **runtime start is 100% native** - Play = title executable.
   `shader_compiler.exe`.
 - `data` and `cache` are anchored at the game executable's folder, created on
   demand with a read-only fallback; `LARP_DATA_DIR`/`LARP_CACHE_DIR` and
-  `vodka.ini` keep precedence (commit `df21626`).
+  `julia.ini` keep precedence (commit `df21626`).
 
 ### Phase 4 - Storage: every cache is a VODKAPAK through the VFS
 
@@ -148,7 +148,7 @@ contents.
 
 ### Phase 6 - `shader_compiler.exe` (`a0eeae9`)
 
-- `vodka.exe` was renamed `shader_compiler.exe` across the runtime, launcher,
+- `julia.exe` was renamed `shader_compiler.exe` across the runtime, launcher,
   scripts, installer, Linux packaging and docs. Existing installations with
   the old name keep working; the legacy name is accepted only for migration.
 
@@ -245,7 +245,7 @@ contents.
 Useful commands:
 
 ```powershell
-cd D:\rs\vodka-ng
+cd D:\rs\julia-ng
 cargo check --workspace
 cargo test -p larp-pipeline -p larp-hle
 cd launcher\src-tauri; cargo test; cd ..\..

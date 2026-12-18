@@ -2,7 +2,7 @@
 # Shared by run.sh and setup.sh. Adapted from XiRIseven's #204 and LarpCity.
 # shellcheck shell=bash
 
-die() { printf 'VODKA: %s\n' "$*" >&2; exit 1; }
+die() { printf 'JULIA-NG: %s\n' "$*" >&2; exit 1; }
 
 linux_path() {
     local path
@@ -51,15 +51,15 @@ layout() {
     shaders=$(linux_path "$shaders")
     [[ -f $bin/shader_compiler.exe && -r $bin/shader_compiler.exe ]] ||
         die "Missing $bin/shader_compiler.exe. Extract the complete portable ZIP or build with bash linux/build.sh."
-    if [[ -n ${VODKA_EXPECTED_CORE:-} ]]; then
-        [[ $bin/shader_compiler.exe == "$VODKA_EXPECTED_CORE" && ! -L $bin/shader_compiler.exe ]] ||
+    if [[ -n ${JULIA_EXPECTED_CORE:-} ]]; then
+        [[ $bin/shader_compiler.exe == "$JULIA_EXPECTED_CORE" && ! -L $bin/shader_compiler.exe ]] ||
             die 'The selected runtime changed. Check the installation.'
     fi
     compiler=$bin/d3dcompiler_47.dll
     for candidate in "$bin"/[dD]3[dD][cC][oO][mM][pP][iI][lL][eE][rR]_47.[dD][lL][lL]; do
         [[ -e $candidate || -L $candidate ]] || continue
         [[ ! -e $compiler || $compiler -ef $candidate ]] ||
-            die "Multiple copies of d3dcompiler_47.dll in $bin. Use a clean VODKA folder."
+            die "Multiple copies of d3dcompiler_47.dll in $bin. Use a clean JULIA-NG folder."
         compiler=$candidate
     done
     compiler_sha=3e56c1a0867aa04cbca948b3664fcac5d51275865cd044a45a3fd6ce636ee914
@@ -72,7 +72,7 @@ matches_hash() {
     [[ ${digest%% *} == "$2" ]]
 }
 
-# HadesX23 (VODKA #1103) recommends GE-Proton 11-16 or newer. Compare
+# HadesX23 (JULIA-NG #1103) recommends GE-Proton 11-16 or newer. Compare
 # versions across all Steam installs before choosing a fallback.
 find_proton() {
     local steam candidate name major minor best_major=-1 best_minor=-1
@@ -111,7 +111,7 @@ find_proton() {
         linux_path "$experimental"
     elif [[ -n $best || -n $unversioned ]]; then
         candidate=${best:-$unversioned}
-        printf 'VODKA: Using %s. Prefer GE-Proton 11-16 or later, or Proton Experimental.\n' "${candidate##*/}" >&2
+        printf 'JULIA-NG: Using %s. Prefer GE-Proton 11-16 or later, or Proton Experimental.\n' "${candidate##*/}" >&2
         linux_path "$candidate"
     else
         die 'Install GE-Proton or Proton Experimental and set PROTONPATH to its directory.'
@@ -145,10 +145,10 @@ runner_paths() {
     [[ ${HOME:-} == /* ]] || die 'Set HOME to an absolute Linux path.'
     [[ ${XDG_DATA_HOME:-} == /* ]] || XDG_DATA_HOME=$HOME/.local/share
     [[ ${XDG_CACHE_HOME:-} == /* ]] || XDG_CACHE_HOME=$HOME/.cache
-    base=$XDG_DATA_HOME/vodka
+    base=$XDG_DATA_HOME/julia
     data=$(state_path "${LARP_LINUX_DATA:-${LARP_DATA_DIR:-$base/data}}")
-    cache=$(state_path "${LARP_LINUX_CACHE:-${LARP_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/vodka}}")
-    runner=${VODKA_RUNNER:-proton}
+    cache=$(state_path "${LARP_LINUX_CACHE:-${LARP_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/julia}}")
+    runner=${JULIA_RUNNER:-proton}
     WINEPREFIX=$(state_path "${WINEPREFIX:-$base/$runner}")
     export WINEPREFIX
     [[ $data/ != "$cache/"* && $cache/ != "$data/"* ]] ||
@@ -173,7 +173,7 @@ runner_paths() {
             check_wine_dll d3d12core
             check_wine_dll dxgi
             ;;
-        *) die 'VODKA_RUNNER must be proton or wine.' ;;
+        *) die 'JULIA_RUNNER must be proton or wine.' ;;
     esac
     command_path=$(realpath -s -- "$command_path")
 }
@@ -190,7 +190,7 @@ preflight() {
     done
     runner_paths
     if ! matches_hash "$compiler" "$compiler_sha"; then
-        [[ ! -e $compiler && ! -L $compiler ]] || die "Unexpected compiler at $compiler. Use a clean VODKA folder."
+        [[ ! -e $compiler && ! -L $compiler ]] || die "Unexpected compiler at $compiler. Use a clean JULIA-NG folder."
         matches_hash "$WINEPREFIX/drive_c/windows/system32/d3dcompiler_47.dll" "$compiler_sha" ||
             matches_hash "$WINEPREFIX/pfx/drive_c/windows/system32/d3dcompiler_47.dll" "$compiler_sha" ||
             die 'Missing Microsoft shader compiler. Run bash linux/setup.sh --install-compiler.'

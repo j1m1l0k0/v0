@@ -1,16 +1,16 @@
 # Frame Warp experiments
 
-VODKA uses NVIDIA NGX directly for Frame Warp. It looks for the optional `nvngx_latewarp.dll` at startup (available as a 1-click SHA-256-verified download in the launcher under **System -> Get Runtimes**, or via `scripts/get-runtimes.ps1 -Components DLSSLATEWARP`). The Streamline Latewarp bridge is unnecessary.
+JULIA-NG uses NVIDIA NGX directly for Frame Warp. It looks for the optional `nvngx_latewarp.dll` at startup (available as a 1-click SHA-256-verified download in the launcher under **System -> Get Runtimes**, or via `scripts/get-runtimes.ps1 -Components DLSSLATEWARP`). The Streamline Latewarp bridge is unnecessary.
 
 Frame Warp stays off by default. Turn it on with `frame_warp = on` in `settings.ini` or live in F10 under Picture. It needs an NVIDIA RTX card, `nvngx_latewarp.dll` in `dlss/` or `streamline/` (or beside `shader_compiler.exe`) and an active upscaler. It works alone and, experimentally, with DLSS Frame Generation. FSR and XeSS frame generation take no distortion field, so the warp pauses while either runs. `frame_warp_reach` (F10, 1.0 to 4.0 degrees, default 1.9) caps the turn per frame before the third-person, vehicle, frame-rate and zoom limits. Values above 1.9 leave NGX's clean single-pass gather kernel and can smear screen edges.
 
 ## Attribution
 
 - The online axis calibrator and trust gate are ported from `chasmlol/reflex2-framewarp-reshade`.
-- The camera controls, mirrored margins and field experiment adapt [tomk134's fw4 patch](https://github.com/tomk134/vodka-fw/tree/02792df2492a711c77b4903384f251dcb30741f6) for VODKA's presentation path.
-- The stick velocity predictor, the mouse slow-pan smoother, warp timing normalization, the slow-turn fade, the eased calibrator weight and the enabled-mode defaults are adapted from [tomk134/vodka-fw Build 21](https://github.com/tomk134/vodka-fw/blob/0ede3b2/patches/vodka-v0.7.3-framewarp.patch) (commit `0ede3b2`) by tomk134 (`tomgks#1371` on Fluxer). Both tomk134 sources are GPL-3.0-or-later, the same license as VODKA.
+- The camera controls, mirrored margins and field experiment adapt [tomk134's fw4 patch](https://github.com/tomk134/julia-fw/tree/02792df2492a711c77b4903384f251dcb30741f6) for JULIA-NG's presentation path.
+- The stick velocity predictor, the mouse slow-pan smoother, warp timing normalization, the slow-turn fade, the eased calibrator weight and the enabled-mode defaults are adapted from [tomk134/julia-fw Build 21](https://github.com/tomk134/julia-fw/blob/0ede3b2/patches/julia-v0.7.3-framewarp.patch) (commit `0ede3b2`) by tomk134 (`tomgks#1371` on Fluxer). Both tomk134 sources are GPL-3.0-or-later, the same license as JULIA-NG.
 
-VODKA keeps its own analytic rotation field, fence-leased mirrored margin, warp work lifetime and tag-failure policy instead of the Build 21 inline versions. It does not include Build 21's draw ahead, truekeys mouse hook or 6x DLSS-G. It also clears all predictor state after a camera cut, reset or missed present. Build 21 kept the stick rate across a missed present.
+JULIA-NG keeps its own analytic rotation field, fence-leased mirrored margin, warp work lifetime and tag-failure policy instead of the Build 21 inline versions. It does not include Build 21's draw ahead, truekeys mouse hook or 6x DLSS-G. It also clears all predictor state after a camera cut, reset or missed present. Build 21 kept the stick rate across a missed present.
 
 ## Defaults and overrides
 

@@ -21,7 +21,7 @@ pub(crate) fn check_desktop() -> Result<()> {
     };
     ensure!(
         display || default_wayland(),
-        "VODKA needs a graphical desktop session. Open vodka-launcher from your desktop or use bash linux/run.sh --help for command-line options."
+        "JULIA-NG needs a graphical desktop session. Open julia-launcher from your desktop or use bash linux/run.sh --help for command-line options."
     );
     Ok(())
 }

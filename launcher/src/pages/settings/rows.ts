@@ -100,7 +100,7 @@ function gameRows(): string {
     <div class="flat-rows">
       <div class="setting-row" data-row-key="version">
         <div class="setting-info">
-          <span class="setting-label">${tx('VODKA version')}</span>
+          <span class="setting-label">${tx('JULIA-NG version')}</span>
         </div>
         <div class="setting-control-cell">
           ${state.boot?.platform?.updateMode === 'manual'

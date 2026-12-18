@@ -500,7 +500,7 @@ impl Layout {
         };
         let padded_depth = d.depth.next_multiple_of(block[2]);
         let slices = padded_depth / block[2];
-        // Each thick slab repeats the whole chain (oVolkra, VODKA #991,
+        // Each thick slab repeats the whole chain (oVolkra, JULIA-NG #991,
         // larpcity/larp#4123). Thin layouts have one depth slice per slab.
         let slab_depth = u64::from(block[2]);
         let three_d = d.dimension == Dimension::Tex3d;

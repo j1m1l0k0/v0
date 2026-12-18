@@ -5,9 +5,9 @@ cd -- "$(dirname -- "$0")/.."
 [[ $(uname -sm) == 'Linux x86_64' ]] || { echo 'Use native x86-64 Linux.' >&2; exit 1; }
 commit=$(git rev-parse HEAD)
 [[ -z $(git status --porcelain --untracked-files=all) ]] || { echo 'Use a clean checkout.' >&2; exit 1; }
-id=${VODKA_BUILD_ID:-${commit:0:12}-$(date -u +%Y%m%d%H%M%S)}
+id=${JULIA_BUILD_ID:-${commit:0:12}-$(date -u +%Y%m%d%H%M%S)}
 [[ $id =~ ^${commit:0:12}-[0-9]{14}$ ]] || { echo 'Build ID does not match the checkout.' >&2; exit 1; }
-export VODKA_BUILD_ID="$id" VODKA_SOURCE_COMMIT="$commit"
+export JULIA_BUILD_ID="$id" JULIA_SOURCE_COMMIT="$commit"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/launcher/src-tauri/target}"
 pnpm --dir launcher install --frozen-lockfile
 pnpm --dir launcher build

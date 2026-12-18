@@ -1,4 +1,4 @@
-//! Stable Windows x64 C-ABI contract between `vodka_core.dll` and the stateless
+//! Stable Windows x64 C-ABI contract between `julia_core.dll` and the stateless
 //! Xbox GDK / Scarlett compatibility shim DLLs (`d3d12_xs.dll`, `xg_xs.dll`,
 //! `xapu.dll`, `AcpHal.dll`, `chad.dll`, `xmem.dll`, `GameInput.dll`,
 //! `XCRDAPI.dll`, and `xgameruntime.dll`).
@@ -12,41 +12,41 @@
 use core::ffi::{c_char, c_void};
 use core::mem::{align_of, offset_of, size_of};
 
-/// Monotonic C-ABI contract version exposed by `vodka_core.dll!vodka_ABI_Version`.
-pub const VODKA_ABI_VERSION: u32 = 1;
+/// Monotonic C-ABI contract version exposed by `julia_core.dll!julia_ABI_Version`.
+pub const JULIA_ABI_VERSION: u32 = 1;
 
 /// Win32 `DLL_PROCESS_ATTACH` notification code (`DllMain` `fdwReason`).
-pub const VODKA_DLL_PROCESS_ATTACH: u32 = 1;
+pub const JULIA_DLL_PROCESS_ATTACH: u32 = 1;
 
 /// 32-bit COM / Win32 `HRESULT` status code.
-pub type VodkaHresult = i32;
+pub type JuliaHresult = i32;
 
 /// 32-bit Win32 `BOOL` (`0` = `FALSE`, non-zero = `TRUE`), distinct from 1-byte C++ `bool`.
-pub type VodkaBool = i32;
+pub type JuliaBool = i32;
 
 /// Raw Win32 `HANDLE` / `HMODULE`.
-pub type VodkaHandle = *mut c_void;
+pub type JuliaHandle = *mut c_void;
 
-pub const VODKA_S_OK: VodkaHresult = 0;
-pub const VODKA_S_FALSE: VodkaHresult = 1;
-pub const VODKA_E_NOTIMPL: VodkaHresult = 0x8000_4001_u32 as i32;
-pub const VODKA_E_NOINTERFACE: VodkaHresult = 0x8000_4002_u32 as i32;
-pub const VODKA_E_POINTER: VodkaHresult = 0x8000_4003_u32 as i32;
-pub const VODKA_E_FAIL: VodkaHresult = 0x8000_4005_u32 as i32;
-pub const VODKA_E_OUTOFMEMORY: VodkaHresult = 0x8007_000E_u32 as i32;
-pub const VODKA_E_INVALIDARG: VodkaHresult = 0x8007_0057_u32 as i32;
+pub const JULIA_S_OK: JuliaHresult = 0;
+pub const JULIA_S_FALSE: JuliaHresult = 1;
+pub const JULIA_E_NOTIMPL: JuliaHresult = 0x8000_4001_u32 as i32;
+pub const JULIA_E_NOINTERFACE: JuliaHresult = 0x8000_4002_u32 as i32;
+pub const JULIA_E_POINTER: JuliaHresult = 0x8000_4003_u32 as i32;
+pub const JULIA_E_FAIL: JuliaHresult = 0x8000_4005_u32 as i32;
+pub const JULIA_E_OUTOFMEMORY: JuliaHresult = 0x8007_000E_u32 as i32;
+pub const JULIA_E_INVALIDARG: JuliaHresult = 0x8007_0057_u32 as i32;
 
 /// 16-byte COM `GUID` / `IID` in standard Windows little-endian layout.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VodkaGuid {
+pub struct JuliaGuid {
     pub data1: u32,
     pub data2: u16,
     pub data3: u16,
     pub data4: [u8; 8],
 }
 
-impl VodkaGuid {
+impl JuliaGuid {
     pub const fn new(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Self {
         Self {
             data1,
@@ -68,12 +68,12 @@ impl VodkaGuid {
     }
 }
 
-const _: () = assert!(size_of::<VodkaGuid>() == 16);
-const _: () = assert!(align_of::<VodkaGuid>() == 4);
+const _: () = assert!(size_of::<JuliaGuid>() == 16);
+const _: () = assert!(align_of::<JuliaGuid>() == 4);
 
 /// `IID_ID3D12Device` (`189819f1-1db6-4b57-be54-1821339b85f7`), exported as a
-/// 16-byte `DATA` symbol by `d3d12_xs.dll` and `vodka_core.dll`.
-pub const VODKA_IID_ID3D12DEVICE: VodkaGuid = VodkaGuid::new(
+/// 16-byte `DATA` symbol by `d3d12_xs.dll` and `julia_core.dll`.
+pub const JULIA_IID_ID3D12DEVICE: JuliaGuid = JuliaGuid::new(
     0x1898_19f1,
     0x1db6,
     0x4b57,
@@ -81,42 +81,42 @@ pub const VODKA_IID_ID3D12DEVICE: VodkaGuid = VodkaGuid::new(
 );
 
 // ---------------------------------------------------------------------------
-// Opaque C-ABI handles owned exclusively inside `vodka_core.dll`
+// Opaque C-ABI handles owned exclusively inside `julia_core.dll`
 // ---------------------------------------------------------------------------
 
 /// Opaque COM-like runtime object (`ID3D12Device`, `IGameInput`, `IDStorageFactory`, etc.).
 #[repr(C)]
-pub struct VodkaComObject {
+pub struct JuliaComObject {
     _private: [u8; 0],
 }
 
 /// Opaque `XGTextureComputer` instance (`xg_xs.dll`).
 #[repr(C)]
-pub struct VodkaXgComputer {
+pub struct JuliaXgComputer {
     _private: [u8; 0],
 }
 
 /// Opaque `XApu` decoder connection (`xapu.dll`).
 #[repr(C)]
-pub struct VodkaXApuConnection {
+pub struct JuliaXApuConnection {
     _private: [u8; 0],
 }
 
 /// Opaque `IAcpHal` instance (`AcpHal.dll`).
 #[repr(C)]
-pub struct VodkaAcpHal {
+pub struct JuliaAcpHal {
     _private: [u8; 0],
 }
 
 /// Opaque `XDsp` connection handle (`chad.dll`).
 #[repr(C)]
-pub struct VodkaXDsp {
+pub struct JuliaXDsp {
     _private: [u8; 0],
 }
 
 /// Opaque `XDsp` active stream handle (`chad.dll`).
 #[repr(C)]
-pub struct VodkaXDspStream {
+pub struct JuliaXDspStream {
     _private: [u8; 0],
 }
 
@@ -127,7 +127,7 @@ pub struct VodkaXDspStream {
 /// Parameter block for `D3D12ConfigureVirtualMemoryX` (`0x20` bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct VodkaD3d12VirtualMemory {
+pub struct JuliaD3d12VirtualMemory {
     pub flags: u32,
     pub page_table_pages: u32,
     pub preserved_bytes: u32,
@@ -136,15 +136,15 @@ pub struct VodkaD3d12VirtualMemory {
     pub highest: u64,
 }
 
-const _: () = assert!(size_of::<VodkaD3d12VirtualMemory>() == 0x20);
-const _: () = assert!(align_of::<VodkaD3d12VirtualMemory>() == 8);
-const _: () = assert!(offset_of!(VodkaD3d12VirtualMemory, lowest) == 0x10);
-const _: () = assert!(offset_of!(VodkaD3d12VirtualMemory, highest) == 0x18);
+const _: () = assert!(size_of::<JuliaD3d12VirtualMemory>() == 0x20);
+const _: () = assert!(align_of::<JuliaD3d12VirtualMemory>() == 8);
+const _: () = assert!(offset_of!(JuliaD3d12VirtualMemory, lowest) == 0x10);
+const _: () = assert!(offset_of!(JuliaD3d12VirtualMemory, highest) == 0x18);
 
 /// `D3D12_ROOT_SIGNATURE_DESC` (`0x28` bytes on x64).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct VodkaD3d12RootSignatureDesc {
+pub struct JuliaD3d12RootSignatureDesc {
     pub parameter_count: u32,
     pub parameters: *const c_void,
     pub sampler_count: u32,
@@ -152,19 +152,19 @@ pub struct VodkaD3d12RootSignatureDesc {
     pub flags: u32,
 }
 
-const _: () = assert!(size_of::<VodkaD3d12RootSignatureDesc>() == 0x28);
-const _: () = assert!(align_of::<VodkaD3d12RootSignatureDesc>() == 8);
+const _: () = assert!(size_of::<JuliaD3d12RootSignatureDesc>() == 0x28);
+const _: () = assert!(align_of::<JuliaD3d12RootSignatureDesc>() == 8);
 
 /// `D3D12_VERSIONED_ROOT_SIGNATURE_DESC` header (`0x30` bytes on x64).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct VodkaD3d12VersionedRootSignatureDesc {
+pub struct JuliaD3d12VersionedRootSignatureDesc {
     pub version: u32,
-    pub desc: VodkaD3d12RootSignatureDesc,
+    pub desc: JuliaD3d12RootSignatureDesc,
 }
 
-const _: () = assert!(size_of::<VodkaD3d12VersionedRootSignatureDesc>() == 0x30);
-const _: () = assert!(offset_of!(VodkaD3d12VersionedRootSignatureDesc, desc) == 0x08);
+const _: () = assert!(size_of::<JuliaD3d12VersionedRootSignatureDesc>() == 0x30);
+const _: () = assert!(offset_of!(JuliaD3d12VersionedRootSignatureDesc, desc) == 0x08);
 
 // ---------------------------------------------------------------------------
 // `xg_xs.dll` C-ABI structures
@@ -174,7 +174,7 @@ const _: () = assert!(offset_of!(VodkaD3d12VersionedRootSignatureDesc, desc) == 
 /// `XGSuggestSwizzleMode` (`0x38` bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct VodkaXgResourceDesc {
+pub struct JuliaXgResourceDesc {
     pub dimension: u32,
     pub alignment: u64,
     pub width: u64,
@@ -188,10 +188,10 @@ pub struct VodkaXgResourceDesc {
     pub flags: u32,
 }
 
-const _: () = assert!(size_of::<VodkaXgResourceDesc>() == 0x38);
-const _: () = assert!(align_of::<VodkaXgResourceDesc>() == 8);
-const _: () = assert!(offset_of!(VodkaXgResourceDesc, layout) == 0x2c);
-const _: () = assert!(offset_of!(VodkaXgResourceDesc, flags) == 0x30);
+const _: () = assert!(size_of::<JuliaXgResourceDesc>() == 0x38);
+const _: () = assert!(align_of::<JuliaXgResourceDesc>() == 8);
+const _: () = assert!(offset_of!(JuliaXgResourceDesc, layout) == 0x2c);
+const _: () = assert!(offset_of!(JuliaXgResourceDesc, flags) == 0x30);
 
 // ---------------------------------------------------------------------------
 // `xapu.dll` C-ABI structures
@@ -200,7 +200,7 @@ const _: () = assert!(offset_of!(VodkaXgResourceDesc, flags) == 0x30);
 /// Connection request passed to `XApuConnect` (`0x18` bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct VodkaXApuConnectInput {
+pub struct JuliaXApuConnectInput {
     pub process: u32,
     pub streams: u32,
     pub commands_per_stream: u32,
@@ -209,22 +209,22 @@ pub struct VodkaXApuConnectInput {
     pub options: u32,
 }
 
-const _: () = assert!(size_of::<VodkaXApuConnectInput>() == 0x18);
+const _: () = assert!(size_of::<JuliaXApuConnectInput>() == 0x18);
 
 /// Connection buffer and optional notification event returned by `XApuConnect` (`0x10` bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct VodkaXApuConnectOutput {
+pub struct JuliaXApuConnectOutput {
     pub memory: *mut c_void,
-    pub result_event: VodkaHandle,
+    pub result_event: JuliaHandle,
 }
 
-const _: () = assert!(size_of::<VodkaXApuConnectOutput>() == 0x10);
+const _: () = assert!(size_of::<JuliaXApuConnectOutput>() == 0x10);
 
 /// Common 24-byte packed command header for `XApuEnqueueCommand`.
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
-pub struct VodkaXApuCommandId {
+pub struct JuliaXApuCommandId {
     pub kind: u32,
     pub stream: u32,
     pub sequence: u32,
@@ -232,18 +232,18 @@ pub struct VodkaXApuCommandId {
     pub context: u64,
 }
 
-const _: () = assert!(size_of::<VodkaXApuCommandId>() == 0x18);
-const _: () = assert!(align_of::<VodkaXApuCommandId>() == 1);
+const _: () = assert!(size_of::<JuliaXApuCommandId>() == 0x18);
+const _: () = assert!(align_of::<JuliaXApuCommandId>() == 1);
 
 /// Completed packet result written by `XApuDequeueResult` (`0x50` bytes, packed).
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
-pub struct VodkaXApuResult {
-    pub id: VodkaXApuCommandId,
+pub struct JuliaXApuResult {
+    pub id: JuliaXApuCommandId,
     pub state: u32,
     pub state_data: u64,
     pub usec: u64,
-    pub error: VodkaHresult,
+    pub error: JuliaHresult,
     pub frames: u32,
     pub output_length: u32,
     pub output: *mut u8,
@@ -252,8 +252,8 @@ pub struct VodkaXApuResult {
     pub input: *const u8,
 }
 
-const _: () = assert!(size_of::<VodkaXApuResult>() == 0x50);
-const _: () = assert!(align_of::<VodkaXApuResult>() == 1);
+const _: () = assert!(size_of::<JuliaXApuResult>() == 0x50);
+const _: () = assert!(align_of::<JuliaXApuResult>() == 1);
 
 // ---------------------------------------------------------------------------
 // `AcpHal.dll` C-ABI structures
@@ -262,16 +262,16 @@ const _: () = assert!(align_of::<VodkaXApuResult>() == 1);
 /// SHAPE context allocation table for `AcpHalAllocateShapeContexts` (`0x60` bytes, packed).
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
-pub struct VodkaShapeContexts {
+pub struct JuliaShapeContexts {
     pub counts: [u32; 6],
     pub arrays: [*mut c_void; 6],
     pub apu: [u32; 6],
 }
 
-const _: () = assert!(size_of::<VodkaShapeContexts>() == 0x60);
-const _: () = assert!(align_of::<VodkaShapeContexts>() == 1);
-const _: () = assert!(offset_of!(VodkaShapeContexts, arrays) == 0x18);
-const _: () = assert!(offset_of!(VodkaShapeContexts, apu) == 0x48);
+const _: () = assert!(size_of::<JuliaShapeContexts>() == 0x60);
+const _: () = assert!(align_of::<JuliaShapeContexts>() == 1);
+const _: () = assert!(offset_of!(JuliaShapeContexts, arrays) == 0x18);
+const _: () = assert!(offset_of!(JuliaShapeContexts, apu) == 0x48);
 
 // ---------------------------------------------------------------------------
 // `chad.dll` C-ABI structures
@@ -280,7 +280,7 @@ const _: () = assert!(offset_of!(VodkaShapeContexts, apu) == 0x48);
 /// Stream activation descriptor for `XDspActivate` (`0x1c` bytes, packed).
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
-pub struct VodkaXDspStreamDesc {
+pub struct JuliaXDspStreamDesc {
     pub kind: u32,
     pub options: u32,
     pub frames: u32,
@@ -289,35 +289,35 @@ pub struct VodkaXDspStreamDesc {
     pub ir: *const f32,
 }
 
-const _: () = assert!(size_of::<VodkaXDspStreamDesc>() == 0x1c);
-const _: () = assert!(align_of::<VodkaXDspStreamDesc>() == 1);
-const _: () = assert!(offset_of!(VodkaXDspStreamDesc, ir) == 0x14);
+const _: () = assert!(size_of::<JuliaXDspStreamDesc>() == 0x1c);
+const _: () = assert!(align_of::<JuliaXDspStreamDesc>() == 1);
+const _: () = assert!(offset_of!(JuliaXDspStreamDesc, ir) == 0x14);
 
 /// Polled completion status block returned by `XDspActivate` (`0x10` bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct VodkaXDspStatus {
+pub struct JuliaXDspStatus {
     pub submitted: u32,
     pub completed: u32,
     pub reserved: u32,
-    pub result: VodkaHresult,
+    pub result: JuliaHresult,
 }
 
-const _: () = assert!(size_of::<VodkaXDspStatus>() == 0x10);
+const _: () = assert!(size_of::<JuliaXDspStatus>() == 0x10);
 
 /// Per-block processing command passed to `XDspSubmitCommand` (`0x20` bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct VodkaXDspCommand {
+pub struct JuliaXDspCommand {
     pub gains: [f32; 2],
     pub input: *const f32,
     pub output: *mut f32,
     pub reserved: u64,
 }
 
-const _: () = assert!(size_of::<VodkaXDspCommand>() == 0x20);
-const _: () = assert!(offset_of!(VodkaXDspCommand, input) == 0x08);
-const _: () = assert!(offset_of!(VodkaXDspCommand, output) == 0x10);
+const _: () = assert!(size_of::<JuliaXDspCommand>() == 0x20);
+const _: () = assert!(offset_of!(JuliaXDspCommand, input) == 0x08);
+const _: () = assert!(offset_of!(JuliaXDspCommand, output) == 0x10);
 
 // ---------------------------------------------------------------------------
 // `xmem.dll` C-ABI structures
@@ -326,7 +326,7 @@ const _: () = assert!(offset_of!(VodkaXDspCommand, output) == 0x10);
 /// x64 Win32 `MEMORY_BASIC_INFORMATION` (`0x30` bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct VodkaWin32MemoryBasicInfo {
+pub struct JuliaWin32MemoryBasicInfo {
     pub base_address: *mut c_void,
     pub allocation_base: *mut c_void,
     pub allocation_protect: u32,
@@ -340,27 +340,27 @@ pub struct VodkaWin32MemoryBasicInfo {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<VodkaWin32MemoryBasicInfo>() == 0x30);
+const _: () = assert!(size_of::<JuliaWin32MemoryBasicInfo>() == 0x30);
 
 /// Output buffer for `XMemVirtualQuery` (`0x40` bytes on x64).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct VodkaXMemBasicInformation {
-    pub host: VodkaWin32MemoryBasicInfo,
+pub struct JuliaXMemBasicInformation {
+    pub host: JuliaWin32MemoryBasicInfo,
     pub flags: u64,
     pub tag_code: u32,
     pub tag: [u8; 4],
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<VodkaXMemBasicInformation>() == 0x40);
+const _: () = assert!(size_of::<JuliaXMemBasicInformation>() == 0x40);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(offset_of!(VodkaXMemBasicInformation, flags) == 0x30);
+const _: () = assert!(offset_of!(JuliaXMemBasicInformation, flags) == 0x30);
 
 /// Output statistics block for `XMemGetWorkingSetStatistics` (`0x50` bytes on x64).
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
-pub struct VodkaXMemWorkingSet {
+pub struct JuliaXMemWorkingSet {
     pub title_limit: usize,
     pub title_used: usize,
     pub tools_limit: usize,
@@ -376,9 +376,9 @@ pub struct VodkaXMemWorkingSet {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<VodkaXMemWorkingSet>() == 0x50);
+const _: () = assert!(size_of::<JuliaXMemWorkingSet>() == 0x50);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(offset_of!(VodkaXMemWorkingSet, gpu_optimal_limit) == 0x28);
+const _: () = assert!(offset_of!(JuliaXMemWorkingSet, gpu_optimal_limit) == 0x28);
 
 // ---------------------------------------------------------------------------
 // Loader-lock safe Win32 helper for minimal shim `DllMain` implementations
@@ -389,224 +389,224 @@ const _: () = assert!(offset_of!(VodkaXMemWorkingSet, gpu_optimal_limit) == 0x28
 unsafe extern "system" {
     /// Suppresses `DLL_THREAD_ATTACH` / `DLL_THREAD_DETACH` notifications for a
     /// stateless shim DLL (`kernel32.dll!DisableThreadLibraryCalls`).
-    pub fn DisableThreadLibraryCalls(module: VodkaHandle) -> VodkaBool;
+    pub fn DisableThreadLibraryCalls(module: JuliaHandle) -> JuliaBool;
 }
 
 // ---------------------------------------------------------------------------
-// Cross-DLL `vodka_core.dll` C-ABI Import Surface (`raw-dylib`)
+// Cross-DLL `julia_core.dll` C-ABI Import Surface (`raw-dylib`)
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
-#[link(name = "vodka_core", kind = "raw-dylib")]
+#[link(name = "julia_core", kind = "raw-dylib")]
 unsafe extern "system" {
-    /// Returns [`VODKA_ABI_VERSION`] without triggering heavy GPU initialization.
-    pub fn vodka_ABI_Version() -> u32;
+    /// Returns [`JULIA_ABI_VERSION`] without triggering heavy GPU initialization.
+    pub fn julia_ABI_Version() -> u32;
 
     // --- d3d12_xs.dll (5 function exports; IID_ID3D12Device is a 16-byte DATA symbol) ---
 
     /// ABI contract: `d3d12_xs.dll!D3D12ConfigureVirtualMemoryX`.
-    /// Lazily initializes `vodka_core` on first call and populates `[lowest, highest]`.
-    pub fn vodka_D3D12ConfigureVirtualMemoryX(
-        config: *mut VodkaD3d12VirtualMemory,
-    ) -> VodkaHresult;
+    /// Lazily initializes `julia_core` on first call and populates `[lowest, highest]`.
+    pub fn julia_D3D12ConfigureVirtualMemoryX(
+        config: *mut JuliaD3d12VirtualMemory,
+    ) -> JuliaHresult;
 
     /// ABI contract: `d3d12_xs.dll!D3D12XboxCreateDevice`.
-    /// Lazily initializes `vodka_core`, wires `XMemAlloc`/`XMemFree`, and writes `*out`.
-    pub fn vodka_D3D12XboxCreateDevice(
+    /// Lazily initializes `julia_core`, wires `XMemAlloc`/`XMemFree`, and writes `*out`.
+    pub fn julia_D3D12XboxCreateDevice(
         adapter: *const c_void,
         parameters: *const u32,
-        iid: *const VodkaGuid,
-        out: *mut *const VodkaComObject,
-    ) -> VodkaHresult;
+        iid: *const JuliaGuid,
+        out: *mut *const JuliaComObject,
+    ) -> JuliaHresult;
 
     /// ABI contract: `d3d12_xs.dll!D3D12SerializeRootSignature`.
     /// Strips Xbox-specific root flags (`0xff00_0000`) and forwards to host `d3d12.dll`.
-    pub fn vodka_D3D12SerializeRootSignature(
-        desc: *const VodkaD3d12RootSignatureDesc,
+    pub fn julia_D3D12SerializeRootSignature(
+        desc: *const JuliaD3d12RootSignatureDesc,
         version: u32,
         blob: *mut *mut c_void,
         error: *mut *mut c_void,
-    ) -> VodkaHresult;
+    ) -> JuliaHresult;
 
     /// ABI contract: `d3d12_xs.dll!D3D12SerializeVersionedRootSignature`.
     /// Strips Xbox-specific root flags and forwards to host `d3d12.dll`.
-    pub fn vodka_D3D12SerializeVersionedRootSignature(
-        desc: *const VodkaD3d12VersionedRootSignatureDesc,
+    pub fn julia_D3D12SerializeVersionedRootSignature(
+        desc: *const JuliaD3d12VersionedRootSignatureDesc,
         blob: *mut *mut c_void,
         error: *mut *mut c_void,
-    ) -> VodkaHresult;
+    ) -> JuliaHresult;
 
     /// ABI contract: `d3d12_xs.dll!D3D12CreateRootSignatureDeserializer`.
     /// Forwards root signature blob deserialization to host `d3d12.dll`.
-    pub fn vodka_D3D12CreateRootSignatureDeserializer(
+    pub fn julia_D3D12CreateRootSignatureDeserializer(
         blob: *const u8,
         size: usize,
-        iid: *const VodkaGuid,
+        iid: *const JuliaGuid,
         out: *mut *mut c_void,
-    ) -> VodkaHresult;
+    ) -> JuliaHresult;
 
     // --- xg_xs.dll (2 function exports) ---
 
     /// ABI contract: `xg_xs.dll!XGCreateTextureComputer`.
-    /// Allocates a COM-counted `XGTextureComputer` on `vodka_core`'s heap.
-    pub fn vodka_XGCreateTextureComputer(
-        desc: *const VodkaXgResourceDesc,
-        out: *mut *mut VodkaXgComputer,
-    ) -> VodkaHresult;
+    /// Allocates a COM-counted `XGTextureComputer` on `julia_core`'s heap.
+    pub fn julia_XGCreateTextureComputer(
+        desc: *const JuliaXgResourceDesc,
+        out: *mut *mut JuliaXgComputer,
+    ) -> JuliaHresult;
 
     /// ABI contract: `xg_xs.dll!XGSuggestSwizzleMode`.
     /// Computes `0x100 | swizzle_mode` into `*out`.
-    pub fn vodka_XGSuggestSwizzleMode(
-        desc: *const VodkaXgResourceDesc,
+    pub fn julia_XGSuggestSwizzleMode(
+        desc: *const JuliaXgResourceDesc,
         flags: u32,
         out: *mut u32,
-    ) -> VodkaHresult;
+    ) -> JuliaHresult;
 
     // --- xapu.dll (5 function exports) ---
 
     /// ABI contract: `xapu.dll!XApuConnect`.
-    /// Opens an Opus hardware-decoder stream group owned by `vodka_core`.
-    pub fn vodka_XApuConnect(
-        input: *const VodkaXApuConnectInput,
-        output: *mut VodkaXApuConnectOutput,
-        handle: *mut *mut VodkaXApuConnection,
-    ) -> VodkaHresult;
+    /// Opens an Opus hardware-decoder stream group owned by `julia_core`.
+    pub fn julia_XApuConnect(
+        input: *const JuliaXApuConnectInput,
+        output: *mut JuliaXApuConnectOutput,
+        handle: *mut *mut JuliaXApuConnection,
+    ) -> JuliaHresult;
 
     /// ABI contract: `xapu.dll!XApuDisconnect`.
     /// Drains in-flight worker jobs and releases `handle`.
-    pub fn vodka_XApuDisconnect(handle: *mut VodkaXApuConnection) -> VodkaHresult;
+    pub fn julia_XApuDisconnect(handle: *mut JuliaXApuConnection) -> JuliaHresult;
 
     /// ABI contract: `xapu.dll!XApuEnqueueCommand`.
     /// Enqueues an Opus stream command header/payload.
-    pub fn vodka_XApuEnqueueCommand(
-        handle: *mut VodkaXApuConnection,
-        command: *const VodkaXApuCommandId,
+    pub fn julia_XApuEnqueueCommand(
+        handle: *mut JuliaXApuConnection,
+        command: *const JuliaXApuCommandId,
         total: *mut u32,
-    ) -> VodkaHresult;
+    ) -> JuliaHresult;
 
     /// ABI contract: `xapu.dll!XApuDequeueResult`.
     /// Pops the next completed result in submission order (`0x8AC8_1001` while pending).
-    pub fn vodka_XApuDequeueResult(
-        handle: *mut VodkaXApuConnection,
-        out: *mut VodkaXApuResult,
-    ) -> VodkaHresult;
+    pub fn julia_XApuDequeueResult(
+        handle: *mut JuliaXApuConnection,
+        out: *mut JuliaXApuResult,
+    ) -> JuliaHresult;
 
     /// ABI contract: `xapu.dll!XApuGetResultCount`.
     /// Returns the ready-prefix result count and optionally writes `*total`.
-    pub fn vodka_XApuGetResultCount(handle: *mut VodkaXApuConnection, total: *mut u32) -> u32;
+    pub fn julia_XApuGetResultCount(handle: *mut JuliaXApuConnection, total: *mut u32) -> u32;
 
     // --- AcpHal.dll (9 function exports) ---
 
     /// ABI contract: `AcpHal.dll!AcpHalAllocateShapeContexts`.
-    pub fn vodka_AcpHalAllocateShapeContexts(contexts: *mut VodkaShapeContexts) -> VodkaHresult;
+    pub fn julia_AcpHalAllocateShapeContexts(contexts: *mut JuliaShapeContexts) -> JuliaHresult;
 
     /// ABI contract: `AcpHal.dll!AcpHalReleaseShapeContexts`.
-    pub fn vodka_AcpHalReleaseShapeContexts() -> VodkaHresult;
+    pub fn julia_AcpHalReleaseShapeContexts() -> JuliaHresult;
 
     /// ABI contract: `AcpHal.dll!AcpHalCreate`.
-    pub fn vodka_AcpHalCreate(out: *mut *mut VodkaAcpHal) -> VodkaHresult;
+    pub fn julia_AcpHalCreate(out: *mut *mut JuliaAcpHal) -> JuliaHresult;
 
     /// ABI contract: `AcpHal.dll!ApuAlloc`.
-    pub fn vodka_ApuAlloc(
+    pub fn julia_ApuAlloc(
         out: *mut *mut c_void,
         apu: *mut u32,
         size: u32,
         align: u32,
         flags: u32,
-    ) -> VodkaHresult;
+    ) -> JuliaHresult;
 
     /// ABI contract: `AcpHal.dll!ApuCreateHeap`.
-    pub fn vodka_ApuCreateHeap(cached: u32, non_cached: u32) -> VodkaHresult;
+    pub fn julia_ApuCreateHeap(cached: u32, non_cached: u32) -> JuliaHresult;
 
     /// ABI contract: `AcpHal.dll!ApuFree`.
-    pub fn vodka_ApuFree(ptr: *mut c_void);
+    pub fn julia_ApuFree(ptr: *mut c_void);
 
     /// ABI contract: `AcpHal.dll!ApuIsVirtualAddressValid`.
     /// Note: Microsoft GDK `acphal.h` returns 1-byte C++ `bool` in `AL` (not 4-byte `BOOL`).
-    pub fn vodka_ApuIsVirtualAddressValid(ptr: *const c_void, align: u32) -> bool;
+    pub fn julia_ApuIsVirtualAddressValid(ptr: *const c_void, align: u32) -> bool;
 
     /// ABI contract: `AcpHal.dll!ApuMapApuAddress`.
-    pub fn vodka_ApuMapApuAddress(apu: u32) -> *mut c_void;
+    pub fn julia_ApuMapApuAddress(apu: u32) -> *mut c_void;
 
     /// ABI contract: `AcpHal.dll!ApuMapVirtualAddress`.
-    pub fn vodka_ApuMapVirtualAddress(ptr: *const c_void) -> u32;
+    pub fn julia_ApuMapVirtualAddress(ptr: *const c_void) -> u32;
 
     // --- chad.dll (5 function exports) ---
 
     /// ABI contract: `chad.dll!XDspConnectWithMaximumStreamLimit`.
-    pub fn vodka_XDspConnectWithMaximumStreamLimit(
+    pub fn julia_XDspConnectWithMaximumStreamLimit(
         base: *mut c_void,
         base_length: u32,
         ir_seconds: u32,
         max_streams: u32,
         max_channels: u32,
-        out: *mut *mut VodkaXDsp,
-    ) -> VodkaHresult;
+        out: *mut *mut JuliaXDsp,
+    ) -> JuliaHresult;
 
     /// ABI contract: `chad.dll!XDspDisconnect`.
-    pub fn vodka_XDspDisconnect(dsp: *mut VodkaXDsp) -> VodkaHresult;
+    pub fn julia_XDspDisconnect(dsp: *mut JuliaXDsp) -> JuliaHresult;
 
     /// ABI contract: `chad.dll!XDspActivate`.
-    pub fn vodka_XDspActivate(
-        dsp: *mut VodkaXDsp,
-        desc: *const VodkaXDspStreamDesc,
-        status: *mut *const VodkaXDspStatus,
-        stream: *mut *mut VodkaXDspStream,
-    ) -> VodkaHresult;
+    pub fn julia_XDspActivate(
+        dsp: *mut JuliaXDsp,
+        desc: *const JuliaXDspStreamDesc,
+        status: *mut *const JuliaXDspStatus,
+        stream: *mut *mut JuliaXDspStream,
+    ) -> JuliaHresult;
 
     /// ABI contract: `chad.dll!XDspDeactivate`.
-    pub fn vodka_XDspDeactivate(stream: *mut VodkaXDspStream) -> VodkaHresult;
+    pub fn julia_XDspDeactivate(stream: *mut JuliaXDspStream) -> JuliaHresult;
 
     /// ABI contract: `chad.dll!XDspSubmitCommand`.
-    pub fn vodka_XDspSubmitCommand(
-        stream: *mut VodkaXDspStream,
-        command: *const VodkaXDspCommand,
+    pub fn julia_XDspSubmitCommand(
+        stream: *mut JuliaXDspStream,
+        command: *const JuliaXDspCommand,
         ticket: *mut u32,
-    ) -> VodkaHresult;
+    ) -> JuliaHresult;
 
     // --- xmem.dll (13 function exports) ---
 
     /// ABI contract: `xmem.dll!XMemAlloc`.
-    pub fn vodka_XMemAlloc(size: usize, attributes: u64) -> *mut c_void;
+    pub fn julia_XMemAlloc(size: usize, attributes: u64) -> *mut c_void;
 
     /// ABI contract: `xmem.dll!XMemFree`.
-    pub fn vodka_XMemFree(address: *mut c_void, attributes: u64);
+    pub fn julia_XMemFree(address: *mut c_void, attributes: u64);
 
     /// ABI contract: `xmem.dll!XMemAllocDefault`.
-    pub fn vodka_XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void;
+    pub fn julia_XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void;
 
     /// ABI contract: `xmem.dll!XMemFreeDefault`.
-    pub fn vodka_XMemFreeDefault(address: *mut c_void, attributes: u64);
+    pub fn julia_XMemFreeDefault(address: *mut c_void, attributes: u64);
 
     /// ABI contract: `xmem.dll!XMemIsToolsMemAvailable`.
-    pub fn vodka_XMemIsToolsMemAvailable() -> VodkaBool;
+    pub fn julia_XMemIsToolsMemAvailable() -> JuliaBool;
 
     /// ABI contract: `xmem.dll!XMemAllocatePhysicalPages`.
-    pub fn vodka_XMemAllocatePhysicalPages(
+    pub fn julia_XMemAllocatePhysicalPages(
         flags: u64,
         count: *mut usize,
         pages: *mut usize,
-    ) -> VodkaBool;
+    ) -> JuliaBool;
 
     /// ABI contract: `xmem.dll!XMemFreePhysicalPages`.
-    pub fn vodka_XMemFreePhysicalPages(n: usize, pages: *const usize) -> VodkaBool;
+    pub fn julia_XMemFreePhysicalPages(n: usize, pages: *const usize) -> JuliaBool;
 
     /// ABI contract: `xmem.dll!XMemMapPhysicalPages`.
-    pub fn vodka_XMemMapPhysicalPages(
+    pub fn julia_XMemMapPhysicalPages(
         address: *mut c_void,
         n: usize,
         pages: *const usize,
     ) -> *mut c_void;
 
     /// ABI contract: `xmem.dll!XMemMapPhysicalPagesScatter`.
-    pub fn vodka_XMemMapPhysicalPagesScatter(
+    pub fn julia_XMemMapPhysicalPagesScatter(
         addresses: *const *mut c_void,
         n: usize,
         pages: *const usize,
-    ) -> VodkaBool;
+    ) -> JuliaBool;
 
     /// ABI contract: `xmem.dll!XMemVirtualAlloc`.
-    pub fn vodka_XMemVirtualAlloc(
+    pub fn julia_XMemVirtualAlloc(
         base: *mut c_void,
         size: usize,
         kind: u32,
@@ -615,68 +615,68 @@ unsafe extern "system" {
     ) -> *mut c_void;
 
     /// ABI contract: `xmem.dll!XMemVirtualQuery`.
-    pub fn vodka_XMemVirtualQuery(
-        process: VodkaHandle,
+    pub fn julia_XMemVirtualQuery(
+        process: JuliaHandle,
         address: *const c_void,
-        out: *mut VodkaXMemBasicInformation,
-    ) -> VodkaBool;
+        out: *mut JuliaXMemBasicInformation,
+    ) -> JuliaBool;
 
     /// ABI contract: `xmem.dll!XMemGetWorkingSetStatistics`.
-    pub fn vodka_XMemGetWorkingSetStatistics(
+    pub fn julia_XMemGetWorkingSetStatistics(
         which: u32,
-        out: *mut VodkaXMemWorkingSet,
-    ) -> VodkaBool;
+        out: *mut JuliaXMemWorkingSet,
+    ) -> JuliaBool;
 
     /// ABI contract: `xmem.dll!XMemTransferMemory`.
-    pub fn vodka_XMemTransferMemory(kind: u32, size: usize) -> VodkaBool;
+    pub fn julia_XMemTransferMemory(kind: u32, size: usize) -> JuliaBool;
 
     // --- GameInput.dll (1 ordinal-#1 / named export) ---
 
     /// ABI contract: `GameInput.dll!#1` (`GameInputCreate`).
-    pub fn vodka_GameInputCreate(out: *mut *const VodkaComObject) -> VodkaHresult;
+    pub fn julia_GameInputCreate(out: *mut *const JuliaComObject) -> JuliaHresult;
 
     // --- XCRDAPI.dll (1 function export) ---
 
     /// ABI contract: `XCRDAPI.dll!DStorageGetFactory`.
-    pub fn vodka_DStorageGetFactory(
-        iid: *const VodkaGuid,
+    pub fn julia_DStorageGetFactory(
+        iid: *const JuliaGuid,
         out: *mut *mut c_void,
-    ) -> VodkaHresult;
+    ) -> JuliaHresult;
 
     // --- xgameruntime.dll (8 function exports) ---
 
     /// ABI contract: `xgameruntime.dll!XGameRuntimeInitialize`.
-    pub fn vodka_XGameRuntimeInitialize() -> VodkaHresult;
+    pub fn julia_XGameRuntimeInitialize() -> JuliaHresult;
 
     /// ABI contract: `xgameruntime.dll!XGameRuntimeUninitialize`.
-    pub fn vodka_XGameRuntimeUninitialize();
+    pub fn julia_XGameRuntimeUninitialize();
 
     /// ABI contract: `xgameruntime.dll!InitializeApiImpl`.
-    pub fn vodka_InitializeApiImpl(version: u64, build: u64) -> VodkaHresult;
+    pub fn julia_InitializeApiImpl(version: u64, build: u64) -> JuliaHresult;
 
     /// ABI contract: `xgameruntime.dll!InitializeApiImplEx`.
-    pub fn vodka_InitializeApiImplEx(version: u64, build: u64, flags: u64) -> VodkaHresult;
+    pub fn julia_InitializeApiImplEx(version: u64, build: u64, flags: u64) -> JuliaHresult;
 
     /// ABI contract: `xgameruntime.dll!InitializeApiImplEx2`.
-    pub fn vodka_InitializeApiImplEx2(
+    pub fn julia_InitializeApiImplEx2(
         version: u64,
         build: u64,
         flags: u64,
         options: *const c_void,
-    ) -> VodkaHresult;
+    ) -> JuliaHresult;
 
     /// ABI contract: `xgameruntime.dll!UninitializeApiImpl`.
-    pub fn vodka_UninitializeApiImpl();
+    pub fn julia_UninitializeApiImpl();
 
     /// ABI contract: `xgameruntime.dll!QueryApiImpl`.
-    pub fn vodka_QueryApiImpl(
-        provider: *const VodkaGuid,
-        iid: *const VodkaGuid,
+    pub fn julia_QueryApiImpl(
+        provider: *const JuliaGuid,
+        iid: *const JuliaGuid,
         out: *mut *mut c_void,
-    ) -> VodkaHresult;
+    ) -> JuliaHresult;
 
     /// ABI contract: `xgameruntime.dll!XErrorReport`.
-    pub fn vodka_XErrorReport(hr: VodkaHresult, message: *const c_char);
+    pub fn julia_XErrorReport(hr: JuliaHresult, message: *const c_char);
 }
 
 #[cfg(test)]
@@ -686,7 +686,7 @@ mod tests {
     #[test]
     fn iid_id3d12device_bytes_match_pc_and_xbox_guid() {
         assert_eq!(
-            VODKA_IID_ID3D12DEVICE.to_bytes(),
+            JULIA_IID_ID3D12DEVICE.to_bytes(),
             [
                 0xf1, 0x19, 0x98, 0x18, 0xb6, 0x1d, 0x57, 0x4b, 0xbe, 0x54, 0x18, 0x21, 0x33,
                 0x9b, 0x85, 0xf7,
@@ -696,19 +696,19 @@ mod tests {
 
     #[test]
     fn packed_and_aligned_struct_layouts_match_gdk_contracts() {
-        assert_eq!(size_of::<VodkaD3d12VirtualMemory>(), 0x20);
-        assert_eq!(size_of::<VodkaD3d12RootSignatureDesc>(), 0x28);
-        assert_eq!(size_of::<VodkaD3d12VersionedRootSignatureDesc>(), 0x30);
-        assert_eq!(size_of::<VodkaXgResourceDesc>(), 0x38);
-        assert_eq!(size_of::<VodkaXApuConnectInput>(), 0x18);
-        assert_eq!(size_of::<VodkaXApuConnectOutput>(), 0x10);
-        assert_eq!(size_of::<VodkaXApuCommandId>(), 0x18);
-        assert_eq!(size_of::<VodkaXApuResult>(), 0x50);
-        assert_eq!(size_of::<VodkaShapeContexts>(), 0x60);
-        assert_eq!(size_of::<VodkaXDspStreamDesc>(), 0x1c);
-        assert_eq!(size_of::<VodkaXDspStatus>(), 0x10);
-        assert_eq!(size_of::<VodkaXDspCommand>(), 0x20);
-        assert_eq!(size_of::<VodkaXMemBasicInformation>(), 0x40);
-        assert_eq!(size_of::<VodkaXMemWorkingSet>(), 0x50);
+        assert_eq!(size_of::<JuliaD3d12VirtualMemory>(), 0x20);
+        assert_eq!(size_of::<JuliaD3d12RootSignatureDesc>(), 0x28);
+        assert_eq!(size_of::<JuliaD3d12VersionedRootSignatureDesc>(), 0x30);
+        assert_eq!(size_of::<JuliaXgResourceDesc>(), 0x38);
+        assert_eq!(size_of::<JuliaXApuConnectInput>(), 0x18);
+        assert_eq!(size_of::<JuliaXApuConnectOutput>(), 0x10);
+        assert_eq!(size_of::<JuliaXApuCommandId>(), 0x18);
+        assert_eq!(size_of::<JuliaXApuResult>(), 0x50);
+        assert_eq!(size_of::<JuliaShapeContexts>(), 0x60);
+        assert_eq!(size_of::<JuliaXDspStreamDesc>(), 0x1c);
+        assert_eq!(size_of::<JuliaXDspStatus>(), 0x10);
+        assert_eq!(size_of::<JuliaXDspCommand>(), 0x20);
+        assert_eq!(size_of::<JuliaXMemBasicInformation>(), 0x40);
+        assert_eq!(size_of::<JuliaXMemWorkingSet>(), 0x50);
     }
 }

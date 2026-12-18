@@ -2,8 +2,8 @@ use super::*;
 
 const HOST: &str = "2026-12-12T10:41:33.655710Z ERROR larp_gpu::host: host device: no D3D12 device; command lists will not run error=Fehler (0x887E0003)";
 const SDK: &str = "Error: The D3D12 SDK version configuration of the host exe is invalid.";
-const INIT: &str = "Error: VODKA could not initialize Direct3D 12 (0x80004005).";
-const BARRIERS: &str = "Error: VODKA requires Direct3D 12 enhanced barriers (0x887A0004).";
+const INIT: &str = "Error: JULIA-NG could not initialize Direct3D 12 (0x80004005).";
+const BARRIERS: &str = "Error: JULIA-NG requires Direct3D 12 enhanced barriers (0x887A0004).";
 const PIECES: &str = "Error: no table of the pieces' functions for this build (pieces): streamed buffers cannot be bound";
 const THROW: &str =
     "larp: unhandled exception 0xe06d7363 at KERNELBASE.dll+0xc56ca (C++ .J = 0x887e0003 thrown)";
@@ -334,7 +334,7 @@ fn startup_recovery_follows_the_terminal_error_through_an_anyhow_backtrace() {
         "Stack backtrace:",
         "   0: anyhow::error",
         "             at src/main.rs:42:9",
-        "   1: vodka::main",
+        "   1: julia::main",
     ];
     for kind in [Kind::Shaders, Kind::Play] {
         assert_eq!(
@@ -686,7 +686,7 @@ fn fast_fail_needs_evidence_before_identifying_a_cause() {
     let code = Some(0xC000_0409_u32 as i32);
     for exit in [code, Some(101)] {
         let text = diagnose_run(Kind::Play, exit, panic, "");
-        assert!(text.contains("internal VODKA error") && text.contains("mips.rs:42"));
+        assert!(text.contains("internal JULIA-NG error") && text.contains("mips.rs:42"));
         let pagefile = diagnose_run(
             Kind::Play,
             exit,
@@ -702,7 +702,7 @@ fn fast_fail_needs_evidence_before_identifying_a_cause() {
             panic,
             "larp: host GPU failure: device removed",
         );
-        assert!(gpu.contains("GPU failure") && !gpu.contains("internal VODKA error"));
+        assert!(gpu.contains("GPU failure") && !gpu.contains("internal JULIA-NG error"));
     }
     let fault = "unhandled exception 0xc0000409 at other.dll+0x1234";
     for text in [
@@ -711,7 +711,7 @@ fn fast_fail_needs_evidence_before_identifying_a_cause() {
         diagnose_run(Kind::Play, Some(0xC000_0005_u32 as i32), panic, ""),
     ] {
         assert!(
-            !text.contains("internal VODKA error") && !text.contains("VRAM"),
+            !text.contains("internal JULIA-NG error") && !text.contains("VRAM"),
             "{text}"
         );
     }
@@ -857,7 +857,7 @@ fn panics_are_not_reported_as_vram_problems() {
         Some(101),
         "panicked at crates\\larp-shader\\src\\emit\\bitcode\\opt.rs:4211:27:",
     );
-    assert!(text.contains("internal VODKA error (0x00000065)"));
+    assert!(text.contains("internal JULIA-NG error (0x00000065)"));
     assert!(text.contains("opt.rs:4211"));
     assert!(!text.contains("VRAM"));
 }

@@ -153,7 +153,7 @@ fn settings_write(io: &Mutex<bool>) -> Reply<MutexGuard<'_, bool>> {
     Ok(frozen)
 }
 
-// Adapted from pLexiiCoGrapher's skuza-oss/vodka#1394. Always take operations
+// Adapted from pLexiiCoGrapher's j1m1l0k0/v0#1394. Always take operations
 // first. While it is held, no update can freeze the launcher, so operations
 // that don't touch settings can release the second guard immediately.
 fn begin_operation<'a>(
@@ -169,7 +169,7 @@ fn freeze_for_update<T>(state: &Launcher, update: impl FnOnce() -> Result<T>) ->
     let (_operation, mut frozen) =
         begin_operation(state, "Another installation or update is already in progress")
             .map_err(anyhow::Error::msg)?;
-    ensure!(!state.runner.busy(), "Stop VODKA before installing an update");
+    ensure!(!state.runner.busy(), "Stop JULIA-NG before installing an update");
     // A PC probe may be waiting on the NVIDIA driver. Never freeze editing
     // behind it. New probes must pass the settings gate after taking this lock.
     let checks = state.pc_checks.try_lock()
@@ -600,10 +600,9 @@ async fn install_update(
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("sdk-license", "https://learn.microsoft.com/legal/windows-sdk/license"),
-    ("releases", "https://github.com/skuza-oss/vodka/releases"),
+    ("releases", "https://github.com/j1m1l0k0/v0/releases"),
     ("report-issue", diagnostics::ISSUE_URL),
-    ("fluxer", "https://fluxer.gg/KWtkSeP9"),
-    ("kofi", "https://ko-fi.com/skuza"),
+    ("github", "https://github.com/j1m1l0k0/v0"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
 ];
@@ -742,10 +741,27 @@ fn open_cache_rejects_missing_or_relative_paths_without_creating_them() {
     assert!(open_cache(PathBuf::from(".")).is_err());
 }
 
+#[test]
+fn migrates_the_legacy_launcher_config_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let roaming = temp.path();
+    let legacy = roaming.join("app.skuza.vodka");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("launcher-config.json"), "{\"gameDir\":\"G\"}").unwrap();
+    fs::write(legacy.join("launcher.log"), "log").unwrap();
+    let base = roaming.join("app.j1m1l0k0.julia-ng");
+    migrate_legacy_config(&base);
+    assert_eq!(fs::read_to_string(base.join("launcher-config.json")).unwrap(), "{\"gameDir\":\"G\"}");
+    assert!(!base.join("launcher.log").exists());
+    fs::write(base.join("launcher-config.json"), "{\"gameDir\":\"H\"}").unwrap();
+    migrate_legacy_config(&base);
+    assert_eq!(fs::read_to_string(base.join("launcher-config.json")).unwrap(), "{\"gameDir\":\"H\"}");
+}
+
 /// The build's identity (`build.rs`), kept in the executable as
-/// `VODKA-BUILD-ID:<id>;` for scripts/build-release.ps1 to check.
+/// `JULIA-NG-BUILD-ID:<id>;` for scripts/build-release.ps1 to check.
 #[used]
-static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
+static BUILD_ID: &str = concat!("JULIA-NG-BUILD-ID:", env!("JULIA_BUILD_ID"), ";");
 
 fn startup_failure(app: &AppHandle, error: anyhow::Error) {
     let message = format!("{error:#}");
@@ -753,8 +769,35 @@ fn startup_failure(app: &AppHandle, error: anyhow::Error) {
     platform::startup_error(app, message);
 }
 
+/// Copies the launcher configuration of the pre-rename identifier
+/// (`app.skuza.vodka`) into the current app config folder the first time it is
+/// used, so an upgrade keeps the game folder, cache and settings.
+fn migrate_legacy_config(base: &Path) {
+    if base.join("launcher-config.json").exists() {
+        return;
+    }
+    let Some(roaming) = base.parent() else { return };
+    let legacy = roaming.join("app.skuza.vodka");
+    if !legacy.join("launcher-config.json").is_file() {
+        return;
+    }
+    let _ = fs::create_dir_all(base);
+    for entry in fs::read_dir(&legacy).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.ends_with(".json") || base.join(name).exists() {
+            continue;
+        }
+        let _ = fs::copy(entry.path(), base.join(name));
+    }
+}
+
 fn setup_launcher(app: &AppHandle) -> Result<()> {
-    let base = platform::base_dir(&shortcut::launcher_path(app)?, || Ok(app.path().app_config_dir()?))?;
+    let base = platform::base_dir(&shortcut::launcher_path(app)?, || {
+        let base = app.path().app_config_dir()?;
+        migrate_legacy_config(&base);
+        Ok(base)
+    })?;
     app.manage(Launcher::new(base));
     instance::enter(app)?;
     if platform::UPDATES { updater::cleanup_old_launcher(); }
@@ -776,7 +819,7 @@ fn main() {
     // Keep the release identity in stripped ELF binaries under linker GC.
     #[cfg(target_os = "linux")]
     std::hint::black_box(concat!(
-        "VODKA-SOURCE:", env!("VODKA_SOURCE_COMMIT"), ":", env!("CARGO_PKG_VERSION"), ";"
+        "JULIA-NG-SOURCE:", env!("JULIA_SOURCE_COMMIT"), ":", env!("CARGO_PKG_VERSION"), ";"
     ));
     std::hint::black_box(BUILD_ID);
     tauri::Builder::default()
@@ -873,7 +916,7 @@ fn release_only_reuses_an_existing_legacy_configuration() {
 }
 
 fn portable_directory(dir: &Path) -> bool {
-    dir.join("launcher-config.json").is_file() || dir.join("vodka-portable.txt").is_file()
+    dir.join("launcher-config.json").is_file() || dir.join("julia-portable.txt").is_file()
 }
 
 #[test]
@@ -881,7 +924,7 @@ fn portable_mode_accepts_a_marker_or_an_existing_configuration() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     assert!(!portable_directory(dir));
-    let marker = dir.join("vodka-portable.txt");
+    let marker = dir.join("julia-portable.txt");
     fs::write(&marker, b"").unwrap();
     assert!(portable_directory(dir));
     assert!(!dir.join("launcher-config.json").exists());

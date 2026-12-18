@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use larp_hle::{HleResolver, HostPolicy};
 use larp_loader::LoadedImage;
 
-use crate::configuration::{ModulePaths, VodkaIni, resolve_core_dirs};
+use crate::configuration::{ModulePaths, JuliaIni, resolve_core_dirs};
 
 /// Console-only DLL names provided by our native on-disk shims. Their IAT
 /// slots in `game_scarlett_master.exe` and companion DLLs must remain bound
@@ -26,7 +26,7 @@ const CONSOLE_SHIM_DLLS: &[&str] = &[
     "gameinput.dll",
     "xcrdapi.dll",
     "xgameruntime.dll",
-    "vodka_core.dll",
+    "julia_core.dll",
 ];
 
 fn is_console_shim_dll(dll: &str) -> bool {
@@ -39,7 +39,7 @@ fn is_console_shim_dll(dll: &str) -> bool {
 /// (imports any console shim DLL or ships beside `MicrosoftGame.config`),
 /// performs the full standalone runtime & hook bootstrap.
 #[cfg(windows)]
-pub fn bootstrap_if_title(paths: &ModulePaths, ini: &VodkaIni) -> Result<()> {
+pub fn bootstrap_if_title(paths: &ModulePaths, ini: &JuliaIni) -> Result<()> {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
     let manifest_path = paths.exe_dir.join("MicrosoftGame.config");
@@ -57,7 +57,7 @@ pub fn bootstrap_if_title(paths: &ModulePaths, ini: &VodkaIni) -> Result<()> {
     if !imports_console_dll && !manifest_path.is_file() {
         tracing::debug!(
             exe = %paths.exe_path.display(),
-            "vodka_core: host executable is not an Xbox Scarlett title; basic HLE runtime active"
+            "julia_core: host executable is not an Xbox Scarlett title; basic HLE runtime active"
         );
         return Ok(());
     }
@@ -78,12 +78,12 @@ pub fn bootstrap_if_title(paths: &ModulePaths, ini: &VodkaIni) -> Result<()> {
             label = build.label,
             hash = %hash,
             base = format_args!("{:#x}", main_module as usize),
-            "vodka_core: standalone Scarlett title identified"
+            "julia_core: standalone Scarlett title identified"
         ),
         None => tracing::info!(
             hash = %hash,
             base = format_args!("{:#x}", main_module as usize),
-            "vodka_core: standalone Scarlett title (unknown build hash)"
+            "julia_core: standalone Scarlett title (unknown build hash)"
         ),
     }
 
@@ -136,7 +136,7 @@ pub fn bootstrap_if_title(paths: &ModulePaths, ini: &VodkaIni) -> Result<()> {
     let patched_main = main_image.patch_hle_imports(&resolver, &is_console_shim_dll)?;
     tracing::info!(
         patched_iat_slots = patched_main,
-        "vodka_core: installed HLE host-override IAT hooks on main executable"
+        "julia_core: installed HLE host-override IAT hooks on main executable"
     );
 
     // Patch any companion title DLLs already mapped by `ntdll` from `<exe_dir>`
@@ -207,7 +207,7 @@ fn patch_loaded_companion_dlls(
             tracing::warn!(
                 dll = file_name,
                 %error,
-                "vodka_core: skipped HLE IAT patching on companion DLL"
+                "julia_core: skipped HLE IAT patching on companion DLL"
             );
         } else {
             patched_bases.insert(base);
@@ -231,7 +231,7 @@ fn patch_single_companion_dll(
         dll = %dll_path.display(),
         base = format_args!("{base:#x}"),
         patched_iat_slots = count,
-        "vodka_core: patched companion title DLL"
+        "julia_core: patched companion title DLL"
     );
     Ok(())
 }
@@ -273,7 +273,7 @@ fn load_and_patch_late_title_dll(
             tracing::warn!(
                 dll = file,
                 %error,
-                "vodka_core: late-loaded title DLL post-patch warning"
+                "julia_core: late-loaded title DLL post-patch warning"
             );
         }
     }

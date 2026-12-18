@@ -36,7 +36,7 @@ impl TempDir {
             .expect("clock after the epoch")
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "vodka-vfs-{tag}-{}-{serial}-{nanos}",
+            "julia-vfs-{tag}-{}-{serial}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&path).expect("create the temp dir");

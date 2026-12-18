@@ -1,6 +1,6 @@
 [package]
 name = "gameinput"
-description = "Stateless Xbox Series X|S GameInput.dll compatibility shim forwarding ordinal #1 to vodka_core.dll."
+description = "Stateless Xbox Series X|S GameInput.dll compatibility shim forwarding ordinal #1 to julia_core.dll."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,7 +12,7 @@ name = "GameInput"
 crate-type = ["cdylib"]
 
 [dependencies]
-vodka-abi.workspace = true
+julia-abi.workspace = true
 
 [lints]
 workspace = true

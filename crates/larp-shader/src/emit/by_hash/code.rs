@@ -45,7 +45,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
 ];
 &[
     // CS_TemporalResolve2_Water (9a33a94e28209a2f). Nerr/larp-nerr
-    // f73e22b, via aqu1nex (VODKA #533). Full resolution dispatches
+    // f73e22b, via aqu1nex (JULIA-NG #533). Full resolution dispatches
     // four groups per tile. Half resolution still doubles coordinates.
     Code {
         len: 78528,
@@ -73,7 +73,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x3400_1460, // v0 = v10 << s96
         ],
     },
-    // PoolBoyVI, VODKA #1285. The nine history candidates are in-bounds
+    // PoolBoyVI, JULIA-NG #1285. The nine history candidates are in-bounds
     // integer pixels (0x11e5c..0x11e88). The original multiplies both axes
     // by 0.5 even when equal widths (s[6:7], 0x1b8) skip reconstruction
     // of the previous frame's pixel at 0x11ea8..0x11f48. Convert first
@@ -125,7 +125,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         ],
     },
     // Full-resolution reflections (temporal resolves and spatial filters) by zeldapkmn,
-    // LarpCity #5225. Backported by MarkPorohnja in VODKA #902.
+    // LarpCity #5225. Backported by MarkPorohnja in JULIA-NG #902.
     // The reflections' temporal resolves, CS_TemporalResolve2_Opaque_FrameStatistics
     // (71883e40620a567a) and TemporalResolve1_Alpha (34992f2b65a789a5): the cache of reflection
     // texels a thread group keeps in LDS, made to hold what a group reads when the reflections
@@ -1702,7 +1702,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x041D_0506,
         ],
     },
-    // geektechniquestudios (larpcity/larp #2998), via rinsrevenge (VODKA #404).
+    // geektechniquestudios (larpcity/larp #2998), via rinsrevenge (JULIA-NG #404).
     // CS_GenerateRayCoords (022eb4531da1421b), the atmospheric fog's classifier (issue #271,
     // larp #2998): rectangular patches of the previous frame's sky while panning past a bright
     // sky. Each group emits a 2x2 block of fog reconstruction tiles into one of two compacted

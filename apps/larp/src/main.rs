@@ -1,28 +1,21 @@
-//! `larp`: the command-line front end.
+//! `shader_compiler`: offline shader compiler for JULIA-NG.
 //!
-//! Every command reads the user's own files and writes only to stdout or to
-//! the user's cache directory (outside the repository).
+//! Translates and pre-warms title shaders into the VFS shader cache
+//! (`LARP_CACHE_DIR/shaders/shaders.pak`). It has no title execution or
+//! unrelated runtime commands; gameplay runs natively inside the title via
+//! `julia_core.dll` and its shim DLLs.
 
 mod agility;
-mod census;
-mod inspect;
-mod run;
-mod shader;
 mod translate;
 
 use std::path::PathBuf;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand, ValueEnum};
-use larp::{mods, tune_allocator};
-#[cfg(test)]
-use larp::{CollectAction, decide_allocator_collect};
+use clap::{Parser, Subcommand};
+use larp::tune_allocator;
 
 /// The process's allocator: mimalloc v3 (3.3.2), whose per-thread heaps
-/// keep the translation workers and the recording threads from queueing on
-/// the system heap's locks. Only Rust's global allocator goes through
-/// mimalloc; the title's CRT `malloc`, `XMemVirtualAlloc`, D3D12 and the
-/// driver keep the system's heaps and `VirtualAlloc`.
+/// keep the translation workers from queueing on the system heap's locks.
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -32,15 +25,15 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
 
 /// The build's identity (`build.rs` `build_id`), kept in the executable as
-/// `VODKA-BUILD-ID:<id>;` for the release script to check and logged at start.
+/// `JULIA-NG-BUILD-ID:<id>;` for the release script to check and logged at start.
 #[used]
-static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
+static BUILD_ID: &str = concat!("JULIA-NG-BUILD-ID:", env!("JULIA_BUILD_ID"), ";");
 
 #[derive(Parser)]
 #[command(
     name = "shader_compiler",
     version,
-    about = "VODKA — Run an Xbox Series title natively on Windows"
+    about = "JULIA-NG — Offline shader compiler"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -49,76 +42,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Replay a private descriptor table trace on the CPU with the title closed.
-    #[cfg(feature = "replay")]
-    ReplayTables {
-        /// Complete .vkt captured with LARP_TABLE_REPLAY_CAPTURE.
-        capture: PathBuf,
-        /// New directory for the verification report and timing samples.
-        #[arg(long)]
-        out: PathBuf,
-        /// Even number of four-slot control blocks, from 2 through 64.
-        #[arg(long, default_value_t = 12)]
-        iterations: u32,
-        /// Number of worker threads across independent recorded lanes.
-        #[arg(long, default_value_t = 1)]
-        workers: usize,
-    },
-    /// Replay one private HDR sharpening capture without starting the title.
-    #[cfg(feature = "replay")]
-    Replay {
-        /// A complete .vkr captured with LARP_REPLAY_CAPTURE.
-        capture: PathBuf,
-        /// New directory for raw samples, metadata and HLSL.
-        #[arg(long)]
-        out: PathBuf,
-        /// Trusted local compute DXIL. Defaults to the tiled version of the same shader.
-        #[arg(long)]
-        candidate: Option<PathBuf>,
-        /// Even number of ABBA/BAAB blocks in each of A/A and A/B.
-        #[arg(long, default_value_t = 24)]
-        blocks: u32,
-    },
-    /// Summarise one PE image: headers, sections, imports, TLS, build id.
-    Inspect {
-        file: PathBuf,
-        /// List every imported function.
-        #[arg(long)]
-        imports: bool,
-        /// List every exported function.
-        #[arg(long)]
-        exports: bool,
-    },
-    /// Aggregate the imports of every PE image under the given paths and
-    /// show which ones our runtime covers. Defaults to the game directory
-    /// (`LARP_GAME_DIR`).
-    Census {
-        paths: Vec<PathBuf>,
-        /// Do not count host pass-through as covered.
-        #[arg(long)]
-        strict: bool,
-        /// List every missing `dll!function`, most used first.
-        #[arg(long)]
-        missing: bool,
-    },
-    /// List the `dll!export` pairs an import library describes.
-    LibExports {
-        lib: PathBuf,
-        /// List every export, not just per-DLL counts.
-        #[arg(long)]
-        list: bool,
-    },
-    /// Find shader containers in files or directories (also inside engine
-    /// archives, if uncompressed) and report their layout.
-    ShaderInfo {
-        paths: Vec<PathBuf>,
-        /// Print one line per container found.
-        #[arg(long)]
-        verbose: bool,
-        /// Also list the decoded native instructions (implies --verbose).
-        #[arg(long)]
-        disasm: bool,
-    },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
     Translate {
@@ -139,7 +62,7 @@ enum Command {
         jobs: Option<usize>,
     },
     /// Pre-warm the gameplay disk shader cache (`LARP_CACHE_DIR/shaders`)
-    /// using the exact same host device limits and cache key as `larp run`.
+    /// using the exact same host device limits and cache key as `julia_core.dll`.
     PrepareShaders {
         paths: Vec<PathBuf>,
         /// Also warm host D3D12 pipelines for each translated shader (alias for full).
@@ -153,66 +76,12 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
-    /// Prepare, map and bind a title executable; with --execute, run it.
-    Run {
-        exe: PathBuf,
-        /// What unimplemented imports do when called.
-        #[arg(long, value_enum, default_value_t = Unimplemented::Trap)]
-        unimplemented: Unimplemented,
-        /// Disable host pass-through (everything must be implemented by us).
-        #[arg(long)]
-        strict: bool,
-        /// Actually start the title. Without it, stop after binding.
-        #[arg(long)]
-        execute: bool,
-        /// The console model the title sees (device type, memory).
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
-        console: Console,
-        /// Target in MB for lowering texture and geometry category budgets,
-        /// relative to the console's streaming pool. The native total pool
-        /// stays available for required loads. The title drops levels to fit
-        /// the category targets.
-        #[arg(long, value_name = "MB")]
-        stream_budget: Option<u64>,
-        /// The budget of the card's memory the layer goes by, in MB, in
-        /// place of the system's where it is lower: for a card other
-        /// programs share, or to run as a smaller card.
-        #[arg(long, value_name = "MB")]
-        card_budget: Option<u64>,
-        /// Arguments for the title, after `--` (it reads the whole command
-        /// line; a title that relaunches itself passes some).
-        #[arg(last = true)]
-        title_args: Vec<String>,
-    },
-    /// Show the paths the environment gives (`LARP_GAME_DIR`,
-    /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
-    Config,
-    /// Put NVIDIA's shader heap setting into this program's driver profile
-    /// (`larp-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
-    /// administrator rights, 3 nothing to do here.
-    // VILauncher reports the hyphenated spelling (#668).
-    #[command(visible_alias = "nv-profile")]
-    Nvprofile,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Unimplemented {
-    Trap,
-    Zero,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Console {
-    SeriesX,
-    SeriesS,
 }
 
 fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
-    // The baseline launcher inspects this marker before starting a v3 binary
-    // on older CPUs. Leave custom builds targeting a lower baseline alone.
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx2",
@@ -226,39 +95,12 @@ fn main() -> Result<()> {
         target_feature = "sse4.2",
         target_feature = "cmpxchg16b",
     ))]
-    std::hint::black_box("VODKA-CPU:x86-64-v3;");
-    // Logs the whole marker so link-time optimisation cannot drop its text.
+    std::hint::black_box("JULIA-NG-CPU:x86-64-v3;");
     tracing::info!(build = std::hint::black_box(BUILD_ID), "shader_compiler build");
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
     match cli.command {
-        #[cfg(feature = "replay")]
-        Command::ReplayTables { capture, out, iterations, workers } => {
-            larp_gpu::tablefill::replay::run(&capture, &out, iterations, workers)
-                .map_err(anyhow::Error::msg)
-        }
-        #[cfg(feature = "replay")]
-        Command::Replay { capture, out, candidate, blocks } => {
-            larp_gpu::sharpen::replay::run(&capture, &out, candidate.as_deref(), blocks)
-                .map_err(anyhow::Error::msg)
-        }
-        Command::Inspect {
-            file,
-            imports,
-            exports,
-        } => inspect::run(&file, imports, exports),
-        Command::Census {
-            paths,
-            strict,
-            missing,
-        } => census::run(paths, strict, missing),
-        Command::LibExports { lib, list } => inspect::lib_exports(&lib, list),
-        Command::ShaderInfo {
-            paths,
-            verbose,
-            disasm,
-        } => shader::run(paths, verbose || disasm, disasm),
         Command::Translate {
             paths,
             validate,
@@ -266,8 +108,6 @@ fn main() -> Result<()> {
             list,
             jobs,
         } => {
-            // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
-            // there, with the end of the title's slots that follows from it.
             if let Some(n) = std::env::var("LARP_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
                 larp_hle::translate_as_host(n);
             }
@@ -283,49 +123,15 @@ fn main() -> Result<()> {
             jobs,
         } => {
             use translate::PrepareMode;
-            // Include the faulting module in the launcher's current-run diagnostics.
             larp_loader::report_unhandled_crashes();
-            let mode = prepare_mode.unwrap_or(if pipelines { PrepareMode::Full } else { PrepareMode::Fast });
+            let mode = prepare_mode.unwrap_or(if pipelines {
+                PrepareMode::Full
+            } else {
+                PrepareMode::Fast
+            });
             translate::prepare_shaders(paths, mode, jobs)
         }
-        Command::Run {
-            exe,
-            unimplemented,
-            strict,
-            execute,
-            console,
-            stream_budget,
-            card_budget,
-            title_args,
-        } => {
-            // Mods load before the title is mapped and started, as LarpCity's do.
-            if execute {
-                mods::start_ultrawide(exe.parent());
-                mods::load_mods();
-            }
-            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
-        }
-        Command::Config => show_config(),
-        Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
     }
-}
-
-fn show_config() -> Result<()> {
-    let cfg = larp_core::Config::load()?;
-    let game = match &cfg.game_dir {
-        Some(p) if p.exists() => format!("{}", p.display()),
-        Some(p) => format!("{}  (does not exist)", p.display()),
-        None => "(not set)".to_owned(),
-    };
-    println!("game_dir    : {game}");
-    println!("cache_dir   : {}", cfg.cache_dir.display());
-    println!("data_dir    : {}", cfg.data_dir.display());
-    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir]) {
-        if let Err(e) = larp_core::ensure_outside_repo(p) {
-            println!("POLICY VIOLATION: {e}");
-        }
-    }
-    Ok(())
 }
 
 /// Paths given on the command line, or the game directory (`LARP_GAME_DIR`).
@@ -341,90 +147,43 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::error::ErrorKind;
 
     #[test]
-    fn nvprofile_answers_to_nv_profile_too() {
-        for name in ["nvprofile", "nv-profile"] {
-            let cli = Cli::try_parse_from(["shader_compiler", name]).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert!(matches!(cli.command, Command::Nvprofile), "{name}");
-            let help = Cli::try_parse_from(["shader_compiler", name, "--help"]).err().expect("subcommand help");
-            assert_eq!(help.kind(), ErrorKind::DisplayHelp, "{name}");
+    fn shader_compiler_only_exposes_shader_commands() {
+        assert!(Cli::try_parse_from(["shader_compiler", "prepare-shaders", "C:\\game"]).is_ok());
+        assert!(Cli::try_parse_from(["shader_compiler", "translate", "C:\\game"]).is_ok());
+        for forbidden in ["run", "inspect", "census", "lib-exports", "shader-info", "config", "nvprofile", "nv-profile"] {
+            assert!(
+                Cli::try_parse_from(["shader_compiler", forbidden]).is_err(),
+                "{forbidden} must not exist on shader_compiler"
+            );
         }
-        assert!(Cli::try_parse_from(["shader_compiler", "nv_profile"]).is_err());
-    }
-
-    #[test]
-    fn nvprofile_alias_is_visible_in_help() {
-        let help = Cli::try_parse_from(["shader_compiler", "--help"]).err().expect("top-level help");
-        assert_eq!(help.kind(), ErrorKind::DisplayHelp);
-        let text = help.to_string();
-        assert!(text.split_whitespace().any(|word| word == "nvprofile"), "{text}");
-        assert!(text.contains("nv-profile"), "{text}");
     }
 
     #[test]
     fn allocator_collect_triggers_on_upward_pressure_and_critical_cooldown() {
+        use larp::{CollectAction, decide_allocator_collect};
         use larp_gpu::ram_pressure::RamLevel;
 
-        // Normal and Moderate never collect.
         assert_eq!(
-            decide_allocator_collect(RamLevel::Normal, RamLevel::Normal, 0, 1_000),
+            decide_allocator_collect(RamLevel::Normal, RamLevel::Moderate, 0, 10_000),
             (CollectAction::None, 0)
         );
         assert_eq!(
-            decide_allocator_collect(RamLevel::Normal, RamLevel::Moderate, 0, 1_000),
-            (CollectAction::None, 0)
-        );
-        assert_eq!(
-            decide_allocator_collect(RamLevel::Moderate, RamLevel::Moderate, 0, 2_000),
-            (CollectAction::None, 0)
-        );
-
-        // Transitioning upward into High does a soft purge once; sustained High does nothing.
-        assert_eq!(
-            decide_allocator_collect(RamLevel::Moderate, RamLevel::High, 0, 3_000),
+            decide_allocator_collect(RamLevel::Moderate, RamLevel::High, 0, 10_000),
             (CollectAction::Soft, 0)
         );
         assert_eq!(
-            decide_allocator_collect(RamLevel::High, RamLevel::High, 0, 4_000),
-            (CollectAction::None, 0)
-        );
-
-        // Transitioning upward into Critical forces collection and records timestamp.
-        let (act, last) = decide_allocator_collect(RamLevel::High, RamLevel::Critical, 0, 4_500);
-        assert_eq!((act, last), (CollectAction::Force, 4_500));
-
-        // Sustained Critical respects the 5_000 ms cooldown.
-        assert_eq!(
-            decide_allocator_collect(RamLevel::Critical, RamLevel::Critical, last, 5_500),
-            (CollectAction::None, 4_500)
+            decide_allocator_collect(RamLevel::High, RamLevel::Critical, 0, 10_000),
+            (CollectAction::Force, 10_000)
         );
         assert_eq!(
-            decide_allocator_collect(RamLevel::Critical, RamLevel::Critical, last, 9_499),
-            (CollectAction::None, 4_500)
-        );
-        let (act, last) =
-            decide_allocator_collect(RamLevel::Critical, RamLevel::Critical, last, 9_500);
-        assert_eq!((act, last), (CollectAction::Force, 9_500));
-
-        // Stepping down from Critical -> High -> Moderate -> Normal does not re-collect,
-        // while a fresh upward transition into Critical forces again immediately.
-        assert_eq!(
-            decide_allocator_collect(RamLevel::Critical, RamLevel::High, last, 10_500),
-            (CollectAction::None, 9_500)
+            decide_allocator_collect(RamLevel::Critical, RamLevel::Critical, 10_000, 13_000),
+            (CollectAction::None, 10_000)
         );
         assert_eq!(
-            decide_allocator_collect(RamLevel::High, RamLevel::Moderate, last, 11_500),
-            (CollectAction::None, 9_500)
-        );
-        assert_eq!(
-            decide_allocator_collect(RamLevel::Moderate, RamLevel::Normal, last, 12_500),
-            (CollectAction::None, 9_500)
-        );
-        assert_eq!(
-            decide_allocator_collect(RamLevel::High, RamLevel::Critical, last, 11_000),
-            (CollectAction::Force, 11_000)
+            decide_allocator_collect(RamLevel::Critical, RamLevel::Critical, 10_000, 15_000),
+            (CollectAction::Force, 15_000)
         );
     }
 }

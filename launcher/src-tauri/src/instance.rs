@@ -13,7 +13,7 @@ use tauri::{AppHandle, Manager, async_runtime};
 use crate::{process, quick_play, settings};
 
 const RESTART: &str = "--after-update=";
-const RESERVED: &str = "VODKA is restarting after an update. Try again in a moment.";
+const RESERVED: &str = "JULIA-NG is restarting after an update. Try again in a moment.";
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 // Linux flock survives a concurrent fork until the child reaches exec, even
@@ -94,7 +94,7 @@ fn wait_for(lock: &File) -> Result<()> {
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(TryLockError::WouldBlock) => {
-                bail!("VODKA did not finish starting or restarting. Try again.")
+                bail!("JULIA-NG did not finish starting or restarting. Try again.")
             }
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
@@ -167,7 +167,7 @@ fn register(
     plugin(owner)?;
     ensure!(
         owner,
-        "VODKA is already running. Open its existing window to continue."
+        "JULIA-NG is already running. Open its existing window to continue."
     );
     if restart.is_some() {
         fs::remove_file(dir.join("restart"))?;
@@ -342,7 +342,7 @@ mod tests {
 
     #[test]
     fn a_second_process_with_its_own_owner_cannot_enter_a_shared_read_only_install() {
-        const SHARED: &str = "VODKA_TEST_SHARED_INSTALL";
+        const SHARED: &str = "JULIA_TEST_SHARED_INSTALL";
         let user = tempfile::tempdir().unwrap();
         let _owner = register(user.path(), None, |_| Ok(())).unwrap();
         if let Some(path) = std::env::var_os(SHARED) {
@@ -351,7 +351,7 @@ mod tests {
             return;
         }
         let install = tempfile::tempdir().unwrap();
-        let path = install.path().join(".vodka-install.lock");
+        let path = install.path().join(".julia-install.lock");
         fs::write(&path, []).unwrap();
         let initial = path.metadata().unwrap().permissions();
         let mut permissions = initial.clone();
@@ -429,7 +429,7 @@ mod tests {
     fn separate_processes_cannot_claim_the_running_owner() {
         // Exercise actual OS process locks without a webview, D-Bus or the
         // live launcher. The no-op plugin simulates failed IPC delivery.
-        const CHILD_DIR: &str = "VODKA_TEST_INSTANCE_DIRECTORY";
+        const CHILD_DIR: &str = "JULIA_TEST_INSTANCE_DIRECTORY";
         if let Some(path) = std::env::var_os(CHILD_DIR) {
             let mut forwarded = false;
             let result = register(Path::new(&path), None, |_| {

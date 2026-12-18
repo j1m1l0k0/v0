@@ -200,7 +200,7 @@ mod tests {
     #[test]
     fn packed_records_precede_raw_and_can_stop_both_scan_paths() -> io::Result<()> {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let path = std::env::temp_dir().join(format!("vodka-mixed-{}-{nonce}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("julia-mixed-{}-{nonce}", std::process::id()));
         for padding in [0, BLOCK] {
             let mut data = raw(1, 32);
             data.extend_from_slice(PACKED);

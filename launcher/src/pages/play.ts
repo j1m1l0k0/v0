@@ -128,7 +128,7 @@ function isPlaying(): boolean {
 
 function playHeading(): [string, string] {
   if (isPlaying()) return [t('Playing'), t('Changes here apply the next time you start the game. Press F10 in game to change settings now.')]
-  if (showFirstRun()) return [t('Set up VODKA'), firstRunSubtitle()]
+  if (showFirstRun()) return [t('Set up JULIA-NG'), firstRunSubtitle()]
   if (state.process?.active && state.process.kind === 'shaders') {
     return [t('Preparing shaders'), playWhenDone()
       ? t('The game starts when preparation finishes.')
@@ -258,7 +258,7 @@ function renderPlay(): string {
     <div class="play-stack">
       <section id="crash-card" tabindex="-1" aria-labelledby="crash-title" hidden></section>
       ${setup ? renderFirstRunSetup() : ''}
-      <div class="update-banner" id="update-banner" role="region" aria-label="${tx('VODKA update')}" hidden></div>
+      <div class="update-banner" id="update-banner" role="region" aria-label="${tx('JULIA-NG update')}" hidden></div>
       <div class="callout" id="shader-result" hidden>
         <p class="callout-text" id="shader-result-text" role="status"></p>
         <button type="button" class="btn sm ghost" data-action="dismiss-shader-result">${tx('Dismiss')}</button>

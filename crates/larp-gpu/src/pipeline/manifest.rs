@@ -5,9 +5,9 @@
 //! describing its host pipeline (`HostPipeline::new`) to learn that name.
 //!
 //! Ported from LarpCity (`gamingwithhomie69/larpcity` `pipeline/manifest.rs`,
-//! GPL-3.0-or-later) and adapted to VODKA's shader-cache identity and runtime
+//! GPL-3.0-or-later) and adapted to JULIA-NG's shader-cache identity and runtime
 //! switches. Per-identity storage adapted from wh0am-i
-//! (skuza-oss/vodka#1314).
+//! (j1m1l0k0/v0#1314).
 //!
 //! A blob's name is a hash of the host description, which follows from the
 //! title pipeline's key only for one build of everything between them: the
@@ -750,7 +750,7 @@ fn core_runtime_path() -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
     const ROOM: usize = 32_768;
-    let wide: Vec<u16> = "vodka_core.dll".encode_utf16().chain(Some(0)).collect();
+    let wide: Vec<u16> = "julia_core.dll".encode_utf16().chain(Some(0)).collect();
     // SAFETY: NUL-terminated wide module name; takes no module reference.
     let handle = unsafe { GetModuleHandleW(wide.as_ptr()) };
     if handle.is_null() {

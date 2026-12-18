@@ -3,7 +3,7 @@ import { actionbar, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip
 import { applyGraphicsPreset } from './graphics-presets'
 import { setPlayWhenDone } from './preparation'
 import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, showPreviousVersions, showUpdate, updateLocksClose, updateMenu } from './updates'
-import { icons, pathsReady } from './controls'
+import { icons, pathsReady, settingsTabs } from './controls'
 import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback'
 import { setLanguage, t } from './i18n'
 import { updateCrashCard } from './pages/crash-card'
@@ -74,6 +74,7 @@ const pages: Record<Tab, { label: string; icon: string; page: Page }> = {
 }
 
 const app = document.querySelector<HTMLDivElement>('#app')!
+let clockTimer: number | undefined
 
 function getPageTitleHtml(): string {
   return esc(state.tab === 'Play' ? playHeading()[0] : t(state.tab))
@@ -91,7 +92,7 @@ function getTopbarSubtitle(): string {
     case 'Mods':
       return t('Changes apply the next time you play.')
     case 'Saves':
-      return t('VODKA backs up your saves before every import or update.')
+      return t('JULIA-NG backs up your saves before every import or update.')
     case 'Logs':
       return ''
   }
@@ -136,7 +137,7 @@ function updateSystemBadge(): void {
 
 function updateChrome(): void {
   syncRunnerControls()
-  for (const btn of document.querySelectorAll<HTMLButtonElement>('.rail-nav [role="tab"][data-tab]')) {
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[role="tab"][data-tab]')) {
     const selected = btn.dataset.tab === state.tab
     btn.setAttribute('aria-selected', String(selected))
     btn.tabIndex = selected ? 0 : -1
@@ -681,40 +682,6 @@ function mountShell(): void {
       </div>
 
       <div class="shell">
-        <aside class="rail" aria-label="${tx('Launcher navigation')}">
-          <div class="wordmark" data-tauri-drag-region aria-label="VODKA ${tx('by skuza')}">
-            <span class="wordmark-name" data-tauri-drag-region>VODKA</span>
-            <span class="wordmark-by" data-tauri-drag-region>${tx('by skuza')}</span>
-          </div>
-          <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="${tx('Primary views')}">
-            ${Object.entries(pages).map(
-              ([id, item]) => `
-              <button type="button" class="nav-item" id="tab-${id}" role="tab"
-                data-tab="${id}" title="${tx(item.label)}" aria-controls="pane" aria-selected="${id === state.tab}">
-                ${item.icon}
-                <span class="nav-label">${tx(item.label)}</span>
-                <span class="nav-meta">
-                  ${id === 'System' ? '<span class="nav-pill" id="nav-badge-system" aria-hidden="true" hidden>0</span>' : ''}
-                  ${id === 'Logs' ? '<span class="dot live" id="nav-dot-console" hidden></span>' : ''}
-                </span>
-              </button>`,
-            ).join('')}
-          </nav>
-          <div class="rail-footer">
-            <div class="rail-links">
-              <button type="button" class="rail-link fluxer" data-action="open-link" data-link="fluxer" title="${tx('Join the VODKA server on Fluxer')}">
-                <span class="rail-link-icon">${icons.fluxer}</span>
-                <span class="rail-link-text"><strong>${tx('Join Fluxer')}</strong><small>${tx('VODKA community')}</small></span>
-              </button>
-              <button type="button" class="rail-link kofi" data-action="open-link" data-link="kofi" title="${tx('Support VODKA on Ko-fi')}">
-                <span class="rail-link-icon">${icons.kofi}</span>
-                <span class="rail-link-text"><strong>${tx('Support VODKA')}</strong><small>${tx('Buy me a Ko-fi')}</small></span>
-              </button>
-            </div>
-            ${updateMenu()}
-          </div>
-        </aside>
-
         <div class="workspace">
           <main class="canvas" id="canvas">
             <div class="canvas-inner">
@@ -733,6 +700,63 @@ function mountShell(): void {
       </div>
 
       ${actionbar()}
+
+      <div class="start-menu" id="start-menu" role="dialog" aria-label="${tx('Start menu')}" hidden>
+        <div class="start-menu-panel">
+          <label class="start-search">
+            ${icons.search ?? ''}
+            <input id="start-search" type="search" placeholder="${tx('Search apps and settings')}" aria-label="${tx('Search')}" autocomplete="off" spellcheck="false" />
+          </label>
+          <div class="start-menu-body">
+            <section class="start-group">
+              <h2 class="start-group-title">${tx('Apps')}</h2>
+              <div class="start-grid" role="tablist" aria-orientation="vertical" aria-label="${tx('Primary views')}">
+                ${Object.entries(pages).map(
+                  ([id, item]) => `
+                  <button type="button" class="start-item" id="tab-${id}" role="tab"
+                    data-tab="${id}" data-label="${tx(item.label)}" title="${tx(item.label)}" aria-controls="pane" aria-selected="${id === state.tab}">
+                    <span class="start-item-icon">${item.icon}</span>
+                    <span class="start-item-label">${tx(item.label)}</span>
+                    <span class="start-item-meta">
+                      ${id === 'System' ? '<span class="nav-pill" id="nav-badge-system" aria-hidden="true" hidden>0</span>' : ''}
+                      ${id === 'Logs' ? '<span class="dot live" id="nav-dot-console" hidden></span>' : ''}
+                    </span>
+                  </button>`,
+                ).join('')}
+              </div>
+            </section>
+            <section class="start-group">
+              <h2 class="start-group-title">${tx('Settings')}</h2>
+              <div class="start-grid start-grid-settings">
+                ${settingsTabs.map(
+                  tab => `
+                  <button type="button" class="start-item start-subitem" data-settings-tab="${tab.id}" data-label="${tx(tab.label)}">
+                    <span class="start-item-label">${tx(tab.label)}</span>
+                  </button>`,
+                ).join('')}
+              </div>
+            </section>
+          </div>
+          <footer class="start-menu-foot">
+            <div class="start-user">
+              <span class="start-avatar" aria-hidden="true">J</span>
+              <span class="start-user-text"><strong>Player</strong><small>${tx('by j1m1l0k0')}</small></span>
+            </div>
+          </footer>
+        </div>
+      </div>
+
+      <div class="taskbar" role="toolbar" aria-label="${tx('Taskbar')}">
+        <button type="button" class="taskbar-start" id="start-button" aria-haspopup="dialog" aria-expanded="false" aria-controls="start-menu" title="${tx('Start')}">
+          <span class="taskbar-start-logo" aria-hidden="true">J</span>
+          <span class="taskbar-start-label">${tx('Start')}</span>
+        </button>
+        <div class="taskbar-tray">
+          <span class="taskbar-clock" id="taskbar-clock" aria-hidden="true"></span>
+          ${updateMenu()}
+        </div>
+      </div>
+
       <div class="update-banner" id="update-progress" role="status" hidden></div>
     </div>
 
@@ -753,6 +777,43 @@ function mountShell(): void {
     setPlayWhenDone((event.target as HTMLInputElement).checked)
     updateChrome()
   }
+  const startMenu = el('start-menu')!
+  const startButton = el<HTMLButtonElement>('start-button')!
+  const setStartOpen = (open: boolean, focus = false): void => {
+    startMenu.hidden = !open
+    startButton.setAttribute('aria-expanded', String(open))
+    if (open && focus) el<HTMLInputElement>('start-search')?.focus()
+  }
+  startButton.onclick = () => setStartOpen(startMenu.hidden, true)
+  startMenu.onclick = event => {
+    const target = event.target as Element
+    const settingsTab = target.closest<HTMLElement>('[data-settings-tab]')
+    if (settingsTab?.dataset.settingsTab) {
+      state.settingsTab = settingsTab.dataset.settingsTab as typeof state.settingsTab
+      setStartOpen(false)
+      selectTab('Settings')
+      return
+    }
+    if (target.closest('[data-tab]')) setStartOpen(false)
+  }
+  el<HTMLInputElement>('start-search')!.oninput = event => {
+    const query = (event.target as HTMLInputElement).value.trim().toLowerCase()
+    for (const item of startMenu.querySelectorAll<HTMLElement>('[data-label]')) {
+      item.hidden = query !== '' && !item.dataset.label!.toLowerCase().includes(query)
+    }
+  }
+  app.onclick = event => {
+    if (startMenu.hidden) return
+    if (!(event.target as Element).closest('#start-menu, #start-button')) setStartOpen(false)
+  }
+  const drawClock = (): void => {
+    const clock = el('taskbar-clock')
+    if (clock) clock.textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  }
+  if (clockTimer !== undefined) clearInterval(clockTimer)
+  drawClock()
+  clockTimer = window.setInterval(drawClock, 30_000)
+
   el('update-menu')!.addEventListener('beforetoggle', drawUpdateUi)
   for (const menu of app.querySelectorAll<HTMLElement>('.action-menu')) {
     menu.onclick = event => {
@@ -765,6 +826,11 @@ function mountShell(): void {
     }
   }
   app.onkeydown = event => {
+    if (event.key === 'Escape' && !startMenu.hidden) {
+      setStartOpen(false)
+      startButton.focus()
+      return
+    }
     if ((event.target as Element).closest('#update-menu, #rail-update-btn, #update-banner, [data-action="previous-versions"]')) guardRepeat(event)
   }
 }

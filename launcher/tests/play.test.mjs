@@ -136,7 +136,7 @@ test('footer has no idle status, can cancel with missing data, and estimates rem
   assert.equal(s.statusText(), '')
   assert.equal(s.playHeading()[0], 'Play')
   s.firstRunPending = true
-  assert.deepEqual([...s.playHeading()], ['Set up VODKA', 'VODKA finds most things on its own.'])
+  assert.deepEqual([...s.playHeading()], ['Set up JULIA-NG', 'JULIA-NG finds most things on its own.'])
   assert.equal(s.statusText(), '')
   s.firstRunPending = false
   s.ready = false

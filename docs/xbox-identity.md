@@ -20,7 +20,7 @@ every privilege granted. Titles reach it through `xgameruntime`'s
 ## Configuration
 
 The launcher owns the profile list and its persistence. The runtime only
-reads the selection, as `LARP_*` variables (the environment, or `vodka.ini`'s
+reads the selection, as `LARP_*` variables (the environment, or `julia.ini`'s
 `[env]` section):
 
 | Variable | Meaning |

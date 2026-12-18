@@ -1,4 +1,4 @@
-//! Queue monitor lifetime regression reported by pLexiiCoGrapher in VODKA #1391.
+//! Queue monitor lifetime regression reported by pLexiiCoGrapher in JULIA-NG #1391.
 use super::*;
 use std::ptr::null_mut;
 use std::sync::mpsc;

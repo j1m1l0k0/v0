@@ -290,7 +290,7 @@ html[dir="rtl"] .console-empty {
 
 .shell {
   display: grid;
-  grid-template-columns: var(--rail-width) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   flex: 1;
   min-height: 0;
   width: 100%;
@@ -2633,10 +2633,10 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 .update-banner-track.indeterminate .update-banner-fill {
   position: absolute;
   width: 35%;
-  animation: vodka-update-slide 1.2s ease-in-out infinite;
+  animation: julia-update-slide 1.2s ease-in-out infinite;
 }
 
-@keyframes vodka-update-slide {
+@keyframes julia-update-slide {
   0% { inset-inline-start: -35%; }
   100% { inset-inline-start: 100%; }
 }

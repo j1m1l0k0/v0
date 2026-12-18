@@ -13,10 +13,10 @@ on:
       - '.github/assets/**'
   workflow_dispatch:
     # A manual run can name the release and add a description to the notes
-    # (for example a themed build: vodka-v0-mp).
+    # (for example a themed build: julia-v0-mp).
     inputs:
       name:
-        description: 'Release title override (for example vodka-v0-mp)'
+        description: 'Release title override (for example julia-v0-mp)'
         required: false
         type: string
       notes:
@@ -66,7 +66,7 @@ jobs:
       - name: Build ID
         run: |
           $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
-          Add-Content -Path $env:GITHUB_ENV -Value "VODKA_BUILD_ID=$($env:GITHUB_SHA.Substring(0, 12))-$stamp" -Encoding ascii
+          Add-Content -Path $env:GITHUB_ENV -Value "JULIA_BUILD_ID=$($env:GITHUB_SHA.Substring(0, 12))-$stamp" -Encoding ascii
       - name: Build version
         run: |
           $manifest = Get-Content -Raw 'launcher\src-tauri\Cargo.toml'
@@ -95,22 +95,22 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}\target\launcher
         run: |
-          $env:VODKA_LAUNCHER_VERSION = $env:RELEASE_VERSION
+          $env:JULIA_LAUNCHER_VERSION = $env:RELEASE_VERSION
           cargo build --release --locked
       - name: Stage portable folder
         run: |
-          $out = Join-Path $env:GITHUB_WORKSPACE 'artifact\vodka-win64'
+          $out = Join-Path $env:GITHUB_WORKSPACE 'artifact\julia-ng-win64'
           New-Item -ItemType Directory -Path $out -Force | Out-Null
           Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'target\release\shader_compiler.exe') $out
-          Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'target\launcher\release\larp-launcher.exe') (Join-Path $out 'vodka-launcher.exe')
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'target\launcher\release\larp-launcher.exe') (Join-Path $out 'julia-launcher.exe')
           Copy-Item -Recurse (Join-Path $env:GITHUB_WORKSPACE 'target\shader-replace') (Join-Path $out 'shader-replace')
       - name: Package release
         run: |
           $dist = Join-Path $env:GITHUB_WORKSPACE 'dist'
           New-Item -ItemType Directory -Path $dist -Force | Out-Null
-          $name = 'vodka-win64.zip'
+          $name = 'julia-ng-win64.zip'
           $zip = Join-Path $dist $name
-          Compress-Archive -Path (Join-Path $env:GITHUB_WORKSPACE 'artifact\vodka-win64\*') -DestinationPath $zip -CompressionLevel Optimal -Force
+          Compress-Archive -Path (Join-Path $env:GITHUB_WORKSPACE 'artifact\julia-ng-win64\*') -DestinationPath $zip -CompressionLevel Optimal -Force
           $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
           Set-Content -Path (Join-Path $dist 'SHA256SUMS.txt') -Value "$hash  $name" -Encoding ascii
       - name: Publish release
@@ -122,7 +122,7 @@ jobs:
           RELEASE_NOTES: ${{ inputs.notes }}
         run: |
           $tag = "v$env:RELEASE_VERSION"
-          $zip = 'vodka-win64.zip'
+          $zip = 'julia-ng-win64.zip'
           $title = "V0IDKA v$env:RELEASE_VERSION"
           # A manual run may name the release and describe it (the dispatch
           # inputs are empty on a push).
@@ -136,7 +136,7 @@ jobs:
           $changes = git log --no-merges --pretty=format:'- %h %s' $range
           $from = if ($prev) { " since $prev" } else { '' }
           $extra = if ($env:RELEASE_NOTES) { "`n`n$env:RELEASE_NOTES" } else { '' }
-          $notes = "## Changes$from`n`n$changes$extra`n`nAutomated build of $env:GITHUB_SHA (build $env:VODKA_BUILD_ID) by j1m1l0k0."
+          $notes = "## Changes$from`n`n$changes$extra`n`nAutomated build of $env:GITHUB_SHA (build $env:JULIA_BUILD_ID) by j1m1l0k0."
           # The notes go through a file: a commit subject with quotes would
           # split them into extra arguments, which gh takes for asset patterns.
           $notesPath = Join-Path $env:RUNNER_TEMP 'release-notes.md'
@@ -155,9 +155,9 @@ jobs:
             --title $title `
             --notes-file $notesPath
       - name: Summary
-        run: 'Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Build ID: ``$env:VODKA_BUILD_ID`` - release ``v$env:RELEASE_VERSION`` - artifact ``vodka-win64`` (shader_compiler.exe, vodka-launcher.exe, shader-replace)."'
+        run: 'Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Build ID: ``$env:JULIA_BUILD_ID`` - release ``v$env:RELEASE_VERSION`` - artifact ``julia-ng-win64`` (shader_compiler.exe, julia-launcher.exe, shader-replace)."'
       - uses: actions/upload-artifact@v4
         with:
-          name: vodka-win64
-          path: artifact/vodka-win64
+          name: julia-ng-win64
+          path: artifact/julia-ng-win64
           retention-days: 14

@@ -1,6 +1,6 @@
 //! Shared title-execution hooks, discrete-GPU translation detours, and
 //! allocator pressure integration used by both `shader_compiler.exe` (`apps/larp`) and
-//! `vodka_core.dll` (`crates/vodka-core`).
+//! `julia_core.dll` (`crates/julia-core`).
 
 pub mod copyback;
 pub mod first_person_fov;

@@ -1,6 +1,6 @@
 //! The Xbox profile this process presents to a title: one local identity,
 //! stable across runs, chosen by the launcher through `LARP_XBOX_*`
-//! environment variables (or `vodka.ini`'s `[env]` section).
+//! environment variables (or `julia.ini`'s `[env]` section).
 //!
 //! The launcher owns the profile list and its persistence; the runtime only
 //! reads the selection. Nothing here writes configuration back.
@@ -132,7 +132,7 @@ pub fn derived_xuid(gamertag: &str) -> u64 {
         return DEFAULT_XUID;
     }
     let normalized = gamertag.trim().to_lowercase();
-    let digest = blake3::hash(format!("vodka-xuid:{normalized}").as_bytes());
+    let digest = blake3::hash(format!("julia-xuid:{normalized}").as_bytes());
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&digest.as_bytes()[..8]);
     u64::from_le_bytes(bytes).max(1)

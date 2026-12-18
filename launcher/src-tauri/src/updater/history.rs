@@ -15,7 +15,7 @@ fn rollback_version(tag: &str) -> Result<SemVer> {
     ensure!(
         version >= parse_semver(FIRST_PAIRED_BUILD).unwrap()
             && version < parse_semver(CURRENT_VERSION).context("Invalid launcher version")?,
-        "Choose an older VODKA release from v{FIRST_PAIRED_BUILD} onward"
+        "Choose an older JULIA-NG release from v{FIRST_PAIRED_BUILD} onward"
     );
     Ok(version)
 }
@@ -149,11 +149,11 @@ pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
 // The checksum authenticates the ZIP against the release metadata. Check the
 // actual payload as well to catch mislabelled or mixed release artifacts.
 pub(super) fn build_stamp(exe: &[u8]) -> Result<&[u8]> {
-    ensure!(exe.starts_with(b"MZ"), "Not a VODKA executable");
+    ensure!(exe.starts_with(b"MZ"), "Not a JULIA-NG executable");
     let mut stamp = None;
-    for (offset, _) in exe.iter().enumerate().filter(|(_, b)| **b == b'V') {
+    for (offset, _) in exe.iter().enumerate().filter(|(_, b)| **b == b'J') {
         let Some(id) = exe[offset..]
-            .strip_prefix(b"VODKA-BUILD-ID:")
+            .strip_prefix(b"JULIA-NG-BUILD-ID:")
             .and_then(|tail| tail.get(..28))
         else {
             continue;
@@ -165,12 +165,12 @@ pub(super) fn build_stamp(exe: &[u8]) -> Result<&[u8]> {
         {
             ensure!(
                 stamp.is_none_or(|prev| prev == id),
-                "Conflicting VODKA build IDs"
+                "Conflicting JULIA-NG build IDs"
             );
             stamp = Some(id);
         }
     }
-    stamp.context("Missing VODKA build ID")
+    stamp.context("Missing JULIA-NG build ID")
 }
 
 // A suffix alone does not prove this is a self-update artifact. The runner
@@ -282,7 +282,7 @@ mod tests {
 
     #[test]
     fn launcher_must_match_tag_and_core_stamp() {
-        let core = b"MZ...VODKA-BUILD-ID:123456789abc-20261212000000;";
+        let core = b"MZ...JULIA-NG-BUILD-ID:123456789abc-20261212000000;";
         let mut exe = core.to_vec();
         for c in "VS_VERSION_INFO\0\0".encode_utf16() {
             exe.extend(c.to_le_bytes());
@@ -294,7 +294,7 @@ mod tests {
         assert!(verify_pair("v0.5.1", core, &exe).is_err());
         exe[20] = b'f';
         assert!(verify_pair("v0.5.0", core, &exe).is_err());
-        assert!(build_stamp(b"MZ...VODKA-BUILD-ID:dev;").is_err());
+        assert!(build_stamp(b"MZ...JULIA-NG-BUILD-ID:dev;").is_err());
     }
 
     #[test]

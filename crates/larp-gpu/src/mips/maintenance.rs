@@ -1,4 +1,4 @@
-//! Adapted from MrHumanRebel's VODKA #947 (LarpCity #5698, 660b25f9,
+//! Adapted from MrHumanRebel's JULIA-NG #947 (LarpCity #5698, 660b25f9,
 //! f886c7f6). An optional worker places destinations without publishing. A loaded
 //! handle can expose its resource directly to a title object, so keep the
 //! switch and the drain together in Host::mips_send. No extra GPU queue.

@@ -1,11 +1,11 @@
 //! Stateless `XCRDAPI.dll` (Xbox DirectStorage) compatibility shim forwarding
-//! `DStorageGetFactory` to `vodka_core.dll`.
+//! `DStorageGetFactory` to `julia_core.dll`.
 #![allow(non_snake_case)]
 
 use core::ffi::c_void;
 
-use vodka_abi::{
-    VODKA_DLL_PROCESS_ATTACH, VodkaBool, VodkaGuid, VodkaHandle, VodkaHresult,
+use julia_abi::{
+    JULIA_DLL_PROCESS_ATTACH, JuliaBool, JuliaGuid, JuliaHandle, JuliaHresult,
 };
 
 /// Minimal loader-lock-safe `DllMain`.
@@ -15,27 +15,27 @@ use vodka_abi::{
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllMain(
-    hinst_dll: VodkaHandle,
+    hinst_dll: JuliaHandle,
     fdw_reason: u32,
     _lpv_reserved: *mut c_void,
-) -> VodkaBool {
-    if fdw_reason == VODKA_DLL_PROCESS_ATTACH {
+) -> JuliaBool {
+    if fdw_reason == JULIA_DLL_PROCESS_ATTACH {
         // SAFETY: valid `HMODULE` passed to `DllMain`.
         unsafe {
-            let _ = vodka_abi::DisableThreadLibraryCalls(hinst_dll);
+            let _ = julia_abi::DisableThreadLibraryCalls(hinst_dll);
         }
     }
     1
 }
 
 /// # Safety
-/// Stateless C-ABI trampoline to `vodka_core.dll!vodka_DStorageGetFactory`.
+/// Stateless C-ABI trampoline to `julia_core.dll!julia_DStorageGetFactory`.
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DStorageGetFactory(
-    iid: *const VodkaGuid,
+    iid: *const JuliaGuid,
     out: *mut *mut c_void,
-) -> VodkaHresult {
-    // SAFETY: direct ABI pass-through to `vodka_core.dll`.
-    unsafe { vodka_abi::vodka_DStorageGetFactory(iid, out) }
+) -> JuliaHresult {
+    // SAFETY: direct ABI pass-through to `julia_core.dll`.
+    unsafe { julia_abi::julia_DStorageGetFactory(iid, out) }
 }

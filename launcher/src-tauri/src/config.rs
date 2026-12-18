@@ -9,12 +9,21 @@ use serde::{Deserialize, Serialize};
 use crate::settings::{self, DEFAULT, SETTINGS};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
+pub const CORE_DLL: &str = "julia_core.dll";
+pub const LEGACY_CORE_DLL: &str = "vodka_core.dll";
 
-/// The runtime executable the launcher drives. Releases ship it beside the
-/// launcher; [`LEGACY_RUNTIME_EXE`] is its former name, still accepted so
-/// existing installs keep working.
+/// The offline shader compiler executable (`Kind::Shaders` only). Gameplay
+/// never uses it: `game_scarlett_master.exe` runs natively through
+/// `julia_core.dll` and the shim DLLs.
 pub const RUNTIME_EXE: &str = "shader_compiler.exe";
 pub const LEGACY_RUNTIME_EXE: &str = "vodka.exe";
+
+/// Whether `dir` holds the DLL runtime (`julia_core.dll` or legacy `vodka_core.dll`).
+pub fn has_core_dll(dir: &Path) -> bool {
+    [CORE_DLL, LEGACY_CORE_DLL]
+        .into_iter()
+        .any(|dll| dir.join(dll).is_file())
+}
 
 /// Whether `name` is the runtime executable under either name. Windows
 /// resolves file names case-insensitively, so this does too.
@@ -65,8 +74,8 @@ pub(crate) fn runtime_exe_from(core: &Path, launcher_dir: Option<&Path>) -> Opti
 }
 
 /// [`runtime_exe`] verified as an absolute, existing `.exe` that is not the
-/// launcher. A title selection without a reachable runtime fails with an
-/// explanation instead of running the title with CLI arguments.
+/// launcher. Used only when `shader_compiler.exe` itself is required
+/// (offline shader compilation).
 pub fn checked_runtime_exe(core: &Path) -> Result<PathBuf> {
     checked_runtime_exe_from(core, launcher_dir().as_deref())
 }
@@ -77,7 +86,7 @@ pub(crate) fn checked_runtime_exe_from(
 ) -> Result<PathBuf> {
     let runtime = runtime_exe_from(core, launcher_dir).with_context(|| {
         format!(
-            "{RUNTIME_EXE} was not found beside {GAME_EXE} or in the launcher folder. Check the VODKA core in Settings → Folders."
+            "{RUNTIME_EXE} was not found beside {GAME_EXE} or in the launcher folder. It is only needed for offline shader compilation."
         )
     })?;
     ensure!(
@@ -85,10 +94,53 @@ pub(crate) fn checked_runtime_exe_from(
             && runtime
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-        "Check the VODKA core in Settings → Folders."
+        "Check the JULIA-NG core in Settings → Folders."
     );
     validate_runner_target(&runtime)?;
     Ok(runtime)
+}
+
+/// Resolves the JULIA-NG installation root (where runtime DLLs, `shader-replace`,
+/// `D3D12`, optional upscaler runtimes, and `mods` live) without requiring
+/// `shader_compiler.exe` when the DLL runtime (`julia_core.dll`) is present.
+pub fn runtime_root(core: &Path) -> Result<PathBuf> {
+    runtime_root_from(core, launcher_dir().as_deref())
+}
+
+pub(crate) fn runtime_root_from(core: &Path, launcher_dir: Option<&Path>) -> Result<PathBuf> {
+    ensure!(
+        absolute(core)?.is_file()
+            && core
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
+        "Check the JULIA-NG core in Settings → Folders."
+    );
+    validate_runner_target(core)?;
+    let core_parent = core
+        .parent()
+        .context("The JULIA-NG runtime needs a parent directory")?;
+    if !is_title_exe(core) {
+        return Ok(core_parent.to_owned());
+    }
+    // When `core` is `game_scarlett_master.exe`, the runtime belongs beside
+    // the title: if `julia_core.dll` is already there, that folder is the
+    // runtime root, even when the launcher folder also holds a copy. Only
+    // fall back to the launcher folder (the distribution source) when the
+    // title folder has no DLL runtime yet.
+    if has_core_dll(core_parent) {
+        return Ok(core_parent.to_owned());
+    }
+    if runtime_exe_in(core_parent).is_some() {
+        return Ok(core_parent.to_owned());
+    }
+    if let Some(dir) = launcher_dir
+        && (has_core_dll(dir) || runtime_exe_in(dir).is_some())
+    {
+        return Ok(dir.to_owned());
+    }
+    anyhow::bail!(
+        "{CORE_DLL} was not found beside {GAME_EXE} or in the launcher folder. Extract the full julia-ng-win64.zip archive."
+    )
 }
 
 pub const THEME_TOKENS: &[&str] = &[
@@ -585,11 +637,14 @@ pub fn validate_runner_target(path: &Path) -> Result<()> {
 
 fn check_runner_names(path: &Path, resolved: Option<&Path>) -> Result<()> {
     const LAUNCHER: &str =
-        "That is the launcher itself. Check the VODKA core in Settings → Folders.";
+        "That is the launcher itself. Check the JULIA-NG core in Settings → Folders.";
     for candidate in std::iter::once(path).chain(resolved) {
         if let Some(name) = candidate.file_name() {
             ensure!(
-                !name.eq_ignore_ascii_case("vodka-launcher.exe")
+                !name.eq_ignore_ascii_case("julia-launcher.exe")
+                    && !name.eq_ignore_ascii_case("JULIA-NG-Launcher.exe")
+                    && !name.eq_ignore_ascii_case("vodka-launcher.exe")
+                    && !name.eq_ignore_ascii_case("VODKA-Launcher.exe")
                     && !name.eq_ignore_ascii_case("larp-launcher.exe"),
                 LAUNCHER
             );
@@ -612,9 +667,9 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
             );
         }
         "larpExe" => {
-            // The selection may be the title executable: it is valid when the
-            // runtime CLI can be resolved beside it or beside the launcher.
-            checked_runtime_exe(path)?;
+            // The title runs natively via `julia_core.dll` (and its shims);
+            // `shader_compiler.exe` is never required to validate or start gameplay.
+            runtime_root(path)?;
         }
         "dataDir" => {
             data_dir(path)?;
@@ -694,7 +749,7 @@ mod tests {
     fn runner_check_uses_both_selected_and_resolved_names() {
         let alias = Path::new("custom-runner.exe");
         let game = Path::new(GAME_EXE);
-        let launcher = Path::new("VODKA-Launcher.exe");
+        let launcher = Path::new("JULIA-NG-Launcher.exe");
         // The title is a valid core selection; the launcher never is.
         assert!(check_runner_names(alias, Some(game)).is_ok());
         assert!(check_runner_names(game, Some(alias)).is_ok());
@@ -735,12 +790,12 @@ mod tests {
         let title_dir = tempfile::tempdir().unwrap();
         let launcher_dir = tempfile::tempdir().unwrap();
         let title = title_dir.path().join(GAME_EXE);
-        let launcher_vodka = launcher_dir.path().join("vodka.exe");
+        let launcher_julia = launcher_dir.path().join("vodka.exe");
         fs::write(&title, b"title").unwrap();
-        fs::write(&launcher_vodka, b"runner").unwrap();
+        fs::write(&launcher_julia, b"runner").unwrap();
         assert_eq!(
             runtime_exe_from(&title, Some(launcher_dir.path())),
-            Some(launcher_vodka)
+            Some(launcher_julia)
         );
         // The current name wins over the legacy one in the launcher folder.
         let launcher_current = launcher_dir.path().join("shader_compiler.exe");
@@ -787,7 +842,7 @@ mod tests {
     #[test]
     fn launcher_executables_are_still_rejected_as_the_core() {
         let dir = tempfile::tempdir().unwrap();
-        for name in ["vodka-launcher.exe", "larp-launcher.exe"] {
+        for name in ["julia-launcher.exe", "larp-launcher.exe"] {
             let launcher = dir.path().join(name);
             fs::write(&launcher, b"launcher").unwrap();
             assert_eq!(runtime_exe_from(&launcher, None), Some(launcher.clone()));
@@ -993,15 +1048,15 @@ mod tests {
     fn migrates_legacy_larp_exe_to_the_runtime_preferring_the_current_name() {
         let dir = tempfile::tempdir().unwrap();
         let legacy = dir.path().join("larp.exe");
-        let vodka = dir.path().join("vodka.exe");
+        let julia = dir.path().join("vodka.exe");
         fs::write(&legacy, b"old").unwrap();
-        fs::write(&vodka, b"legacy").unwrap();
+        fs::write(&julia, b"legacy").unwrap();
         let mut paths = Paths {
             larp_exe: legacy.clone(),
             ..Paths::default()
         };
         assert!(migrate_core_exe(&mut paths, None));
-        assert_eq!(paths.larp_exe, vodka);
+        assert_eq!(paths.larp_exe, julia);
 
         let current = dir.path().join("shader_compiler.exe");
         fs::write(&current, b"current").unwrap();

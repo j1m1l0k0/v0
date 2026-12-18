@@ -1569,12 +1569,23 @@ impl VfsShaderCache {
     /// Stops the writer thread (flushing what is queued).
     pub fn shutdown(self) -> std::result::Result<(), VfsError> {
         match self.backend {
-            ShaderBackend::ReadWrite { store, .. } => {
+            ShaderBackend::ReadWrite { mut store, .. } => {
                 unregister_rw_shader_cache(&store);
-                match Arc::try_unwrap(store) {
-                    Ok(store) => store.shutdown(),
-                    Err(store) => store.flush(),
+                for _ in 0..50 {
+                    match Arc::try_unwrap(store) {
+                        Ok(store) => return store.shutdown(),
+                        Err(shared) => {
+                            store = shared;
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    }
                 }
+                let res = store.flush();
+                *store
+                    .map
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                res
             }
             ShaderBackend::ReadOnly(_) => Ok(()),
         }
@@ -1617,7 +1628,7 @@ mod vfs_cache_tests {
         fn new() -> Self {
             static N: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
-                "vodka-vfs-cache-{}-{}",
+                "julia-vfs-cache-{}-{}",
                 std::process::id(),
                 N.fetch_add(1, Ordering::Relaxed)
             ));

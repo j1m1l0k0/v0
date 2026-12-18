@@ -302,7 +302,7 @@ test('shader preparation modes are available in Advanced and use translated labe
     const labels = field.choices.map(([, label]) => catalog[label])
     assert.ok(labels.every(label => label?.trim()), code)
     assert.equal(new Set(labels).size, 3, code)
-    assert.ok(catalog['Balanced requires a newer VODKA core. Update or choose Fast or Full.']?.includes('VODKA'), code)
+    assert.ok(catalog['Balanced requires a newer JULIA-NG core. Update or choose Fast or Full.']?.includes('JULIA-NG'), code)
   }
 })
 
@@ -400,13 +400,13 @@ function requiredMessages() {
     'platform/windows/checks', 'save_import']
     .map(name => read('../src-tauri/src/' + name + '.rs')).join('\n')
   for (const message of [
-    "Missing shader-replace folder next to shader_compiler.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.",
+    "Missing shader-replace folder next to shader_compiler.exe. Extract the full julia-ng-win64.zip archive (including shader-replace) into one folder.",
     "Downloading official archive",
     "Verifying archive files",
     "Installing verified files",
     "Another launcher operation is in progress",
     "Stop the current operation before importing saves.",
-    "Choose a save folder separate from the current VODKA saves.",
+    "Choose a save folder separate from the current JULIA-NG saves.",
     "Backup already exists. Please retry the import.",
     "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.",
     "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.",
@@ -422,7 +422,7 @@ function requiredMessages() {
   const finished = completion.match(/format!\("([^"]+)", kind\.label\(\)\)/)[1]
   const kindLabels = processSource.match(/fn label\(self\).*?match self \{([^}]+)}/s)[1]
   for (const [, label] of kindLabels.matchAll(/Self::\w+ => "([^"]+)"/g)) required.add(finished.replace('{}', label))
-  const brands = /^(?:Xbox|PlayStation|DLSS|XeSS|FSR|RCAS|CAS|NVIDIA Reflex|VODKA|HDR10|Series [XS]|USB|LS\+RS|[LR][SBT]|[A-Z]|MB|GB|MiB|GiB|(?:vodka|shader_compiler)\.exe)$/
+  const brands = /^(?:Xbox|PlayStation|DLSS|XeSS|FSR|RCAS|CAS|NVIDIA Reflex|JULIA-NG|HDR10|Series [XS]|USB|LS\+RS|[LR][SBT]|[A-Z]|MB|GB|MiB|GiB|(?:julia|shader_compiler)\.exe)$/
   return [...required].filter(key => /[a-z]/i.test(key) && !brands.test(key))
 }
 
@@ -506,13 +506,13 @@ test('startup recovery renders localized notices and opens only the relevant des
     assert.equal(skipped.actions[0].action, 'open-logs')
   }
   assert.deepEqual(calls, [])
-  const init = 'VODKA could not initialize Direct3D 12 ({0}). See launcher.log for details.'
+  const init = 'JULIA-NG could not initialize Direct3D 12 ({0}). See launcher.log for details.'
   for (const code of ['en', ...languages]) {
     await setLanguage(code, null)
     for (const [startupError, expected, hex] of [
       [{ d3d12: 0x8007000E }, init, '0x8007000E'],
       [{ d3d12: 0x887A0004 }, init, '0x887A0004'],
-      ['enhancedBarriers', 'VODKA requires Direct3D 12 enhanced barriers, which are unavailable on the selected GPU (0x887A0004).', '0x887A0004'],
+      ['enhancedBarriers', 'JULIA-NG requires Direct3D 12 enhanced barriers, which are unavailable on the selected GPU (0x887A0004).', '0x887A0004'],
     ]) {
       const { text, actions } = state.refineFailureNotice({ kind: 'play', startupError, message: 'Play ended with exit code 1' })
       const localized = t(expected, hex)
@@ -530,7 +530,7 @@ test('startup recovery renders localized notices and opens only the relevant des
       assert.deepEqual(calls.splice(0), ['open_logs'])
     }
   }
-  const line = { source: 'stderr', timestamp: '12:00', text: 'Error: VODKA could not initialize Direct3D 12 (0x8007000E).' }
+  const line = { source: 'stderr', timestamp: '12:00', text: 'Error: JULIA-NG could not initialize Direct3D 12 (0x8007000E).' }
   assert.equal(state.createLogRowElement(line).children[2].textContent, line.text)
   assert.equal(state.formatPlainLog(line), '[12:00] [stderr] ' + line.text + '\n')
   state.wireEvents()
@@ -589,8 +589,8 @@ test('startup recovery renders localized notices and opens only the relevant des
   await state.runAction(state.notice.actions[1].action)
   assert.deepEqual(calls, ['picker', ['gameDir', 'F:/supported'], 'open_logs'])
   for (const message of [
-    'Play ended with exit code 1', 'internal VODKA error: 0x887E0003', 'D3D12 XDXR Error:',
-    'title said: ' + line.text, 'Error: VODKA requires Direct3D 12 enhanced barriers (0x887A0004).',
+    'Play ended with exit code 1', 'internal JULIA-NG error: 0x887E0003', 'D3D12 XDXR Error:',
+    'title said: ' + line.text, 'Error: JULIA-NG requires Direct3D 12 enhanced barriers (0x887A0004).',
   ]) {
     const result = state.refineFailureNotice({ message, startupError: null })
     assert.equal(result.text, message)
@@ -661,8 +661,8 @@ test('save import results and option changes render localized, escaped labels', 
     const imported = t('Imported {0} save files.', '3')
     for (const [raw, expected] of [
       ['Imported 3 save files.', imported],
-      ['Imported 3 save files. Your previous VODKA saves were kept in ' + path + '.',
-        imported + t(' Your previous VODKA saves were kept in {0}.', path)],
+      ['Imported 3 save files. Your previous JULIA-NG saves were kept in ' + path + '.',
+        imported + t(' Your previous JULIA-NG saves were kept in {0}.', path)],
       ['No story saves in ' + path, t('No story saves in {0}', path)],
       ['Unusable save containers: Player, SARC0000. Choose another backup.',
         t('Unusable save containers: {0}. Choose another backup.', 'Player, SARC0000')],
@@ -803,7 +803,7 @@ test('catalogs cover launcher controls, messages and runtime descriptions', asyn
     assert.notEqual(backendText('The cache folder does not exist yet. Prepare shaders first.'), 'The cache folder does not exist yet. Prepare shaders first.')
     assert.notEqual(backendText('The game could not read packs.rpf. Verify your game files and try again.'), 'The game could not read packs.rpf. Verify your game files and try again.')
     assert.equal(backendText('untouched diagnostic 0x1234'), 'untouched diagnostic 0x1234')
-    const trap = 'VODKA could not resolve the import libHttpClient.GDK.dll!HCInitialize (0xC0000409). See launcher.log for details.'
+    const trap = 'JULIA-NG could not resolve the import libHttpClient.GDK.dll!HCInitialize (0xC0000409). See launcher.log for details.'
     const translated = backendText(trap)
     assert.notEqual(translated, trap, code)
     assert.ok(translated.includes('libHttpClient.GDK.dll!HCInitialize') && translated.includes('0xC0000409'), code)
@@ -847,9 +847,9 @@ test('Bindings: saving a stale edit explains how to recover in each language', a
 test('Play: the missing shader-replace launch error is localized and keeps its path', async () => {
   const literal = /"(Missing 'shader-replace' folder next to shader_compiler\.exe \(\{\}\)\.[^"]*)"/.exec(read('../src-tauri/src/process/environment.rs'))?.[1]
   assert.ok(literal, 'The launch environment no longer sends this message')
-  const path = 'F:\\Games (SSD)\\VODKA\\shader-replace'
+  const path = 'F:\\Games (SSD)\\JULIA-NG\\shader-replace'
   const message = literal.replace('{}', path)
-  const key = 'Missing shader-replace folder next to shader_compiler.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.'
+  const key = 'Missing shader-replace folder next to shader_compiler.exe. Extract the full julia-ng-win64.zip archive (including shader-replace) into one folder.'
   await setLanguage('en', null)
   assert.equal(backendText(message), message)
   for (const code of languages) {
@@ -872,7 +872,7 @@ test('Play: the first shader scan line is not shown as raw tool output', async (
 test('Updater: a failed download is not shown as a download in progress', async () => {
   // main.rs formats the context chain as "outer: cause" in its IPC reply.
   const contexts = [...read('../src-tauri/src/updater.rs').matchAll(/\.context\("(Downloading [^"]+)"\)/g)].map(match => match[1])
-  assert.ok(contexts.includes('Downloading SHA256SUMS.txt') && contexts.includes('Downloading vodka-win64.zip'))
+  assert.ok(contexts.includes('Downloading SHA256SUMS.txt') && contexts.includes('Downloading julia-ng-win64.zip'))
   const cause = 'error sending request for url (https://example.invalid/file)'
   for (const code of languages) {
     await setLanguage(code, null)
@@ -916,7 +916,7 @@ test('every updater progress line is shown in the selected language', async () =
       const sent = message.replace('{}', '0.7.1')
       assert.notEqual(backendText(sent), sent, code + ' shows the English line: ' + sent)
     }
-    assert.equal(backendText(restart), t('Updated to v{0} — restarting VODKA…', '0.7.1'), code)
+    assert.equal(backendText(restart), t('Updated to v{0} — restarting JULIA-NG…', '0.7.1'), code)
   }
   await setLanguage('en', null)
 })

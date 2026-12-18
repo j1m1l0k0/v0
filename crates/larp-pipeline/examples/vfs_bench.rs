@@ -39,7 +39,7 @@ const MASK: ShaderFeatures = ShaderFeatures::GFX10_BASE
     .union(ShaderFeatures::DXIL_EMIT);
 
 fn main() {
-    let root = std::env::temp_dir().join(format!("vodka-vfs-bench-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("julia-vfs-bench-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
 

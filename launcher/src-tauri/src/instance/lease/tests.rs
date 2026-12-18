@@ -46,8 +46,8 @@ fn wait_until(mut done: impl FnMut() -> bool) {
 
 #[test]
 fn surviving_child_excludes_play_update_and_new_owner_after_supervisor_crash() {
-    const ROLE: &str = "VODKA_TEST_LEASE_ROLE";
-    const DIR: &str = "VODKA_TEST_LEASE_DIR";
+    const ROLE: &str = "JULIA_TEST_LEASE_ROLE";
+    const DIR: &str = "JULIA_TEST_LEASE_DIR";
     let command = |role: &str, dir: &Path| {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args(["--exact", std::thread::current().name().unwrap()])

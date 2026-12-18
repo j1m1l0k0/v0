@@ -1991,7 +1991,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         force_stereo_rva: 0x9AE_A534,
     }),
-    // SlyWater (vodka #930), from larpcity/larp #211. After taking the lock
+    // SlyWater (julia #930), from larpcity/larp #211. After taking the lock
     // at +0x4B40, the mixer tests [rdi+0x52C]. The original JE skips the
     // unlock. The normal exit passes the same manager in RCX to +0x4D9DAB0.
     audio_mix_unlock: Some(Load {

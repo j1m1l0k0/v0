@@ -163,18 +163,29 @@ pub(super) fn build(
     write: bool,
 ) -> Result<Command> {
     let paths = &config.paths;
-    // The saved core may be the title executable. Play starts the title
-    // itself; every other action executes the runtime CLI that resolves for
-    // the selection, never the title with CLI arguments.
-    let runtime = config::runtime_exe(&paths.larp_exe);
+    // Play starts `game_scarlett_master.exe` natively (its runtime is
+    // `julia_core.dll` and the shim DLLs); `shader_compiler.exe` is only
+    // resolved and executed for offline shader compilation (`Kind::Shaders`).
+    let title_exe;
+    let runtime;
     let program = match kind {
-        Kind::Play => paths.larp_exe.as_path(),
-        _ => runtime.as_deref().with_context(|| {
-            format!(
-                "{} was not found beside the title or in the launcher folder. Check the VODKA core in Settings → Folders.",
-                config::RUNTIME_EXE
-            )
-        })?,
+        Kind::Play => {
+            if !paths.game_dir.as_os_str().is_empty() {
+                title_exe = paths.game_dir.join(config::GAME_EXE);
+                title_exe.as_path()
+            } else {
+                paths.larp_exe.as_path()
+            }
+        }
+        _ => {
+            runtime = config::runtime_exe(&paths.larp_exe);
+            runtime.as_deref().with_context(|| {
+                format!(
+                    "{} was not found beside the title or in the launcher folder. It is required to compile shaders offline.",
+                    config::RUNTIME_EXE
+                )
+            })?
+        }
     };
     config::validate_runner_target(program)?;
     if let Some(reason) = crate::cpu::incompatibility(program) {
@@ -185,7 +196,7 @@ pub(super) fn build(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    child.env("LARP_LOG", "info").env("NO_COLOR", "1");
+    child.env("LARP_LOG", "warn").env("NO_COLOR", "1");
     if kind == Kind::Profile {
         return Ok(child);
     }
@@ -214,7 +225,7 @@ pub(super) fn build(
         );
         #[cfg(windows)]
         anyhow::bail!(
-            "Missing 'shader-replace' folder next to shader_compiler.exe ({}). Extract the full vodka-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
+            "Missing 'shader-replace' folder next to shader_compiler.exe ({}). Extract the full julia-ng-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
             root.join("shader-replace").display()
         );
     };
@@ -505,8 +516,8 @@ pub(super) fn build(
         .env("LARP_XBOX_PROFILE_ID", config.xbox.profile_id.trim());
     if kind == Kind::Play && !crate::platform::WRAPPED {
         // Play starts the title directly on Windows. The console model and
-        // the memory budgets go through the environment vodka_core reads
-        // (`configuration::apply_runtime_env`), as vodka.ini's [runtime]
+        // the memory budgets go through the environment julia_core reads
+        // (`configuration::apply_runtime_env`), as julia.ini's [runtime]
         // values do; only the title's own arguments stay on its command line.
         child.env("LARP_CONSOLE", &launch.console);
         if let Some(mb) = launch.stream_budget {

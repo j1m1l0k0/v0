@@ -531,7 +531,7 @@ impl Queue {
 
     /// Delivers `task` unless the queue was terminated; returns `Err(task)` if terminated.
     fn deliver(self: &Arc<Self>, port: u32, task: ScheduledTask) -> Result<(), ScheduledTask> {
-        // Adapted from pLexiiCoGrapher's VODKA #1391. Immediate dispatch or
+        // Adapted from pLexiiCoGrapher's JULIA-NG #1391. Immediate dispatch or
         // a fast worker can release the task's reservation inside submit.
         // Keep termination from overtaking even the monitor snapshot.
         let Some(_monitor_work) = self.accounting.try_acquire_work() else {
@@ -873,7 +873,7 @@ const OP_GET_RESULT: u32 = 2;
 const OP_CANCEL: u32 = 3;
 const OP_CLEANUP: u32 = 4;
 
-// Provider overlap reported by pLexiiCoGrapher in VODKA #1391. As in
+// Provider overlap reported by pLexiiCoGrapher in JULIA-NG #1391. As in
 // libHttpClient's AsyncLib, the provider (including XAsyncRun) gets a stable
 // copy. Only the completion routine receives the caller's recyclable block.
 struct ProviderBlock(UnsafeCell<AsyncBlock>);
@@ -1442,7 +1442,7 @@ pub fn pending_with(
     })
 }
 
-// Adapted from pLexiiCoGrapher's VODKA #1391. Cancellation can release the
+// Adapted from pLexiiCoGrapher's JULIA-NG #1391. Cancellation can release the
 // provider's reference and recycle the block while the dialog is still open.
 fn spawn_pending_with(
     block: *mut AsyncBlock,

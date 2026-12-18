@@ -325,7 +325,7 @@ fn submit_cut(this: This, lists: &[This]) {
 }
 
 /// `LARP_SUBMIT_AHEAD` (`crate::submitahead`): detached title submission sent on the layer thread.
-/// Ported from LarpCity PR #5706 (GPL-3.0-or-later), adapted to VODKA's
+/// Ported from LarpCity PR #5706 (GPL-3.0-or-later), adapted to JULIA-NG's
 /// queue (`VecDeque<Held>` with the `WAITING_LEN` mirror).
 pub(crate) struct Ahead {
     queue: usize,

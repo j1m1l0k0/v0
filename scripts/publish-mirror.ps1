@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-Copies a GitHub release of VODKA to the git.gtahub.st mirror (Forgejo), which the launcher's updater uses when GitHub is down.
+Copies a GitHub release of JULIA-NG to the git.gtahub.st mirror (Forgejo), which the launcher's updater uses when GitHub is down.
 
 .DESCRIPTION
-Pushes main and all tags to https://git.gtahub.st/skuza/vodka, creates the release for -Tag with the
-GitHub release's title and notes (unless it exists), and uploads vodka-win64.zip and SHA256SUMS.txt
-from -Dist. VODKA-Setup.exe and vodka-linux-x86_64.tar.gz are included when listed in SHA256SUMS.txt.
+Pushes main and all tags to https://github.com/j1m1l0k0/v0, creates the release for -Tag with the
+GitHub release's title and notes (unless it exists), and uploads julia-ng-win64.zip and SHA256SUMS.txt
+from -Dist. JULIA-NG-Setup.exe and julia-linux-x86_64.tar.gz are included when listed in SHA256SUMS.txt.
 Each artifact is checked against its own checksum before anything is uploaded.
 
 The token is read from the file named by -TokenFile or from $env:GTAHUB_TOKEN. It needs the scopes
@@ -23,8 +23,8 @@ param(
     [Parameter(Mandatory)][string]$Tag,
     [string]$Dist = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist'),
     [string]$TokenFile = '',
-    [string]$Owner = 'skuza',
-    [string]$Repo = 'vodka',
+    [string]$Owner = 'j1m1l0k0',
+    [string]$Repo = 'julia',
     [switch]$CheckAssets
 )
 $ErrorActionPreference = 'Stop'
@@ -32,10 +32,10 @@ $ErrorActionPreference = 'Stop'
 $sums = Join-Path $Dist 'SHA256SUMS.txt'
 $lines = @(Get-Content -LiteralPath $sums)
 $assets = @()
-foreach ($name in 'vodka-win64.zip', 'VODKA-Setup.exe', 'vodka-linux-x86_64.tar.gz') {
+foreach ($name in 'julia-ng-win64.zip', 'JULIA-NG-Setup.exe', 'julia-linux-x86_64.tar.gz') {
     $escaped = [regex]::Escape($name)
     $entries = @($lines -cmatch "(^|[ \t])\*?$escaped[ \t]*$")
-    if ($entries.Count -eq 0 -and $name -ne 'vodka-win64.zip') { continue }
+    if ($entries.Count -eq 0 -and $name -ne 'julia-ng-win64.zip') { continue }
     if ($entries.Count -ne 1 -or $entries[0] -cnotmatch "^([0-9a-fA-F]{64})[ \t]+\*?$escaped[ \t]*$") {
         throw "Expected one SHA256SUMS.txt entry for $name."
     }
@@ -60,7 +60,7 @@ $api = "https://git.gtahub.st/api/v1/repos/$Owner/$Repo"
 $root = Split-Path -Parent $PSScriptRoot
 
 # Validate the source release before making any change on the mirror.
-$ghJson = gh release view $Tag -R skuza-oss/vodka --json tagName,name,body
+$ghJson = gh release view $Tag -R j1m1l0k0/v0 --json tagName,name,body
 if ($LASTEXITCODE -ne 0 -or -not $ghJson) {
     throw "Could not read the GitHub release $Tag (gh exit $LASTEXITCODE)."
 }

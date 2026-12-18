@@ -50,7 +50,7 @@ test('first install keeps optional steps on Play without blocking it or requirin
   assert.equal(s.showFirstRun(), true)
   assert.equal(s.firstRunReady(), true)
   assert.equal(s.firstRunPlayHint(), 'Finish setup to play')
-  assert.equal(s.firstRunSubtitle(), 'VODKA finds most things on its own.')
+  assert.equal(s.firstRunSubtitle(), 'JULIA-NG finds most things on its own.')
   const html = s.renderFirstRunSetup()
   assert.equal(html.match(/<li /g).length, 4)
   assert.equal(html.match(/aria-current="step"/g).length, 1)
@@ -302,10 +302,10 @@ test('shortcut actions wait for pending settings, prevent double clicks and repo
   flush.resolve()
   await creating
   assert.deepEqual(calls, ['create'])
-  assert.equal(s.toast.textContent, 'Shortcut "VODKA" created on the desktop')
+  assert.equal(s.toast.textContent, 'Shortcut "JULIA-NG" created on the desktop')
   s.createDesktopShortcut = async () => 'updated'
   await s.editShortcut('create', () => {})
-  assert.equal(s.toast.textContent, 'Shortcut "VODKA" updated on the desktop')
+  assert.equal(s.toast.textContent, 'Shortcut "JULIA-NG" updated on the desktop')
   for (const [result, expected] of [['removed', 'Desktop shortcut removed'], ['absent', 'No quick-play shortcut found']]) {
     s.removeDesktopShortcut = async () => result
     await s.editShortcut('remove', () => {})

@@ -351,7 +351,7 @@ impl File {
 // system memory on Blackwell with the 616-620 Windows drivers (#552, #576).
 const SHADOW: ReplacementKey = (ReplacementHash(0x191e_caed_66ee_a3b1), "compute");
 
-// iws322112 via lucasreis1 (vodka-rdna #51) and m0rsec (VODKA #1192,
+// iws322112 via lucasreis1 (vodka-rdna #51) and m0rsec (JULIA-NG #1192,
 // RX 7900 GRE on RADV). The portable CS_FormulaOperation uses the
 // null slot and shared constant-buffer view from view_heap_layout.hlsli.
 const FACE_RIG: ReplacementKey = (ReplacementHash(0x0aa7_9340_9479_4dbf), "compute");
@@ -1048,7 +1048,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         tracing::warn!(
             file = %file.path.display(),
             "shader replacement refused: {why}. \
-             Using the translation. Reinstall with VODKA-Setup.exe or extract the full vodka-win64.zip."
+             Using the translation. Reinstall with JULIA-NG-Setup.exe or extract the full julia-ng-win64.zip."
         );
         false
     });
@@ -2070,7 +2070,7 @@ mod tests {
 
     fn packaged_dir() -> std::path::PathBuf {
         std::env::var_os("LARP_SHADER_REPLACE").map(std::path::PathBuf::from).unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/vodka-win64/shader-replace")
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/julia-ng-win64/shader-replace")
         })
     }
 

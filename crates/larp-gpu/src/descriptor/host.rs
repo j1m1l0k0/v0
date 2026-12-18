@@ -2554,7 +2554,7 @@ impl HostHeap {
             }
             return Mirrored::Resolved(None);
         }
-        // Original VODKA lock-free fast path for already-published draw slots:
+        // Original JULIA-NG lock-free fast path for already-published draw slots:
         // avoids serializing all translator threads on `self.made` mutex when
         // the slot is unchanged (`for_draw && !again`).
         #[cfg(not(feature = "diagnostics"))]

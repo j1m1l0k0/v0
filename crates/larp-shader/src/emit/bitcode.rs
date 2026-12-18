@@ -1131,7 +1131,7 @@ impl Module {
     /// Protect both the strict dataflow cone and local operations that can
     /// produce or consume non-finite values from `fast` and `FMad` contraction.
     pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
-        // Cone split adapted from Arkenoz's vodka PR #1141 (1dad346e).
+        // Cone split adapted from Arkenoz's julia PR #1141 (1dad346e).
         // The walk uses the strict bit as its visited marker. Setting it for
         // local guards first would stop the walk before their operands.
         let mut strict = self.strict_fp_cone();

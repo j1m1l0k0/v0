@@ -55,7 +55,7 @@ impl Environment {
             .unwrap_or_else(|| home.join(default)))
     }
     pub(super) fn data(&self) -> Result<PathBuf> {
-        Ok(self.xdg("XDG_DATA_HOME", ".local/share")?.join("vodka"))
+        Ok(self.xdg("XDG_DATA_HOME", ".local/share")?.join("julia"))
     }
     pub(super) fn expand(&self, p: &Path) -> Result<PathBuf> {
         let p = if let Ok(rel) = p.strip_prefix("~") {
@@ -147,7 +147,7 @@ impl Environment {
             p.cache_dir = self
                 .path("LARP_LINUX_CACHE")
                 .or_else(|| self.path("LARP_CACHE_DIR"))
-                .unwrap_or(self.xdg("XDG_CACHE_HOME", ".cache")?.join("vodka"));
+                .unwrap_or(self.xdg("XDG_CACHE_HOME", ".cache")?.join("julia"));
         }
         p.data_dir = self.resolved(&p.data_dir)?;
         p.cache_dir = self.resolved(&p.cache_dir)?;
@@ -158,7 +158,7 @@ impl Environment {
 pub(crate) fn base_dir(launcher: &Path, _: impl FnOnce() -> Result<PathBuf>) -> Result<PathBuf> {
     let default = Environment::capture()
         .xdg("XDG_CONFIG_HOME", ".config")?
-        .join("vodka");
+        .join("julia");
     Ok(launcher
         .parent()
         .filter(|dir| crate::portable_directory(dir))
@@ -170,7 +170,7 @@ pub(crate) fn save_candidates() -> Vec<(PathBuf, String)> {
     [
         env.data().map(|d| d.join("data")),
         env.xdg("XDG_CONFIG_HOME", ".config")
-            .map(|d| d.join("app.skuza.vodka/data")),
+            .map(|d| d.join("app.j1m1l0k0.julia-ng/data")),
         env.xdg("XDG_DATA_HOME", ".local/share")
             .map(|d| d.join("larp/data")),
     ]
@@ -201,7 +201,7 @@ pub(crate) fn for_storage(config: &Config) -> Config {
 pub(crate) fn initial(_: &Path) -> Config {
     let env = Environment::capture();
     let mut c = Config::default();
-    if env.value("VODKA_RUNNER") == Some(OsStr::new("wine")) {
+    if env.value("JULIA_RUNNER") == Some(OsStr::new("wine")) {
         c.linux.runner = super::Runner::Wine;
     }
     let _ = env.populate(&mut c);
@@ -221,7 +221,7 @@ impl Install {
     pub(crate) fn resolve(env: &Environment, pack: &Path) -> Result<Self> {
         let exe = env::current_exe()?;
         let dev = cfg!(debug_assertions)
-            .then(|| env.path("VODKA_DEV_ROOT"))
+            .then(|| env.path("JULIA_DEV_ROOT"))
             .flatten();
         let root = dev
             .as_deref()
@@ -284,9 +284,9 @@ impl Install {
             .current_dir(&self.scripts)
             .stdin(Stdio::null())
             .arg(self.scripts.join(name))
-            .env_remove("VODKA_EXPECTED_CORE");
+            .env_remove("JULIA_EXPECTED_CORE");
         if !self.core.as_os_str().is_empty() {
-            cmd.env("VODKA_EXPECTED_CORE", &self.core);
+            cmd.env("JULIA_EXPECTED_CORE", &self.core);
         }
         cmd
     }
@@ -360,7 +360,7 @@ pub(crate) fn check_path(key: &str, path: &Path) -> Result<()> {
             env.game(path)?;
         }
         "larpExe" => {
-            ensure!(!path.as_os_str().is_empty(), "Check the VODKA core in Settings → Folders.");
+            ensure!(!path.as_os_str().is_empty(), "Check the JULIA-NG core in Settings → Folders.");
             super::validate_runtime(path)?;
         }
         "proton" | "wine" | "protonPrefix" | "winePrefix" | "fsr" => {

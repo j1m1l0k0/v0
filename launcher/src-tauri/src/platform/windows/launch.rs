@@ -48,14 +48,16 @@ fn ps_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
-/// Starts the title through its registered package identity and waits for
-/// it, so the launcher still tracks one session and its exit code. A title
-/// without a registered package falls back to the plain start.
-fn identity_script(title: &Path, game_dir: &Path, identity: &PackageIdentity) -> String {
+/// Starts the title through its registered package identity (mirroring
+/// `Play-GTAVI-Xbox.ps1`) and monitors its PID until exit so the launcher
+/// tracks the full game session without opening a SYNCHRONIZE handle on the
+/// desktop-package process.
+fn identity_script(title: &Path, game_dir: &Path, identity: &PackageIdentity, console: &str) -> String {
     let exe = ps_quote(&title.display().to_string());
-    let dir = ps_quote(&game_dir.display().to_string());
+    let manifest = ps_quote(&game_dir.join("appxmanifest.xml").display().to_string());
     let name = ps_quote(&identity.name);
     let app = ps_quote(&identity.app_id);
+    let console = ps_quote(if console.is_empty() { "series-s" } else { console });
     let process = ps_quote(
         title
             .file_stem()
@@ -65,19 +67,42 @@ fn identity_script(title: &Path, game_dir: &Path, identity: &PackageIdentity) ->
     );
     format!(
         "$ErrorActionPreference = 'Stop'\n\
+         $packageName = {name}\n\
+         $appId = {app}\n\
          $exe = {exe}\n\
-         $pkg = Get-AppxPackage -Name {name} -ErrorAction SilentlyContinue | Select-Object -First 1\n\
-         if (-not $pkg) {{ Start-Process -FilePath $exe -WorkingDirectory {dir} -Wait; exit $LASTEXITCODE }}\n\
-         $before = @(Get-Process -Name {process} -ErrorAction SilentlyContinue | ForEach-Object {{ $_.Id }})\n\
-         Invoke-CommandInDesktopPackage -PackageFamilyName $pkg.PackageFamilyName -AppId {app} -Command $exe -PreventBreakaway:$false\n\
-         $game = $null\n\
-         for ($i = 0; $i -lt 240 -and -not $game; $i++) {{\n\
-           Start-Sleep -Milliseconds 500\n\
-           $game = Get-Process -Name {process} -ErrorAction SilentlyContinue | Where-Object {{ $before -notcontains $_.Id }} | Select-Object -First 1\n\
+         $manifest = {manifest}\n\
+         $env:LARP_CONSOLE = {console}\n\
+         if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {{\n\
+           Write-Error \"Executavel nao encontrado: $exe\"\n\
+           exit 1\n\
          }}\n\
-         if (-not $game) {{ exit 1 }}\n\
-         $game.WaitForExit()\n\
-         exit $game.ExitCode\n"
+         $pkg = Get-AppxPackage -Name $packageName -ErrorAction SilentlyContinue | Select-Object -First 1\n\
+         if (-not $pkg -and (Test-Path -LiteralPath $manifest -PathType Leaf)) {{\n\
+           try {{ Add-AppxPackage -Register $manifest -ErrorAction Stop | Out-Null }} catch {{}}\n\
+           $pkg = Get-AppxPackage -Name $packageName -ErrorAction SilentlyContinue | Select-Object -First 1\n\
+         }}\n\
+         if (-not $pkg) {{\n\
+           Write-Error \"Pacote $packageName nao registrado. Registre o appxmanifest.xml antes de jogar.\"\n\
+           exit 1\n\
+         }}\n\
+         $before = @(Get-Process -Name {process} -ErrorAction SilentlyContinue | ForEach-Object {{ $_.Id }})\n\
+         Invoke-CommandInDesktopPackage -PackageFamilyName $pkg.PackageFamilyName -AppId $appId -Command $exe\n\
+         Start-Sleep -Seconds 2\n\
+         $game = @(Get-Process -Name {process} -ErrorAction SilentlyContinue | Where-Object {{ $before -notcontains $_.Id }})\n\
+         if ($game.Count -eq 0) {{\n\
+           $game = @(Get-Process -Name {process} -ErrorAction SilentlyContinue)\n\
+         }}\n\
+         if ($game.Count -eq 0) {{\n\
+           Write-Error 'O jogo nao iniciou. Verifique se o Developer Mode e o pacote continuam ativos.'\n\
+           exit 1\n\
+         }}\n\
+         $latest = $game | Select-Object -Last 1\n\
+         $gamePid = $latest.Id\n\
+         Write-Output \"GTA VI iniciado com identidade de pacote (PID $gamePid).\"\n\
+         while (Get-Process -Id $gamePid -ErrorAction SilentlyContinue) {{\n\
+           Start-Sleep -Seconds 1\n\
+         }}\n\
+         exit 0\n"
     )
 }
 
@@ -86,9 +111,8 @@ impl LaunchContext {
         Ok(Self)
     }
     pub(crate) fn child(&self, c: &Config, root: &Path, kind: Kind, runtime: &Path) -> Command {
-        // Play starts the title itself; the runtime DLLs it loads are synced
-        // into the title's folder before the launch. Everything else keeps
-        // using the resolved runtime executable as the runner.
+        // Play starts the title itself (runtime = julia_core.dll + shims);
+        // `shader_compiler.exe` is only used for Kind::Shaders.
         let mut cmd = match kind {
             Kind::Play => {
                 let title = c.paths.game_dir.join(GAME_EXE);
@@ -103,7 +127,7 @@ impl LaunchContext {
                             "Hidden",
                             "-Command",
                         ])
-                        .arg(identity_script(&title, &c.paths.game_dir, &identity));
+                        .arg(identity_script(&title, &c.paths.game_dir, &identity, &c.launch.console));
                         cmd
                     }
                     None => command(title),
@@ -249,7 +273,7 @@ mod tests {
             "Invoke-CommandInDesktopPackage",
             "RockstarGamesInc.28872443D20A7",
             "'GTAO'",
-            "WaitForExit",
+            "GTA VI iniciado com identidade de pacote",
         ] {
             assert!(script.contains(expected), "{expected} missing from {script}");
         }

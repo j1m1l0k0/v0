@@ -1,6 +1,6 @@
-//! Optional mirrored borders for Latewarp. Adapted from tomk134's vodka-fw
+//! Optional mirrored borders for Latewarp. Adapted from tomk134's julia-fw
 //! patch 1d559c9a (GPL-3.0-or-later), co-authored by Claude Fable 5.2.
-//! https://github.com/tomk134/vodka-fw/tree/02792df2492a711c77b4903384f251dcb30741f6
+//! https://github.com/tomk134/julia-fw/tree/02792df2492a711c77b4903384f251dcb30741f6
 //!
 //! A reflected edge supplies texture where the warp would repeat a single
 //! scanline. It cannot recover the scene beyond the camera's field of view.

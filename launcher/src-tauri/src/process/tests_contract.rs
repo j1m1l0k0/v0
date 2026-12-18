@@ -38,7 +38,7 @@ type Env = BTreeMap<&'static str, &'static str>;
 
 fn basic() -> Env {
     Env::from([
-        ("LARP_LOG", "info"),
+        ("LARP_LOG", "warn"),
         ("NO_COLOR", "1"),
         ("LARP_CACHE_DIR", "@/warm cache"),
         ("LARP_DATA_DIR", "@/profile"),
@@ -389,7 +389,7 @@ fn only_an_unsupported_failed_preparation_can_fall_back_and_never_balanced() {
         decide(Kind::Shaders, "balanced", 1, unsupported)
             .unwrap_err()
             .to_string(),
-        "Balanced requires a newer VODKA core. Update or choose Fast or Full."
+        "Balanced requires a newer JULIA-NG core. Update or choose Fast or Full."
     );
     runner.active.lock().unwrap().cancelled = true;
     for mode in ["fast", "full", "balanced"] {
@@ -476,7 +476,7 @@ fn vendor_guards_disable_nvidia_settings_and_the_profile_kind_runs_no_cli_action
         root,
         root,
         &[],
-        Env::from([("LARP_LOG", "info"), ("NO_COLOR", "1")]),
+        Env::from([("LARP_LOG", "warn"), ("NO_COLOR", "1")]),
     );
     assert!(!profile.get_args().any(|arg| arg == "nvprofile"));
     assert!(!config.paths.cache_dir.exists());

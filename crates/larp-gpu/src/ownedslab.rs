@@ -114,7 +114,7 @@ struct Slabs<H> {
     now: Option<Now<H>>,
 }
 
-/// Adapted from VODKA #1644 (larpcity/larp #6276, VictoryX-dev/Revive #110).
+/// Adapted from JULIA-NG #1644 (larpcity/larp #6276, VictoryX-dev/Revive #110).
 /// The old heap may call into the driver on final release, even if growth failed.
 struct Placing<H> {
     placed: Option<(H, u64, Placed)>,
@@ -184,7 +184,7 @@ static SHARED_COUNTS: Counts = Counts {
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None });
 static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None });
 
-/// Owned-copy slab placement defaults on (VGLALALA, vodka#1634).
+/// Owned-copy slab placement defaults on (VGLALALA, julia#1634).
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     crate::perf_flags::env_bool(&ON, "LARP_COPY_SLAB", "owned-copy slab heaps")

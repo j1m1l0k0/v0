@@ -1,4 +1,4 @@
-//! Sparse local GPU timestamps, adapted from somacoder's VODKA #272.
+//! Sparse local GPU timestamps, adapted from somacoder's JULIA-NG #272.
 //! One sample at a time. A delayed list can only postpone the next sample.
 use super::{Host, ID3D12GraphicsCommandList};
 use windows::Win32::Graphics::Direct3D12::{

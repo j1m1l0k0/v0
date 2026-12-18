@@ -1,16 +1,16 @@
-# VODKA
+# JULIA-NG
 
-**[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
+**[💬 Join JULIA-NG on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://github.com/j1m1l0k0/v0)**
 
-VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.
+JULIA-NG (by **j1m1l0k0**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.
 
 **This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title. The project is independent of the game's developer and publisher. The layer uses replacement HLSL written by hand or adapted from the layer's own shader translation output. See `shaders/replace/README.md` in the source tree.
 
 ## Community & support
 
-- Chat, help and news: [VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)
-- Support development: [Ko-fi](https://ko-fi.com/skuza)
-- Mirror (code and releases, used by the launcher when GitHub is down): [git.gtahub.st/skuza/vodka](https://git.gtahub.st/skuza/vodka)
+- Chat, help and news: [JULIA-NG on Fluxer](https://fluxer.gg/KWtkSeP9)
+- Support development: [Ko-fi](https://github.com/j1m1l0k0/v0)
+- Mirror (code and releases, used by the launcher when GitHub is down): [github.com/j1m1l0k0/v0](https://github.com/j1m1l0k0/v0)
 
 ## Requirements
 
@@ -22,11 +22,11 @@ VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`
 
 ## Quick start
 
-For a per-user Windows installation, download `VODKA-Setup.exe` and `SHA256SUMS.txt` from the same release. Compare the installer hash using `Get-FileHash -Algorithm SHA256 .\VODKA-Setup.exe` before running it. Choose a dedicated VODKA folder.
+For a per-user Windows installation, download `JULIA-NG-Setup.exe` and `SHA256SUMS.txt` from the same release. Compare the installer hash using `Get-FileHash -Algorithm SHA256 .\JULIA-NG-Setup.exe` before running it. Choose a dedicated JULIA-NG folder.
 
-For a portable installation, download `vodka-win64.zip` and `SHA256SUMS.txt` from the same release. Compare the listed hash with the output of `Get-FileHash -Algorithm SHA256 .\vodka-win64.zip`, then extract the ZIP to a writable folder outside your game directory.
+For a portable installation, download `julia-ng-win64.zip` and `SHA256SUMS.txt` from the same release. Compare the listed hash with the output of `Get-FileHash -Algorithm SHA256 .\julia-ng-win64.zip`, then extract the ZIP to a writable folder outside your game directory.
 
-To keep launcher settings beside the executable, create an empty file named `vodka-portable.txt` next to `vodka-launcher.exe` before first launch. Existing saves and settings stay where they are.
+To keep launcher settings beside the executable, create an empty file named `julia-portable.txt` next to `julia-launcher.exe` before first launch. Existing saves and settings stay where they are.
 
 New installations follow the Windows display language. Choose **Settings → Game & Paths → Launcher Language** to switch languages or return to **System Default**. This setting only changes the launcher. The game has its own text and subtitle setting.
 
@@ -38,11 +38,11 @@ If the mouse pointer stays visible while you use a controller, try setting `LARP
 
 ### GUI launcher
 
-Keep `vodka-launcher.exe` beside `shader_compiler.exe`. Start on **Play**, choose your game folder and install the recommended files under **Runtimes**. Use **Repair** for files that fail verification. Set graphics options on **Play** and remap keys in **Settings → Controls**. Changes save automatically. If the launcher reports a missing Microsoft Edge WebView2 Runtime, install or repair the Evergreen Runtime and reopen the launcher. The `shader_compiler.exe` command line works without WebView2.
+Keep `julia-launcher.exe` beside `shader_compiler.exe`. Start on **Play**, choose your game folder and install the recommended files under **Runtimes**. Use **Repair** for files that fail verification. Set graphics options on **Play** and remap keys in **Settings → Controls**. Changes save automatically. If the launcher reports a missing Microsoft Edge WebView2 Runtime, install or repair the Evergreen Runtime and reopen the launcher. The `shader_compiler.exe` command line works without WebView2.
 
 To watch the opening videos, turn off **Settings → Game & Paths → Skip Intro Movies** before starting the game.
 
-**Go back to an older version** in **Settings → Game & Paths → Previous versions**. Select an eligible stable release from v0.4.15 onward, then confirm **Install and restart**. This changes the VODKA launcher and runtime together. Game files, saves and caches stay in place. Older launchers may ignore newer settings, so keep a copy of custom settings and shaders. Use **Check updates** to return to the latest release.
+**Go back to an older version** in **Settings → Game & Paths → Previous versions**. Select an eligible stable release from v0.4.15 onward, then confirm **Install and restart**. This changes the JULIA-NG launcher and runtime together. Game files, saves and caches stay in place. Older launchers may ignore newer settings, so keep a copy of custom settings and shaders. Use **Check updates** to return to the latest release.
 
 ### First-person camera
 
@@ -50,7 +50,7 @@ First-person FOV requires the supported 1.0.2.1 game executable. Open **Settings
 
 ### Linux launcher
 
-Windows and Linux use the same Tauri launcher. On Linux, install GTK 3 and WebKitGTK 4.1, extract `vodka-linux-x86_64.tar.gz` on a Linux filesystem and run `./vodka-launcher` inside the extracted `vodka` directory. In **System**, choose Proton with umu or an initialized Wine prefix for the Windows runtime, then select **Check setup**. Linux support is experimental. See the [Linux guide](linux/README.md) for dependencies, manual updates and command-line helpers.
+Windows and Linux use the same Tauri launcher. On Linux, install GTK 3 and WebKitGTK 4.1, extract `julia-linux-x86_64.tar.gz` on a Linux filesystem and run `./julia-launcher` inside the extracted `julia` directory. In **System**, choose Proton with umu or an initialized Wine prefix for the Windows runtime, then select **Check setup**. Linux support is experimental. See the [Linux guide](linux/README.md) for dependencies, manual updates and command-line helpers.
 
 ### Command line
 
@@ -102,7 +102,7 @@ FSR is also available for both upscaler and frame generator (`frame_generator = 
 
 ### PC Setup
 
-The launcher's **PC Setup** page checks the usual causes of crashes and low frame rates: pagefile, GPU vendor validation (NVIDIA RTX, Intel Arc, and AMD Radeon, plus NVIDIA shader cache profile on GeForce cards), which GPU runs `shader_compiler.exe` on PCs with two GPUs, hardware-accelerated GPU scheduling, driver version, game files, controller remappers, overlays, RAM and disk space, plus settings for your card's VRAM. **Apply all recommended** fixes them in one go (pagefile and GPU scheduling ask for administrator approval and a restart). Coming from LarpCity? The same page finds your LarpCity saves and imports them, backing up VODKA's own saves first.
+The launcher's **PC Setup** page checks the usual causes of crashes and low frame rates: pagefile, GPU vendor validation (NVIDIA RTX, Intel Arc, and AMD Radeon, plus NVIDIA shader cache profile on GeForce cards), which GPU runs `shader_compiler.exe` on PCs with two GPUs, hardware-accelerated GPU scheduling, driver version, game files, controller remappers, overlays, RAM and disk space, plus settings for your card's VRAM. **Apply all recommended** fixes them in one go (pagefile and GPU scheduling ask for administrator approval and a restart). Coming from LarpCity? The same page finds your LarpCity saves and imports them, backing up JULIA-NG's own saves first.
 
 ### Mods
 
@@ -122,7 +122,7 @@ Turn on **Ultrawide** in the launcher's Graphics page (or set `LARP_ULTRAWIDE=1`
 
 ### Native PC Keyboard & Mouse Controls
 
-VODKA ships with native 1:1 raw mouse aiming, context-aware per-seat driving/boat/aircraft controls, surgical native RAGE actions (`H` headlights, `G` quick throw/detonate, `X` swap camera shoulder, `Ctrl` underwater dive, `RMB` drive-by aim without braking, scroll-wheel weapon switching, 0 ms minigame right-stick detection), PC keyboard key-cap / PlayStation button prompts, and a live in-game **`F10 → Controls`** editor (ported from `CNF-Mouse-Keyboard`, `Night6767/NativeKeyboardandMouse`, `Darner`, and `larpcity/larp`, GPL-3.0-or-later).
+JULIA-NG ships with native 1:1 raw mouse aiming, context-aware per-seat driving/boat/aircraft controls, surgical native RAGE actions (`H` headlights, `G` quick throw/detonate, `X` swap camera shoulder, `Ctrl` underwater dive, `RMB` drive-by aim without braking, scroll-wheel weapon switching, 0 ms minigame right-stick detection), PC keyboard key-cap / PlayStation button prompts, and a live in-game **`F10 → Controls`** editor (ported from `CNF-Mouse-Keyboard`, `Night6767/NativeKeyboardandMouse`, `Darner`, and `larpcity/larp`, GPL-3.0-or-later).
 
 Keep your current controller scheme. With the default keyboard bindings, use **Shift** to run, **Space** to jump or use the handbrake, **Ctrl** to crouch or lean, **N** for the horn, and **Enter** to confirm menus. For automatic repeated taps, assign **Shift** to **Auto-Sprint Key** and choose **Tap A** under **Sprint Mode**. To mute controller feedback, set **Vibration & Haptics Strength** to **0** in the game's controller settings.
 
@@ -156,29 +156,29 @@ All five shader/hook toggles default to **On** (leaving the title's look and ful
 
 ### Installation folder
 
-Everything the runtime owns lives in one installation folder (for example `D:\games\vodka-win64`):
+Everything the runtime owns lives in one installation folder (for example `D:\games\julia-ng-win64`):
 
-- `vodka-launcher.exe` - the Tauri launcher (settings, Xbox account, runtimes, mods).
-- `shader_compiler.exe` - the runtime command line: shader preparation, translation, `config`, and `run`. (It was `vodka.exe` before; installations that still have the old name keep working.)
+- `julia-launcher.exe` - the Tauri launcher (settings, Xbox account, runtimes, mods).
+- `shader_compiler.exe` - the runtime command line: shader preparation, translation, `config`, and `run`. (It was `julia.exe` before; installations that still have the old name keep working.)
 - `shader-replace/` - our replacement shaders (HLSL/DXIL pairs), read at startup.
 - `D3D12/` - the Microsoft Direct3D 12 Agility SDK, and beside it the optional `dlss/`, `dlss-int8/`, `dlss-nr-compat/`, `fsr/`, `xess/`, `streamline/` and `mfg/` runtimes the launcher downloads.
 - `mods/` - native `.dll`/`.asi` mods loaded at startup.
-- `cache_vodka/` - every cache (see below), and `data_vodka/` - the title's save, storage and settings data.
-- `bindings.ini`, `vodka.ini` - input bindings and runtime configuration.
+- `cache_julia/` - every cache (see below), and `data_julia/` - the title's save, storage and settings data.
+- `bindings.ini`, `julia.ini` - input bindings and runtime configuration.
 
 ### Game folder
 
-The folder with the Xbox Series title keeps the game's own files (the title executable, `.rpf` archives, `MicrosoftGame.config`, `appxmanifest.xml`) plus the runtime DLLs the title loads when it starts directly: `vodka_core.dll`, `SDL3.dll` and the console shims (`xgameruntime.dll`, `xg_xs.dll`, `xapu.dll`, `AcpHal.dll`, `chad.dll`, `xmem.dll`, `XCRDAPI.dll`, `d3d12_xs.dll`, `GameInput.dll`, ...). The launcher checks, copies and refreshes them before every launch. A `vodka.ini` here (or in the installation folder) is read by the title's runtime, and a `shader-replace` folder beside the executable is found automatically.
+The folder with the Xbox Series title keeps the game's own files (the title executable, `.rpf` archives, `MicrosoftGame.config`, `appxmanifest.xml`) plus the runtime DLLs the title loads when it starts directly: `julia_core.dll`, `SDL3.dll` and the console shims (`xgameruntime.dll`, `xg_xs.dll`, `xapu.dll`, `AcpHal.dll`, `chad.dll`, `xmem.dll`, `XCRDAPI.dll`, `d3d12_xs.dll`, `GameInput.dll`, ...). The launcher checks, copies and refreshes them before every launch. A `julia.ini` here (or in the installation folder) is read by the title's runtime, and a `shader-replace` folder beside the executable is found automatically.
 
-### `vodka.ini`
+### `julia.ini`
 
-The runtime reads `vodka.ini` next to the title or next to `shader_compiler.exe` (an explicit `VODKA_INI` names another one). Explicit `LARP_*` environment variables always win over it, then the per-title `settings.ini`, then built-in defaults.
+The runtime reads `julia.ini` next to the title or next to `shader_compiler.exe` (an explicit `JULIA_INI` names another one). Explicit `LARP_*` environment variables always win over it, then the per-title `settings.ini`, then built-in defaults.
 
 ```ini
 [paths]
-cache_dir = D:\games\vodka-win64\cache_vodka
-data_dir = D:\games\vodka-win64\cache_vodka
-shader_replace_dir = D:\games\vodka-win64\shader-replace
+cache_dir = D:\games\julia-ng-win64\cache_julia
+data_dir = D:\games\julia-ng-win64\cache_julia
+shader_replace_dir = D:\games\julia-ng-win64\shader-replace
 log_file = C:\path\to\runtime.log
 
 [runtime]
@@ -195,17 +195,17 @@ Every persistent cache is a `VODKAPAK` container written through the VFS: append
 
 | File | Owner |
 | --- | --- |
-| `cache_vodka/shaders/shaders.pak` | translated shaders (keyed by shader, translator and settings) |
-| `cache_vodka/pipelines/cache.pak` | the title's created pipelines/shaders lists, warm manifest and hints |
-| `cache_vodka/pipelines/blobs/cache.pak` | compiled host pipeline blobs |
-| `cache_vodka/dstorage/cache.pak` | decoded DirectStorage results |
+| `cache_julia/shaders/shaders.pak` | translated shaders (keyed by shader, translator and settings) |
+| `cache_julia/pipelines/cache.pak` | the title's created pipelines/shaders lists, warm manifest and hints |
+| `cache_julia/pipelines/blobs/cache.pak` | compiled host pipeline blobs |
+| `cache_julia/dstorage/cache.pak` | decoded DirectStorage results |
 
-The loose fanout/entry files of the earlier layout stay readable: the first open imports them into the `.pak` in the background and never modifies, renames or removes them. A second instance that does not own the writer lock keeps using the loose files instead of failing. `cache_vodka/<TitleId>/` holds `settings.ini`, saves (per active XUID), storage and temp.
+The loose fanout/entry files of the earlier layout stay readable: the first open imports them into the `.pak` in the background and never modifies, renames or removes them. A second instance that does not own the writer lock keeps using the loose files instead of failing. `cache_julia/<TitleId>/` holds `settings.ini`, saves (per active XUID), storage and temp.
 
 ### Launch flow
 
 1. **Play** in the launcher: the Xbox-shaped environment is set, the runtime DLLs are synced into the title folder, and the title executable is started. When the game's `appxmanifest.xml` is registered on the PC, the title is started **through that package identity** (as a packaged desktop app); Xbox services refuse a process without one. Without a registered package it starts directly.
-2. **`vodka_core.dll`** bootstraps inside the title: it identifies the build, opens the caches, mounts the title folder, patches the title's and the companion DLLs' imports to the HLE, and installs the execution hooks.
+2. **`julia_core.dll`** bootstraps inside the title: it identifies the build, opens the caches, mounts the title folder, patches the title's and the companion DLLs' imports to the HLE, and installs the execution hooks.
 3. **The HLE** (`larp-hle`) answers the console APIs the title calls - files, memory, the GPU (`d3d12_xs`), input, audio, storage, the Xbox runtime surface - and the GPU layer translates and caches shaders and pipelines as they are made.
 4. Closing the title's window suspends it like the console does (the save routines run) and ends the process.
 
@@ -219,9 +219,9 @@ The account picker and sign-in window are Microsoft's TCUI, provided by Gaming S
 
 Measured on an **RTX 3070 8 GB** + **Ryzen 5 7600 (6C/12T)**, Xbox Series S preset, **1920×1080**, **DLSS Quality (Preset K)**, **Hardware Ray Tracing ON**, **Native / Frame Generation OFF**, 8 subrender workers, warm caches:
 
-### VODKA v0.4.0 vs LarpCity `v1.2.6-rc.2` (Back-to-Back Warm Runs, `-NoCardTimes`)
+### JULIA-NG v0.4.0 vs LarpCity `v1.2.6-rc.2` (Back-to-Back Warm Runs, `-NoCardTimes`)
 
-| Benchmark | **VODKA v0.4.0** | LarpCity `v1.2.6-rc.2` (`06c7b857`) | Gain |
+| Benchmark | **JULIA-NG v0.4.0** | LarpCity `v1.2.6-rc.2` (`06c7b857`) | Gain |
 | --- | ---: | ---: | ---: |
 | **City — Median (120 s open world)** | **`30.4 fps`** (`33.0 ms`) | `25.4 fps` (`39.4 ms`) | **+19.7%** (`+5.0 fps` / `-6.4 ms`) |
 | **City — Matched Draws (`8.4k–9.1k`)** | **`29.8 fps`** | `26.0 fps` | **+14.6%** (`+3.8 fps`) |
@@ -233,7 +233,7 @@ Measured on an **RTX 3070 8 GB** + **Ryzen 5 7600 (6C/12T)**, Xbox Series S pres
 
 ### Deterministic Prologue Cutscene (Historical Progression, `-NoCardTimes`)
 
-| Metric / Draw Band | Original `cnf` v2 (`ce75e9b`) | **VODKA v0.2.2** | **VODKA v0.3.0 (Fat LTO + PGO)** | Gain vs `cnf` v2 |
+| Metric / Draw Band | Original `cnf` v2 (`ce75e9b`) | **JULIA-NG v0.2.2** | **JULIA-NG v0.3.0 (Fat LTO + PGO)** | Gain vs `cnf` v2 |
 | --- | --- | --- | --- | --- |
 | **Overall Median FPS** | `40.20 fps` (`25.60 ms`) | `49.70 fps` (`20.10 ms`) | **`49.70 fps`** (`20.10 ms`) | **+23.6%** (`-5.50 ms`) |
 | **Overall Mean FPS** | `36.34 fps` | `45.59 fps` | **`47.11 fps`** | **+29.6%** |
@@ -247,8 +247,8 @@ Measured on an **RTX 3070 8 GB** + **Ryzen 5 7600 (6C/12T)**, Xbox Series S pres
 
 | Build (same binary path & warm cache) | Overall Median | Mean | 1% Low | CPU Prep Median | `500–2000` draws | `3000–4500` draws |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **VODKA v0.2.2** baseline | `38.70 fps` (`26.00 ms`) | `39.67 fps` | `25.40 fps` | `6.20 ms` | `49.50 fps` (`22.00 ms`) | `30.20 fps` |
-| **VODKA v0.3.0 (Fat LTO + PGO)** | **`50.00 fps`** (`20.00 ms`) | **`47.14 fps`** | **`33.40 fps`** | **`3.00 ms`** | **`55.70 fps`** (`18.40 ms`) | **`37.60 fps`** |
+| **JULIA-NG v0.2.2** baseline | `38.70 fps` (`26.00 ms`) | `39.67 fps` | `25.40 fps` | `6.20 ms` | `49.50 fps` (`22.00 ms`) | `30.20 fps` |
+| **JULIA-NG v0.3.0 (Fat LTO + PGO)** | **`50.00 fps`** (`20.00 ms`) | **`47.14 fps`** | **`33.40 fps`** | **`3.00 ms`** | **`55.70 fps`** (`18.40 ms`) | **`37.60 fps`** |
 | **Net `v0.3.0` Gain vs `v0.2.2`** | **+11.30 FPS (+29.2%)** | **+7.47 FPS** | **+8.00 FPS (+31.5%)** | **-3.20 ms (>2×)** | **+6.20 FPS (-3.60 ms)** | **+7.40 FPS (+24.5%)** |
 
 ### Open-World City Stress Test (`v0.3.0`, 15 s warmup + 120 s measurement, `-NoCardTimes`, 7000+ draws)
@@ -272,7 +272,7 @@ Choose **Settings → Advanced → Shader preparation**. **Full** is the launche
 
 For a repeatable GPU crash, enable **Settings → Advanced → GPU crash details** before launching again. This adds diagnostic overhead. Turn it off after collecting the log. Command-line users can set `LARP_D3D12_DRED=hw` for hardware breadcrumbs on supported devices.
 
-Keep the shader cache when updating. The first launch can take longer while VODKA refreshes the pipeline manifest. It loads previously used pipelines and shadow casters while there is enough free RAM and Windows commit space. During both loading screens and gameplay, the built-in RAM & commit pressure controller (`larp_gpu::ram_pressure`) tracks `min(avail_phys, avail_commit)` across four tiers (`Normal`, `Moderate < 4 GiB`, `High < 2 GiB`, `Critical < 1 GiB`), automatically scaling and trimming spare D3D12 upload/readback heaps, stream pager warm pools, mip/snapshot buffers, DirectStorage caches, and `mimalloc` arenas before pagefile thrashing or commit exhaustion occurs.
+Keep the shader cache when updating. The first launch can take longer while JULIA-NG refreshes the pipeline manifest. It loads previously used pipelines and shadow casters while there is enough free RAM and Windows commit space. During both loading screens and gameplay, the built-in RAM & commit pressure controller (`larp_gpu::ram_pressure`) tracks `min(avail_phys, avail_commit)` across four tiers (`Normal`, `Moderate < 4 GiB`, `High < 2 GiB`, `Critical < 1 GiB`), automatically scaling and trimming spare D3D12 upload/readback heaps, stream pager warm pools, mip/snapshot buffers, DirectStorage caches, and `mimalloc` arenas before pagefile thrashing or commit exhaustion occurs.
 
 The log reports frame intervals of 65 ms or more after startup. Search for `hitch: frame interval`, `ram_pressure` (in `card memory summary`), and `DLSS frame generation: paused`. Times are in milliseconds. The preparation, wait and presentation counters can overlap, so adding them can overstate the delay.
 
@@ -321,22 +321,22 @@ To package a clean checkout, run the release script. For a local test build with
 .\scripts\build-release.ps1
 ```
 
-The script builds `shader_compiler.exe` with `-C target-cpu=x86-64-v3` and bundles it with `vodka-launcher.exe` and the replacement shaders. It writes the portable folder, ZIP, installer and checksums under `dist\`. Use `-SkipInstaller` for a portable build. This also removes any previous installer from `dist\`. Use `-TargetDir` for a dedicated Cargo output directory or `-SkipBuild` to repackage an existing compatible release build. Extract the resulting ZIP outside the checkout and follow the quick start.
+The script builds `shader_compiler.exe` with `-C target-cpu=x86-64-v3` and bundles it with `julia-launcher.exe` and the replacement shaders. It writes the portable folder, ZIP, installer and checksums under `dist\`. Use `-SkipInstaller` for a portable build. This also removes any previous installer from `dist\`. Use `-TargetDir` for a dedicated Cargo output directory or `-SkipBuild` to repackage an existing compatible release build. Extract the resulting ZIP outside the checkout and follow the quick start.
 
 ## License and credits
 
-VODKA is licensed under **GPL-3.0-or-later**. Third-party source retains its upstream notices. Publish each binary release alongside equivalent access to the complete corresponding source for that exact build at no additional charge, including its build scripts, shader sources, and launcher sources when applicable. See [LICENSE](LICENSE) and [GPLv3 section 6](https://www.gnu.org/licenses/gpl-3.0.html#section6).
+JULIA-NG is licensed under **GPL-3.0-or-later**. Third-party source retains its upstream notices. Publish each binary release alongside equivalent access to the complete corresponding source for that exact build at no additional charge, including its build scripts, shader sources, and launcher sources when applicable. See [LICENSE](LICENSE) and [GPLv3 section 6](https://www.gnu.org/licenses/gpl-3.0.html#section6).
 
 - **VIctory**, by Marvisak and contributors, provides the original Xbox Series compatibility layer. [VIctory](https://github.com/Marvisak/VIctory).
 - **XCL**, by ivall and contributors, served as a reference for title behavior. The resulting fixes were written in VIctory's code. [XCL](https://github.com/ivall/xcl).
 - **[@frizzynero](https://github.com/nerofrizzy)** (GitHub nerofrizzy) contributed the ideas and implementation behind the shader cache write fallback and opt-in sun-shadow tile packing adapted from [Whiskey v0.1.1](https://github.com/nerofrizzy/Whiskey/releases/tag/v0.1.1).
-- **[oVolkra](https://github.com/skuza-oss/vodka/pull/991)** corrected the layout of 3D texture mip levels across depth blocks in VODKA and [LarpCity](https://github.com/larpcity/larp/pull/4123).
-- **[wh0am-i](https://github.com/skuza-oss/vodka/pull/1314)** contributed the design for retaining warm pipeline lists across configurations.
-- **[borxR](https://github.com/skuza-oss/vodka/pull/1324)** contributed save read size checks.
-- **[YCX81](https://github.com/skuza-oss/vodka/pull/1327)** contributed launcher diagnostics for fatal missing imports.
-- **[CreativeNa](https://github.com/skuza-oss/vodka/issues/1323)** reported a compiler compatibility problem in two replacement shaders.
+- **[oVolkra](https://github.com/j1m1l0k0/v0/pull/991)** corrected the layout of 3D texture mip levels across depth blocks in JULIA-NG and [LarpCity](https://github.com/larpcity/larp/pull/4123).
+- **[wh0am-i](https://github.com/j1m1l0k0/v0/pull/1314)** contributed the design for retaining warm pipeline lists across configurations.
+- **[borxR](https://github.com/j1m1l0k0/v0/pull/1324)** contributed save read size checks.
+- **[YCX81](https://github.com/j1m1l0k0/v0/pull/1327)** contributed launcher diagnostics for fatal missing imports.
+- **[CreativeNa](https://github.com/j1m1l0k0/v0/issues/1323)** reported a compiler compatibility problem in two replacement shaders.
 - **[VGLALALA](https://github.com/VGLALALA/vodka-rdna/pull/63)** identified five pixel shaders for the optional Radeon discard workaround.
-- **[geektechniquestudios](https://github.com/larpcity/larp/pull/2998)** developed the fog tile bounds fix, ported to VODKA by **[rinsrevenge](https://github.com/skuza-oss/vodka/pull/404)**.
+- **[geektechniquestudios](https://github.com/larpcity/larp/pull/2998)** developed the fog tile bounds fix, ported to JULIA-NG by **[rinsrevenge](https://github.com/j1m1l0k0/v0/pull/404)**.
 - **Darner**, by TrustNo1 and contributors, provided mouse and keyboard bindings, 1:1 mouse look, map and menu hooks, and post-processing shader/hook strips (`depth_of_field`, `vignette`, `aim_vignette`, `dark_edges`, originally by way of VIda and ZiZc3's VI-Patch) ported from `v2026.12.04.01`. Darner also provided the benchmark baseline. [Darner](https://git.gtahub.st/TrustNo1/Darner).
 - **larp (CNF build)** and its contributors provided the direct source base for this fork. [CNF-larp-GTA-6](https://github.com/roystonfernz21/CNF-larp-GTA-6).
 - **Community Enhanced larp** (`gamingwithhomie/larp`) and its contributors provided several ported correctness, stability, performance, and screen-effect toggles (save recovery, indirect-record validation, BC7 dictionary decoding, GPU buffer sync/readback, `Wait32BitValueX` mask, Chapter 1 hang fix, upload deduplication, VRAM/RT/query optimizations, and PR #591 screen-effect wiring). [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).

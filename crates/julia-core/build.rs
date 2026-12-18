@@ -20,7 +20,7 @@ fn main() {
     }
 }
 
-/// Ensures `vodka_core.dll` built with `x86_64-pc-windows-gnu` statically links
+/// Ensures `julia_core.dll` built with `x86_64-pc-windows-gnu` statically links
 /// `libstdc++.a` (pulled in by `larp-gpu`'s C++ D3D12MA allocator) so standalone
 /// game directories do not require `libstdc++-6.dll` on `PATH`.
 fn link_static_mingw_stdcpp() {

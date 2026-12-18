@@ -1,6 +1,6 @@
 [package]
-name = "vodka-core"
-description = "Centralized native Windows x64 runtime DLL (vodka_core.dll) owning all larp-hle and larp-gpu state."
+name = "julia-core"
+description = "Centralized native Windows x64 runtime DLL (julia_core.dll) owning all larp-hle and larp-gpu state."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,11 +8,11 @@ license.workspace = true
 publish.workspace = true
 
 [lib]
-name = "vodka_core"
+name = "julia_core"
 crate-type = ["cdylib"]
 
 [dependencies]
-vodka-abi.workspace = true
+julia-abi.workspace = true
 larp.workspace = true
 larp-core.workspace = true
 larp-pe.workspace = true

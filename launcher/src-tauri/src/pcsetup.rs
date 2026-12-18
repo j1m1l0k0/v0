@@ -32,7 +32,7 @@ pub(crate) const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
 // the sorted release manifest (name, NUL, binary SHA-256), including the
 // guarded variant. Regenerate with bundled_shader_fingerprint when shipping
 // changed replacements. Launcher-only builds never read Cargo's DXC outputs.
-const SHADER_PACK_SHA256: &str = "0fa6e8f72eff21e413135767c7817a0e5c7a4218c5299b8c17e45dd4eca0fbd5";
+const SHADER_PACK_SHA256: &str = "653ab49e291eaa5ffccf45d8e9b4427c96fe538213d1ea7c880fe4663272ff88";
 
 fn shader_fingerprint(dir: &Path, names: &[&str]) -> Result<String> {
     use sha2::{Digest, Sha256};
@@ -135,7 +135,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
     let dir = root.join("shader-replace");
     restore_promoted_sidecars(&dir);
     let mut check = shaders::check_shader_replace(config, root);
-    if !dir.is_dir() || check.fix.is_some() || dir.join(".vodka-build").is_dir() {
+    if !dir.is_dir() || check.fix.is_some() || dir.join(".julia-build").is_dir() {
         return check;
     }
     if check.status != Status::Ok {
@@ -371,11 +371,15 @@ pub(crate) fn check_game_executable(exe: &Path) -> Check {
 // A title selection is valid when its runtime CLI resolves.
 #[cfg(windows)]
 pub(crate) fn setup_runner(exe: &Path) -> Result<std::path::PathBuf> {
-    crate::config::checked_runtime_exe(exe)
+    if let Ok(cli) = crate::config::checked_runtime_exe(exe) {
+        return Ok(cli);
+    }
+    let _root = crate::config::runtime_root(exe)?;
+    Ok(exe.to_path_buf())
 }
 
 /// The split runtime's DLLs: beside `shader_compiler.exe` (the release archive
-/// puts them there) and, to start the title without VODKA, beside the title's
+/// puts them there) and, to start the title without JULIA-NG, beside the title's
 /// executable too (`docs/hack_dlls.md`).
 pub(crate) fn check_runtime(root: &Path, game_dir: &Path) -> Check {
     let title = "Runtime DLLs";
@@ -386,7 +390,7 @@ pub(crate) fn check_runtime(root: &Path, game_dir: &Path) -> Check {
             title,
             Status::Warn,
             format!(
-                "Missing next to shader_compiler.exe: {}. Extract the full vodka-win64.zip archive (not just the executables).",
+                "Missing next to shader_compiler.exe: {}. Extract the full julia-ng-win64.zip archive (not just the executables).",
                 missing.join(", ")
             ),
         );
@@ -411,7 +415,7 @@ pub(crate) fn check_runtime(root: &Path, game_dir: &Path) -> Check {
             title,
             Status::Warn,
             format!(
-                "Starting the game without VODKA needs these beside {}: {}.",
+                "Starting the game without JULIA-NG needs these beside {}: {}.",
                 crate::config::GAME_EXE,
                 stale.join(", ")
             ),
@@ -436,7 +440,7 @@ mod tests {
     fn setup_runner_accepts_the_title_with_a_runtime_and_rejects_invalid_checks_and_fixes() {
         let temp = tempfile::tempdir().unwrap();
         let title = temp.path().join(crate::config::GAME_EXE);
-        let launcher = temp.path().join("VODKA-Launcher.exe");
+        let launcher = temp.path().join("JULIA-NG-Launcher.exe");
         let missing = temp.path().join("missing.exe");
         let runtime = temp.path().join(crate::config::RUNTIME_EXE);
         fs::write(&title, b"fixture").unwrap();
@@ -832,7 +836,7 @@ mod shared_tests {
         assert_eq!(check.id, "runtime");
         assert_eq!(check.status, Status::Warn);
         assert!(check.fix.is_none());
-        assert!(check.detail.contains("vodka_core.dll"));
+        assert!(check.detail.contains("julia_core.dll"));
         for dll in crate::runtime_files::DLLS {
             fs::write(root.path().join(dll), dll).unwrap();
         }

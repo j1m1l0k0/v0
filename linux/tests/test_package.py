@@ -21,7 +21,7 @@ SHADERS = (
 )
 FILES = (
     "LICENSE", "CHANGELOG.md", "README.md", "shader_compiler.exe",
-    "vodka_core.dll", "d3d12_xs.dll", "xg_xs.dll", "xapu.dll", "AcpHal.dll",
+    "julia_core.dll", "d3d12_xs.dll", "xg_xs.dll", "xapu.dll", "AcpHal.dll",
     "chad.dll", "xmem.dll", "GameInput.dll", "XCRDAPI.dll", "xgameruntime.dll",
     "licenses/D3D12MA-LICENSE.txt", "licenses/D3D12MA-NOTICES.txt",
     "licenses/VI-Ultrawide-CREDITS.txt", "linux/README.md",
@@ -35,7 +35,7 @@ class PackageTests(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.base = Path(scratch.name)
         self.portable = self.base / "Windows package"
-        self.output = self.base / "vodka-linux-x86_64.tar.gz"
+        self.output = self.base / "julia-linux-x86_64.tar.gz"
         self.command = self.base / "package.py"
         shutil.copyfile(Path(__file__).resolve().parents[1] / "package.py", self.command)
         for name in FILES:
@@ -63,10 +63,10 @@ class PackageTests(unittest.TestCase):
         path = self.base / "native launcher"
         commit = "a" * 40
         build = commit[:12] + "-20260101000000"
-        marker = f"VODKA-BUILD-ID:{build};".encode()
+        marker = f"JULIA-NG-BUILD-ID:{build};".encode()
         (self.portable / "shader_compiler.exe").write_bytes(marker)
         header = b"\x7fELF\x02\x01\x01".ljust(16, b"\0") + b"\x03\x00\x3e\x00"
-        source = f"VODKA-SOURCE:{commit}:1.2.3;".encode()
+        source = f"JULIA-NG-SOURCE:{commit}:1.2.3;".encode()
         path.write_bytes(header.ljust(64, b"\0") + marker + b"\r\n\0" + source)
         return ["--native", path, "--commit", commit, "--version", "1.2.3",
                 "--build-id", build, "--sha256", hashlib.sha256(path.read_bytes()).hexdigest()]
@@ -74,11 +74,11 @@ class PackageTests(unittest.TestCase):
     def test_tauri_is_the_only_entry_and_is_byte_exact(self):
         self.package()
         with tarfile.open(self.output) as archive:
-            item = archive.getmember("vodka/vodka-launcher")
+            item = archive.getmember("julia/julia-launcher")
             self.assertEqual((item.mode, item.uid, item.gid, item.mtime), (0o755, 0, 0, 0))
             self.assertEqual(archive.extractfile(item).read(), self.launcher.read_bytes())
             self.assertEqual([n for n in archive.getnames() if "launcher" in n], [item.name])
-            self.assertNotIn("vodka/vodka-launcher.exe", archive.getnames())
+            self.assertNotIn("julia/julia-launcher.exe", archive.getnames())
 
     def test_missing_launcher_arguments_preserve_previous_archive(self):
         self.output.write_bytes(b"previous")
@@ -94,7 +94,7 @@ class PackageTests(unittest.TestCase):
         for bad in (blob[:17], blob.replace(b"ELF", b"BAD"), blob.replace(b"\x3e\0", b"\xb7\0"),
                     blob.replace(b"\x02\x01", b"\x01\x02"), blob.replace(b"BUILD-ID", b"missing"),
                     blob.replace(b"20260101", b"20261231"), blob.replace(b"1.2.3", b"1.2.4"),
-                    blob + b"VODKA-BUILD-ID:bbbbbbbbbbbb-20260101000000;"):
+                    blob + b"JULIA-NG-BUILD-ID:bbbbbbbbbbbb-20260101000000;"):
             path.write_bytes(bad)
             self.package(args=[*args[:-1], hashlib.sha256(bad).hexdigest()], success=False)
         path.write_bytes(blob)
@@ -123,12 +123,12 @@ class PackageTests(unittest.TestCase):
         with tarfile.open(self.output) as archive:
             for ext in extensions:
                 name = stem + ext
-                self.assertEqual(archive.extractfile("vodka/" + name).read(),
+                self.assertEqual(archive.extractfile("julia/" + name).read(),
                                  (self.portable / name).read_bytes())
 
     def test_payload_and_modes(self):
         for name in (
-            "vodka-launcher.exe", "launcher-config.json", "d3dcompiler_47.dll",
+            "julia-launcher.exe", "launcher-config.json", "d3dcompiler_47.dll",
             "linux/unrelated.py", "linux/build.sh", "licenses/unrelated.txt",
             "shader-replace/nvidia-od/bbbbbbbbbbbbbbbb.compute.dxil",
             "shader-replace/old.pdb", "cache/compiled.dxil", "data/save",
@@ -141,7 +141,7 @@ class PackageTests(unittest.TestCase):
             regular = [member.name for member in archive if member.isfile()]
             self.assertCountEqual(
                 regular,
-                ["vodka/" + name for name in (*FILES, "vodka-launcher")],
+                ["julia/" + name for name in (*FILES, "julia-launcher")],
             )
             for item in archive:
                 self.assertEqual((item.uid, item.gid, item.mtime), (0, 0, 0))
@@ -149,13 +149,13 @@ class PackageTests(unittest.TestCase):
                     self.assertEqual(item.mode, 0o755)
                     continue
                 self.assertTrue(item.isfile())
-                name = item.name.removeprefix("vodka/")
-                executable = name.endswith(".sh") or name == "vodka-launcher"
+                name = item.name.removeprefix("julia/")
+                executable = name.endswith(".sh") or name == "julia-launcher"
                 self.assertEqual(item.mode, 0o755 if executable else 0o644)
                 content = archive.extractfile(item).read()
                 if name.endswith(".sh"):
                     self.assertNotIn(b"\r", content)
-                elif name == "vodka-launcher":
+                elif name == "julia-launcher":
                     self.assertEqual(content, self.launcher.read_bytes())
                 else:
                     self.assertEqual(content, (self.portable / name).read_bytes())
@@ -171,7 +171,7 @@ class PackageTests(unittest.TestCase):
 
     def test_incomplete_input_preserves_previous_release(self):
         self.output.write_bytes(b"previous")
-        for path in (self.portable / SHADERS[1], self.portable / "shader_compiler.exe", self.portable / "vodka_core.dll", self.launcher):
+        for path in (self.portable / SHADERS[1], self.portable / "shader_compiler.exe", self.portable / "julia_core.dll", self.launcher):
             with self.subTest(path=path):
                 data = path.read_bytes()
                 path.unlink()

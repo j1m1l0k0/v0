@@ -105,7 +105,7 @@ fn only_system_fix_ids_are_authorized_and_only_gpu_pref_requires_a_runner() {
     }
     for name in [
         crate::config::GAME_EXE,
-        "vodka-launcher.exe",
+        "julia-launcher.exe",
         "larp-launcher.exe",
         "custom.dll",
         "missing.exe",

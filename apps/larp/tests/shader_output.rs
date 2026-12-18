@@ -7,7 +7,7 @@ mod shader_output;
 
 #[test]
 fn staging_refreshes_its_own_files_but_preserves_custom_packs() {
-    let root = std::env::temp_dir().join(format!("vodka-shaders-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("julia-shaders-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let dir = root.join("shader-replace");
     let name = "0000000000000000.compute.dxil";
@@ -48,7 +48,7 @@ fn cargo_binary_finds_compiled_replacements_without_an_override() {
     let compiled = repo.join("target/shader-replace");
     let bin = exe.parent().unwrap();
     let staged = bin.join("shader-replace");
-    if !staged.join(".vodka-build").is_dir() {
+    if !staged.join(".julia-build").is_dir() {
         return;
     }
     for entry in fs::read_dir(repo.join("shaders/replace")).unwrap() {
@@ -69,7 +69,7 @@ fn cargo_binary_finds_compiled_replacements_without_an_override() {
 fn incomplete_promoted_replacement_falls_back_to_translation() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let source = root.join("../../target/shader-replace");
-    let dir = std::env::temp_dir().join(format!("vodka-promotions-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("julia-promotions-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let name = "2dc364df5d3278b8.compute.dxil";
     let shader = dir.join(name);
@@ -94,7 +94,7 @@ fn incomplete_promoted_replacement_falls_back_to_translation() {
             assert!(summary.contains("usable=1 ") && summary.contains("refused=0"), "{log}");
         } else {
             assert!(summary.contains("usable=0 ") && summary.contains("refused=1"), "{log}");
-            assert!(log.contains("VODKA-Setup.exe") && log.contains("vodka-win64.zip"), "{log}");
+            assert!(log.contains("JULIA-NG-Setup.exe") && log.contains("julia-ng-win64.zip"), "{log}");
         }
     };
     check(false);

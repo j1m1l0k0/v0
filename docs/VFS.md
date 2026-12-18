@@ -1,7 +1,7 @@
 QPRINCIPAL RUST ENGINEERING TASK
 HIGH-PERFORMANCE VFS, BLOB STORAGE, SHADER CACHE, PACK STORAGE, STREAMING PIPELINE, DATA INTEGRITY & NATIVE IN-GAME COMPILATION PROGRESS
 
-Repository: E:\rs\vodka-ng
+Repository: E:\rs\julia-ng
 
 Primary implementation targets:
 
@@ -166,7 +166,7 @@ External overlays, desktop windows, browser interfaces, terminal progress bars, 
 
 Before modifying any files, inspect the actual repository:
 
-E:\rs\vodka-ng
+E:\rs\julia-ng
 
 Analyze the workspace and identify relevant crates, dependencies, APIs, ownership boundaries, execution paths, and compatibility contracts.
 
@@ -1895,7 +1895,7 @@ FINAL EXECUTION DIRECTIVE
 
 Work directly in:
 
-E:\rs\vodka-ng
+E:\rs\julia-ng
 
 Primary implementation targets:
 

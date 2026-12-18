@@ -1,7 +1,7 @@
 //! NVIDIA DLSS 5 neural rendering ("DLSS-NR") on the title's finished
 //! picture. Experimental and off by default. Enable via F10 or the launcher.
 //!
-//! Adapted from bangforyourbuck-sudo (VODKA #479, 27e8bae), with the
+//! Adapted from bangforyourbuck-sudo (JULIA-NG #479, 27e8bae), with the
 //! capability and debounce design from somacoder (#272, f83fb8d). Based on
 //! work by Git-Uzair and morphberry, HDR by Giuseppe Barchetta and
 //! resolution scaling by Jx275. GPL-3.0.

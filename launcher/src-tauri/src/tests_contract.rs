@@ -26,7 +26,7 @@ pub(crate) fn start_fixture<T>(mut start: impl FnMut() -> std::io::Result<T>) ->
 // Config discovery reads current_exe, cwd and environment. Run just this test
 // beside fixture files so parallel tests never see a modified environment.
 pub(crate) fn isolated(setup: impl FnOnce(&mut Command, &Path), check: impl FnOnce(&Path)) {
-    const FIXTURE: &str = "VODKA_LAUNCHER_CONTRACT_FIXTURE";
+    const FIXTURE: &str = "JULIA_LAUNCHER_CONTRACT_FIXTURE";
     if let Some(root) = env::var_os(FIXTURE) {
         let root = PathBuf::from(root);
         assert_eq!(
@@ -124,7 +124,7 @@ fn initial_paths_distinguish_working_directory_portable_and_base() {
                 }
             );
 
-            fs::write(install.join("vodka-portable.txt"), "").unwrap();
+            fs::write(install.join("julia-portable.txt"), "").unwrap();
             assert!(portable_directory(&install));
             assert!(!use_legacy_directory(&install, false));
             fs::create_dir(install.join("cache")).unwrap();
@@ -293,7 +293,7 @@ fn path_picker_contract_validates_type_extension_and_writable_ancestors() {
         GAME_EXE,
         "custom.EXE",
         "larp-launcher.exe",
-        "vodka-launcher.exe",
+        "julia-launcher.exe",
         "file.INI",
         "file.DLL",
     ] {
@@ -357,7 +357,7 @@ fn path_picker_contract_validates_type_extension_and_writable_ancestors() {
     }
     for name in [
         "larp-launcher.exe",
-        "vodka-launcher.exe",
+        "julia-launcher.exe",
         "file.INI",
         "missing.exe",
     ] {

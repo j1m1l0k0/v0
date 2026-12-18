@@ -988,7 +988,7 @@ impl ShaderCache {
 }
 
 /// The cache file format's name. `VSH5`: adds promoted root/table bindings,
-/// `raw_uav_shift_base`, and `packed_shifts` (with VODKA's BLAKE3 entry digest);
+/// `raw_uav_shift_base`, and `packed_shifts` (with JULIA-NG's BLAKE3 entry digest);
 /// older formats are ignored and translated again.
 const MAGIC: &[u8; 4] = b"VSH5";
 const STAGES: [HwStage; 8] = [
@@ -1970,7 +1970,7 @@ mod tests {
 
     #[test]
     fn a_pack_entry_round_trips_through_the_writer() {
-        let dir = std::env::temp_dir().join(format!("vodka-shader-pack-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("julia-shader-pack-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cache = VfsShaderCache::open(dir.join("shaders.pak")).unwrap();

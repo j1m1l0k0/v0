@@ -440,7 +440,7 @@ pub(crate) fn forget(resource: usize) {
 }
 
 /// Non-consuming check of the work in [`written`] for send-as-prepared
-/// (adapted from CUWF, vodka #1048). Registration publishes the buffer and
+/// (adapted from CUWF, julia #1048). Registration publishes the buffer and
 /// any first copy together under KEPT. A later registration is still picked
 /// up by [`written`], which alone drains the pending copies.
 pub(crate) fn will_copy(writes: &[usize]) -> bool {

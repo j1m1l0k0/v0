@@ -163,9 +163,9 @@ fn nr_packages_reject_shared_directories() {
 
 #[cfg(windows)]
 #[test]
-#[ignore = "set VODKA_TEST_NR_ARCHIVE to the pinned standalone ZIP for an offline extraction check"]
+#[ignore = "set JULIA_TEST_NR_ARCHIVE to the pinned standalone ZIP for an offline extraction check"]
 fn nr_archive_installs_only_the_selected_dll() {
-    let zip = std::env::var_os("VODKA_TEST_NR_ARCHIVE").unwrap();
+    let zip = std::env::var_os("JULIA_TEST_NR_ARCHIVE").unwrap();
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     for id in ["dlss-nr", "dlss-nr-compat"] {

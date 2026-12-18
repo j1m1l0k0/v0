@@ -1,11 +1,11 @@
-//! Stateless `xapu.dll` compatibility shim forwarding all calls to `vodka_core.dll`.
+//! Stateless `xapu.dll` compatibility shim forwarding all calls to `julia_core.dll`.
 #![allow(non_snake_case)]
 
 use core::ffi::c_void;
 
-use vodka_abi::{
-    VODKA_DLL_PROCESS_ATTACH, VodkaBool, VodkaHandle, VodkaHresult, VodkaXApuCommandId,
-    VodkaXApuConnectInput, VodkaXApuConnectOutput, VodkaXApuConnection, VodkaXApuResult,
+use julia_abi::{
+    JULIA_DLL_PROCESS_ATTACH, JuliaBool, JuliaHandle, JuliaHresult, JuliaXApuCommandId,
+    JuliaXApuConnectInput, JuliaXApuConnectOutput, JuliaXApuConnection, JuliaXApuResult,
 };
 
 /// Minimal loader-lock-safe `DllMain`.
@@ -15,74 +15,74 @@ use vodka_abi::{
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllMain(
-    hinst_dll: VodkaHandle,
+    hinst_dll: JuliaHandle,
     fdw_reason: u32,
     _lpv_reserved: *mut c_void,
-) -> VodkaBool {
-    if fdw_reason == VODKA_DLL_PROCESS_ATTACH {
+) -> JuliaBool {
+    if fdw_reason == JULIA_DLL_PROCESS_ATTACH {
         // SAFETY: valid `HMODULE` passed to `DllMain`.
         unsafe {
-            let _ = vodka_abi::DisableThreadLibraryCalls(hinst_dll);
+            let _ = julia_abi::DisableThreadLibraryCalls(hinst_dll);
         }
     }
     1
 }
 
 /// # Safety
-/// Stateless C-ABI trampoline to `vodka_core.dll!vodka_XApuConnect`.
+/// Stateless C-ABI trampoline to `julia_core.dll!julia_XApuConnect`.
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn XApuConnect(
-    input: *const VodkaXApuConnectInput,
-    output: *mut VodkaXApuConnectOutput,
-    handle: *mut *mut VodkaXApuConnection,
-) -> VodkaHresult {
-    // SAFETY: direct ABI pass-through to `vodka_core.dll`.
-    unsafe { vodka_abi::vodka_XApuConnect(input, output, handle) }
+    input: *const JuliaXApuConnectInput,
+    output: *mut JuliaXApuConnectOutput,
+    handle: *mut *mut JuliaXApuConnection,
+) -> JuliaHresult {
+    // SAFETY: direct ABI pass-through to `julia_core.dll`.
+    unsafe { julia_abi::julia_XApuConnect(input, output, handle) }
 }
 
 /// # Safety
-/// Stateless C-ABI trampoline to `vodka_core.dll!vodka_XApuDisconnect`.
+/// Stateless C-ABI trampoline to `julia_core.dll!julia_XApuDisconnect`.
 #[cfg(windows)]
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn XApuDisconnect(handle: *mut VodkaXApuConnection) -> VodkaHresult {
-    // SAFETY: direct ABI pass-through to `vodka_core.dll`.
-    unsafe { vodka_abi::vodka_XApuDisconnect(handle) }
+pub unsafe extern "system" fn XApuDisconnect(handle: *mut JuliaXApuConnection) -> JuliaHresult {
+    // SAFETY: direct ABI pass-through to `julia_core.dll`.
+    unsafe { julia_abi::julia_XApuDisconnect(handle) }
 }
 
 /// # Safety
-/// Stateless C-ABI trampoline to `vodka_core.dll!vodka_XApuEnqueueCommand`.
+/// Stateless C-ABI trampoline to `julia_core.dll!julia_XApuEnqueueCommand`.
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn XApuEnqueueCommand(
-    handle: *mut VodkaXApuConnection,
-    command: *const VodkaXApuCommandId,
+    handle: *mut JuliaXApuConnection,
+    command: *const JuliaXApuCommandId,
     total: *mut u32,
-) -> VodkaHresult {
-    // SAFETY: direct ABI pass-through to `vodka_core.dll`.
-    unsafe { vodka_abi::vodka_XApuEnqueueCommand(handle, command, total) }
+) -> JuliaHresult {
+    // SAFETY: direct ABI pass-through to `julia_core.dll`.
+    unsafe { julia_abi::julia_XApuEnqueueCommand(handle, command, total) }
 }
 
 /// # Safety
-/// Stateless C-ABI trampoline to `vodka_core.dll!vodka_XApuDequeueResult`.
+/// Stateless C-ABI trampoline to `julia_core.dll!julia_XApuDequeueResult`.
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn XApuDequeueResult(
-    handle: *mut VodkaXApuConnection,
-    out: *mut VodkaXApuResult,
-) -> VodkaHresult {
-    // SAFETY: direct ABI pass-through to `vodka_core.dll`.
-    unsafe { vodka_abi::vodka_XApuDequeueResult(handle, out) }
+    handle: *mut JuliaXApuConnection,
+    out: *mut JuliaXApuResult,
+) -> JuliaHresult {
+    // SAFETY: direct ABI pass-through to `julia_core.dll`.
+    unsafe { julia_abi::julia_XApuDequeueResult(handle, out) }
 }
 
 /// # Safety
-/// Stateless C-ABI trampoline to `vodka_core.dll!vodka_XApuGetResultCount`.
+/// Stateless C-ABI trampoline to `julia_core.dll!julia_XApuGetResultCount`.
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn XApuGetResultCount(
-    handle: *mut VodkaXApuConnection,
+    handle: *mut JuliaXApuConnection,
     total: *mut u32,
 ) -> u32 {
-    // SAFETY: direct ABI pass-through to `vodka_core.dll`.
-    unsafe { vodka_abi::vodka_XApuGetResultCount(handle, total) }
+    // SAFETY: direct ABI pass-through to `julia_core.dll`.
+    unsafe { julia_abi::julia_XApuGetResultCount(handle, total) }
 }

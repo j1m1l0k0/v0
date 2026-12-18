@@ -8,13 +8,13 @@
 //! - The online axis calibrator and trust gate are ported from
 //!   `chasmlol/reflex2-framewarp-reshade`.
 //! - The camera tuning controls, mirrored margins and field experiment adapt
-//!   `tomk134/vodka-fw` v0.7.0-fw4 (`02792df`, GPL-3.0-or-later).
+//!   `tomk134/julia-fw` v0.7.0-fw4 (`02792df`, GPL-3.0-or-later).
 //! - The stick velocity predictor (`cam_rate`, `stick_mean`), the mouse
 //!   slow-pan smoother (`mouse_rate`, exact/rate blend), warp timing
 //!   normalization (`span`), `slow_fade`, the eased calibrator weight and the
-//!   enabled-mode defaults are adapted from `tomk134/vodka-fw` Build 21
-//!   (commit `0ede3b2`, `patches/vodka-v0.7.3-framewarp.patch`,
-//!   GPL-3.0-or-later) by tomk134 (`tomgks#1371` on Fluxer). VODKA keeps its
+//!   enabled-mode defaults are adapted from `tomk134/julia-fw` Build 21
+//!   (commit `0ede3b2`, `patches/julia-v0.7.3-framewarp.patch`,
+//!   GPL-3.0-or-later) by tomk134 (`tomgks#1371` on Fluxer). JULIA-NG keeps its
 //!   own analytic field, fence-leased margin and tag-failure policy, and
 //!   clears every predictor state on resets and missed presents.
 
@@ -74,7 +74,7 @@ impl Mode {
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 static ENV_INIT: OnceLock<CameraTuning> = OnceLock::new();
 
-// Adapted from tomk134/vodka-fw v0.7.0-fw4 (02792df) with the Build 21
+// Adapted from tomk134/julia-fw v0.7.0-fw4 (02792df) with the Build 21
 // defaults (0ede3b2), both GPL-3.0-or-later.
 // Both controls apply to prediction only. Keep training on the full observed motion.
 // Both default to 0: moving the eye around the pivot uncovers a strip beside
@@ -602,7 +602,7 @@ pub(crate) struct AxisCalibrator {
     trust: i32,
     /// The weight the scale is used at (0 to 1): the trust's smoothstep, eased
     /// so trust won and lost a frame at a time does not shake the prediction
-    /// (tomk134/vodka-fw Build 21).
+    /// (tomk134/julia-fw Build 21).
     eased: f64,
     min_delta: f64,
     max_delta: f64,
@@ -742,7 +742,7 @@ struct PoseTracker {
     /// The title's own camera turn rate (radians/s, right and up), smoothed
     /// the more the slower it turns, and when it was last measured. The stick
     /// is predicted from it: the title eases and accelerates its stick camera
-    /// in ways no fixed stick gain follows (tomk134/vodka-fw Build 21).
+    /// in ways no fixed stick gain follows (tomk134/julia-fw Build 21).
     cam_rate: [f64; 2],
     cam_rate_ns: u64,
     /// Smoothed time between rendered frames (seconds, 0 before the first).
@@ -859,7 +859,7 @@ impl PoseTracker {
     /// The mouse's turn rate (radians/s) from its last reports up to `cutoff`:
     /// over as many as make 16 counts and at least 8 ms, back to 150 ms, so a
     /// slow pan (a count every few milliseconds) reads as evenly as a fast one.
-    /// `None` once the reports have stopped (adapted from tomk134/vodka-fw Build 21).
+    /// `None` once the reports have stopped (adapted from tomk134/julia-fw Build 21).
     fn mouse_rate(&self, cutoff: u64) -> Option<[f64; 2]> {
         let mut iter = self.mouse_history.iter().rev().skip_while(|s| s.ts_ns > cutoff);
         let last = iter.next()?;
@@ -1144,7 +1144,7 @@ struct Prediction {
 
 /// The part of a predicted turn that is made, by its speed (radians/s): none
 /// under 1 deg/s, all of it from 4 deg/s, smoothstep between. A lead that small
-/// cannot be seen, and its unevenness can (tomk134/vodka-fw Build 21).
+/// cannot be seen, and its unevenness can (tomk134/julia-fw Build 21).
 fn slow_fade(speed: f64) -> f64 {
     let t = ((speed.to_degrees() - 1.0) / 3.0).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -1356,7 +1356,7 @@ fn to_f32_16(m: &[[f64; 4]; 4]) -> [f32; 16] {
 // 3. NVIDIA Reflex 2 (`nvngx_latewarp.dll`) Discovery & Direct NGX Backend
 // ============================================================================
 
-/// Searches standard VODKA and NVIDIA NGX folders for `nvngx_latewarp.dll`.
+/// Searches standard JULIA-NG and NVIDIA NGX folders for `nvngx_latewarp.dll`.
 pub fn latewarp_dll_path() -> Option<PathBuf> {
     static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
     FOUND

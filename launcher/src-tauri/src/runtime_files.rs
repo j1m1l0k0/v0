@@ -1,6 +1,6 @@
 //! The split runtime's DLLs (`docs/hack_dlls.md`): the core and the console
 //! shims a release ships beside `shader_compiler.exe`, and the copies the title loads
-//! from its own folder when it starts without VODKA.
+//! from its own folder when it starts without JULIA-NG.
 //!
 //! The names are the crates' library outputs, so they are the `[lib]` names
 //! in each `Cargo.toml`. The Windows loader resolves imports
@@ -14,7 +14,7 @@ use anyhow::{Context, Result, ensure};
 
 /// The runtime DLLs: the core runtime and the console shims.
 pub(crate) const DLLS: &[&str] = &[
-    "vodka_core.dll",
+    "julia_core.dll",
     "d3d12_xs.dll",
     "xg_xs.dll",
     "xapu.dll",
@@ -62,7 +62,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 }
 
 /// The runtime DLLs whose copy in `game_dir` is absent or differs from the
-/// one in `root`: what a launch of the title without VODKA would load stale.
+/// one in `root`: what a launch of the title without JULIA-NG would load stale.
 /// Empty when the title's folder is unset, absent or is `root` itself.
 pub(crate) fn stale(root: &Path, game_dir: &Path) -> Result<Vec<&'static str>> {
     if game_dir.as_os_str().is_empty() || !game_dir.is_dir() || same_dir(root, game_dir) {
@@ -108,7 +108,7 @@ pub(crate) fn deploy(root: &Path, game_dir: &Path) -> Result<Vec<&'static str>> 
             dest.display()
         );
         let mut temp = tempfile::Builder::new()
-            .prefix(".vodka-runtime-")
+            .prefix(".julia-runtime-")
             .tempfile_in(game_dir)
             .with_context(|| format!("Writing next to {}", dest.display()))?;
         io::copy(&mut fs::File::open(&source)?, &mut temp)?;
@@ -123,6 +123,29 @@ pub(crate) fn deploy(root: &Path, game_dir: &Path) -> Result<Vec<&'static str>> 
             .with_context(|| format!("Installing {}", dest.display()))?;
         copied.push(dll);
     }
+    // Remove a stale pre-rename `vodka_core.dll` beside a newly deployed `julia_core.dll`.
+    let legacy_core = game_dir.join(crate::config::LEGACY_CORE_DLL);
+    if game_dir.join(crate::config::CORE_DLL).is_file()
+        && legacy_core.is_file()
+        && !linked(&legacy_core)
+    {
+        let _ = fs::remove_file(&legacy_core);
+    }
+    // Ensure standalone dependencies (`SDL3.dll` and `D3D12\D3D12Core.dll`) are
+    // also present next to `game_scarlett_master.exe` so it loads independently.
+    let sdl_src = root.join("SDL3.dll");
+    let sdl_dst = game_dir.join("SDL3.dll");
+    if sdl_src.is_file() && !sdl_dst.exists() && !linked(&sdl_dst) {
+        let _ = fs::copy(&sdl_src, &sdl_dst);
+    }
+    let agility_src = root.join("D3D12").join("D3D12Core.dll");
+    let agility_dir = game_dir.join("D3D12");
+    let agility_dst = agility_dir.join("D3D12Core.dll");
+    if agility_src.is_file() && !agility_dst.exists() && !linked(&agility_dir) {
+        if fs::create_dir_all(&agility_dir).is_ok() {
+            let _ = fs::copy(&agility_src, &agility_dst);
+        }
+    }
     Ok(copied)
 }
 
@@ -130,7 +153,7 @@ pub(crate) fn deploy(root: &Path, game_dir: &Path) -> Result<Vec<&'static str>> 
 /// there are missing or from an older runtime, so an update reaches the
 /// title's folder too. Returns the line for the launch log, or `None` when
 /// there is nothing to say. Never fails a launch: the launcher runs the game
-/// through VODKA even without the copies.
+/// through JULIA-NG even without the copies.
 pub(crate) fn update_for_launch(root: &Path, game_dir: &Path) -> Option<String> {
     if game_dir.as_os_str().is_empty() {
         return None;
@@ -170,12 +193,12 @@ mod tests {
 
     #[test]
     fn is_runtime_dll_matches_case_insensitively_only_exact_names() {
-        assert!(is_runtime_dll("vodka_core.dll"));
-        assert!(is_runtime_dll("VODKA_CORE.DLL"));
+        assert!(is_runtime_dll("julia_core.dll"));
+        assert!(is_runtime_dll("JULIA_CORE.DLL"));
         assert!(is_runtime_dll("AcpHal.dll"));
         assert!(!is_runtime_dll("d3d12.dll"));
-        assert!(!is_runtime_dll("vodka_core.dll."));
-        assert!(!is_runtime_dll("vodka_core"));
+        assert!(!is_runtime_dll("julia_core.dll."));
+        assert!(!is_runtime_dll("julia_core"));
     }
 
     #[test]
@@ -218,7 +241,7 @@ mod tests {
         runtime(root.path());
         let note = update_for_launch(root.path(), game.path()).unwrap();
         assert!(note.starts_with("Updated the runtime DLLs next to the game:"), "{note}");
-        assert!(note.contains("vodka_core.dll"), "{note}");
+        assert!(note.contains("julia_core.dll"), "{note}");
         // In sync now: nothing to say.
         assert_eq!(update_for_launch(root.path(), game.path()), None);
         // A bad game folder is reported, never a panic.

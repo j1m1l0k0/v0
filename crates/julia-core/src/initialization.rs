@@ -1,13 +1,13 @@
 //! Thread-safe lazy runtime bootstrap (`OnceLock`) invoked on the first
-//! `vodka_*` C-ABI call outside `DllMain` / the Windows Loader Lock.
+//! `julia_*` C-ABI call outside `DllMain` / the Windows Loader Lock.
 
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::OnceLock;
 
 use crate::configuration::{
-    ModulePaths, VodkaIni, apply_runtime_env, apply_unset_env_defaults, find_vodka_ini,
-    parse_vodka_ini,
+    ModulePaths, JuliaIni, apply_runtime_env, apply_unset_env_defaults, find_julia_ini,
+    parse_julia_ini,
 };
 
 static RUNTIME: OnceLock<()> = OnceLock::new();
@@ -16,7 +16,7 @@ thread_local! {
     static IN_BOOTSTRAP: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Ensures `vodka_core.dll` has initialized its allocator, configuration,
+/// Ensures `julia_core.dll` has initialized its allocator, configuration,
 /// logging, `larp-hle` registry wiring, and (when running inside an Xbox
 /// Scarlett title executable without `shader_compiler.exe`) the full standalone runtime.
 #[inline]
@@ -32,7 +32,7 @@ fn init_slow() {
     IN_BOOTSTRAP.with(|active| {
         assert!(
             !active.get(),
-            "vodka_core: illegal re-entrant vodka_* C-ABI call during runtime bootstrap"
+            "julia_core: illegal re-entrant julia_* C-ABI call during runtime bootstrap"
         );
     });
     RUNTIME.get_or_init(|| {
@@ -56,19 +56,21 @@ fn bootstrap_once() {
             return;
         };
 
-        let explicit_ini = std::env::var_os("VODKA_INI").map(std::path::PathBuf::from);
-        let mut ini = match find_vodka_ini(&paths.exe_dir, &paths.core_dir, explicit_ini.as_deref())
+        let explicit_ini = std::env::var_os("JULIA_INI")
+            .or_else(|| std::env::var_os("VODKA_INI"))
+            .map(std::path::PathBuf::from);
+        let mut ini = match find_julia_ini(&paths.exe_dir, &paths.core_dir, explicit_ini.as_deref())
         {
             Some(ini_path) => match std::fs::read_to_string(&ini_path) {
                 Ok(text) => {
                     let base = ini_path.parent().unwrap_or(&paths.exe_dir).to_path_buf();
-                    parse_vodka_ini(&text, &base, Some(ini_path))
+                    parse_julia_ini(&text, &base, Some(ini_path))
                 }
-                Err(_) => VodkaIni::default(),
+                Err(_) => JuliaIni::default(),
             },
-            None => VodkaIni::default(),
+            None => JuliaIni::default(),
         };
-        // Explicit LARP_* values win over vodka.ini, without touching it.
+        // Explicit LARP_* values win over julia.ini, without touching it.
         apply_runtime_env(&mut ini);
 
         // SAFETY: runs once before logging or worker threads start.
@@ -76,7 +78,7 @@ fn bootstrap_once() {
 
         larp_core::logging::init();
         if let Some(ref src) = ini.source_path {
-            tracing::info!(path = %src.display(), "vodka_core: loaded vodka.ini");
+            tracing::info!(path = %src.display(), "julia_core: loaded julia.ini");
         }
 
         // Materialize the HLE module registry once so `xmem::module()` wires
@@ -87,20 +89,20 @@ fn bootstrap_once() {
         // image loading and hook installation.
         if is_runtime_cli_exe(&paths.exe_path) {
             tracing::debug!(
-                "vodka_core: hosted inside shader_compiler.exe, skipping standalone bootstrap"
+                "julia_core: hosted inside shader_compiler.exe, skipping standalone bootstrap"
             );
             return;
         }
 
         if ini.standalone_hooks == Some(false) {
-            tracing::info!("vodka_core: standalone_hooks=false in vodka.ini; skipping title patches");
+            tracing::info!("julia_core: standalone_hooks=false in julia.ini; skipping title patches");
             return;
         }
 
         if let Err(error) = crate::standalone::bootstrap_if_title(&paths, &ini) {
-            tracing::error!(%error, "vodka_core: standalone title bootstrap failed");
+            tracing::error!(%error, "julia_core: standalone title bootstrap failed");
             larp_loader::log_crash(&format!(
-                "vodka_core: standalone title bootstrap failed: {error:#}"
+                "julia_core: standalone title bootstrap failed: {error:#}"
             ));
         }
     }
@@ -112,9 +114,9 @@ fn bootstrap_once() {
     }
 }
 
-/// True for the runtime CLI, which is `shader_compiler.exe`. The pre-rename
-/// `vodka` name is still accepted so an installation that has not migrated
-/// keeps working with this core.
+/// True for the offline shader compiler CLI (`shader_compiler.exe`), or the
+/// pre-rename `vodka.exe`, so loading `julia_core.dll` inside it skips the
+/// standalone title bootstrap.
 fn is_runtime_cli_exe(exe_path: &Path) -> bool {
     exe_path
         .file_stem()

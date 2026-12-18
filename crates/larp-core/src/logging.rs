@@ -1,11 +1,12 @@
 //! One tracing setup for every binary.
 //!
 //! Filter with `LARP_LOG` (falls back to `RUST_LOG`), e.g.
-//! `LARP_LOG=larp_loader=trace,info`. A plain release build logs info
-//! and above whatever the filter asks for; a build with the `diagnostics`
-//! feature can log every level and by default logs the layer's own debug
-//! lines too. Set `LARP_LOG_FILE` to an absolute path to mirror the same
-//! events to a plain-text file, replacing the previous run's log.
+//! `LARP_LOG=larp_loader=trace,info`. A plain release build logs warnings
+//! and errors by default; set `LARP_LOG=info` for the startup summary and
+//! the periodic frame line. A build with the `diagnostics` feature can log
+//! every level and by default logs the layer's own debug lines too. Set
+//! `LARP_LOG_FILE` to an absolute path to mirror the same events to a
+//! plain-text file, replacing the previous run's log.
 //!
 //! # Levels
 //!
@@ -15,11 +16,11 @@
 //!   back in a way that may show (a feature refused, a file missing, a view
 //!   left null). Once per kind, with a count if it repeats; never for an
 //!   expected event.
-//! - `info`, what a release build shows: what is running (build, console,
+//! - `info`, what `LARP_LOG=info` shows: what is running (build, console,
 //!   title, device, the settings and switches in effect, the upscaler),
 //!   milestones (the world is running, the title exited), and the periodic
 //!   frame line with the presents' timing. A few dozen lines at the start,
-//!   then a few lines each report.
+//!   then a few lines each report. Off by default: ask for it when needed.
 //! - `debug`, what a diagnostics build shows: the periodic reports of
 //!   counters, once-per-kind notes, the debugging switches' states, and
 //!   events that come at most a few hundred times a run.
@@ -57,12 +58,12 @@ const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
     LevelFilter::INFO
 };
 
-/// The filter without `LARP_LOG`: info, and in a diagnostics build the
-/// debug lines of the layer's own crates (every target starting `larp`).
+/// The filter without `LARP_LOG`: warnings only, and in a diagnostics build
+/// the debug lines of the layer's own crates (every target starting `larp`).
 const DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info,larp=debug"
 } else {
-    "info"
+    "warn"
 };
 
 pub fn init() {

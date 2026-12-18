@@ -155,6 +155,26 @@ fn runtime_root_comes_from_the_runtime_not_the_title_directory() {
 }
 
 #[test]
+fn the_titles_own_dll_runtime_wins_over_the_launchers_copy() {
+    let temp = tempfile::tempdir().unwrap();
+    let game = temp.path().join("game");
+    let launcher = temp.path().join("launcher");
+    fs::create_dir_all(&game).unwrap();
+    fs::create_dir_all(&launcher).unwrap();
+    let title = game.join(GAME_EXE);
+    fs::write(&title, b"title").unwrap();
+    fs::write(launcher.join("shader_compiler.exe"), b"runner").unwrap();
+    // The title folder is where the game loads its runtime from, so a
+    // launcher copy elsewhere must not be checked for missing DLLs instead.
+    fs::write(game.join(config::CORE_DLL), b"core").unwrap();
+    assert_eq!(runtime_dir_from(&title, Some(&launcher)).unwrap(), game);
+    // A legacy core name beside the title counts too.
+    fs::remove_file(game.join(config::CORE_DLL)).unwrap();
+    fs::write(game.join(config::LEGACY_CORE_DLL), b"legacy core").unwrap();
+    assert_eq!(runtime_dir_from(&title, Some(&launcher)).unwrap(), game);
+}
+
+#[test]
 fn play_without_the_title_fails_with_the_gamedir_message() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -191,7 +211,7 @@ fn direct_play_passes_only_the_titles_arguments() {
             .collect::<Vec<_>>()
     };
     assert_eq!(args(&cfg), ["-skipToIIS"]);
-    for vodka_only in [
+    for julia_only in [
         "run",
         "--execute",
         "--console",
@@ -200,8 +220,8 @@ fn direct_play_passes_only_the_titles_arguments() {
         "--",
     ] {
         assert!(
-            !args(&cfg).iter().any(|arg| arg == vodka_only),
-            "{vodka_only}"
+            !args(&cfg).iter().any(|arg| arg == julia_only),
+            "{julia_only}"
         );
     }
     cfg.launch.skip_intro = false;
@@ -882,7 +902,7 @@ fn unreadable_mfg_settings_are_left_alone() {
 
 #[test]
 fn powershell_quoting_doubles_every_quote_powershell_reads_as_one() {
-    assert_eq!(ps_single_quote(r"C:\Games\VODKA 1"), r"'C:\Games\VODKA 1'");
+    assert_eq!(ps_single_quote(r"C:\Games\JULIA-NG 1"), r"'C:\Games\JULIA-NG 1'");
     assert_eq!(ps_single_quote(r"C:\It's"), r"'C:\It''s'");
     // PowerShell also ends a single-quoted string at U+2018, U+2019,
     // U+201A and U+201B, and reads a doubled one as that character.

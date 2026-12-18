@@ -1433,7 +1433,7 @@ pub fn landed(into: Destination, ok: bool) {
 /// worker to create every texture. The drain visits ops front to back,
 /// so the helpers work from the back. Hosted::texture uses a OnceLock.
 /// The drain still resolves every reference and owns the command order.
-/// Adapted from larpcity/larp#5698, including VODKA's GPU detile ops.
+/// Adapted from larpcity/larp#5698, including JULIA-NG's GPU detile ops.
 pub(crate) fn prepare_burst(ops: &[Op]) {
     const MIN_BATCH: usize = 64;
     if ops.len() < MIN_BATCH {
@@ -2730,7 +2730,7 @@ pub(crate) fn submission() {
 mod maintenance;
 
 /// Never queue the submission behind a storage worker just to trim the
-/// cache (the contention described in MrHumanRebel's VODKA #947). A split
+/// cache (the contention described in MrHumanRebel's JULIA-NG #947). A split
 /// submission can retry this frame. Store::release still enforces the cap
 /// on every insertion, and taking the required upload ops is independent.
 fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
@@ -2917,7 +2917,7 @@ fn sparse_heaps() -> Option<SparseHeaps> {
     Some(SparseHeaps { ids, page: page as usize, revisions, pressure })
 }
 
-/// Arkenoz's VODKA #1008 moves the scan earlier. Only crossing the actual
+/// Arkenoz's JULIA-NG #1008 moves the scan earlier. Only crossing the actual
 /// target relaxes the allocator's fragmentation requirement.
 fn compaction_pressure(figures: Option<(crate::cardmem::Figures, u64)>, always: bool) -> Option<bool> {
     match figures {

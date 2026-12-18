@@ -1,4 +1,4 @@
-//! Ultra GI reflection rules, adapted from MarkPorohnja's VODKA #902 tests.
+//! Ultra GI reflection rules, adapted from MarkPorohnja's JULIA-NG #902 tests.
 //! Exercise the same compiled tables as lowering and cache lookup, without game files.
 use super::{Feed, LDS_BYTES, code_rules_for, feed_code, lds_bytes, lds_rule};
 use crate::native::ComputeIo;

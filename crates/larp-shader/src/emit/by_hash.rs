@@ -92,7 +92,7 @@ fn sun_tile_requested(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
-// Private A/B for CS_TemporalResolve2_Water, adapted from PoolBoyVI's VODKA #1285.
+// Private A/B for CS_TemporalResolve2_Water, adapted from PoolBoyVI's JULIA-NG #1285.
 // The 3x3 temporal search uses all four projected taps even when only store zero
 // survives. Reuse the existing s96 (half = 1, full = 0). As in #1285, the
 // v_nop at 0x114 can set SCC before 0x118 replaces it. The next writer after

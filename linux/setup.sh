@@ -33,7 +33,7 @@ if matches_hash "$compiler" "$compiler_sha"; then
     echo 'The verified shader compiler is already present.'
     exit 0
 fi
-[[ ! -e $compiler && ! -L $compiler ]] || die "Refusing to replace $compiler. Use a clean VODKA folder."
+[[ ! -e $compiler && ! -L $compiler ]] || die "Refusing to replace $compiler. Use a clean JULIA-NG folder."
 for tool in curl cabextract sha256sum; do
     command -v "$tool" >/dev/null || die "Install $tool to set up the Microsoft shader compiler."
 done
@@ -42,7 +42,7 @@ done
 # Verify the cabinet before extraction and the single DLL before publication.
 url=https://download.microsoft.com/download/38ab8f6d-3676-4860-ae84-3361308b9d7f/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/Installers/61d57a7a82309cd161a854a6f4619e52.cab
 member=fil3585cb2ea5db13cc0838f8d06b5c9679
-temp=$(mktemp -d -- "$bin/.vodka-compiler.XXXXXXXX")
+temp=$(mktemp -d -- "$bin/.julia-compiler.XXXXXXXX")
 trap 'rm -rf -- "$temp"' EXIT
 curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 2 -o "$temp/sdk.cab" "$url"
 matches_hash "$temp/sdk.cab" d951f1eefc051643ed28a0ba8bee804097bb9d6e7ee309d5c1be04f8272c0486 ||

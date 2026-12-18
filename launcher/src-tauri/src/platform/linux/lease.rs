@@ -58,7 +58,7 @@ pub(crate) fn monitor() -> io::Result<()> {
 
 #[test]
 fn run_test_monitor() {
-    if std::env::var_os("VODKA_TEST_MONITOR").is_some() {
+    if std::env::var_os("JULIA_TEST_MONITOR").is_some() {
         monitor().unwrap();
     }
 }
@@ -79,7 +79,7 @@ pub(crate) fn spawn<'a>(
             "--nocapture",
             "--quiet",
         ])
-        .env("VODKA_TEST_MONITOR", "1");
+        .env("JULIA_TEST_MONITOR", "1");
     guard
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

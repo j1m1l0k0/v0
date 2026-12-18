@@ -1,10 +1,10 @@
-Technical Architecture & Engineering Highlights (vodka-ng)
+Technical Architecture & Engineering Highlights (julia-ng)
 
-vodka-ng is a high-performance, native Windows x64 fork of the larp / VODKA Xbox Series compatibility layer written in Rust. Built directly on top of Direct3D 12 (Agility SDK), this fork introduces production-grade subsystems focused on multi-vendor GPU support (Intel Arc Alchemist), deterministic system memory governance (RAM Pressure), and zero-fragmentation compressed storage (LZ4 VFS) for shader and pipeline caches.
+julia-ng is a high-performance, native Windows x64 fork of the larp / JULIA-NG Xbox Series compatibility layer written in Rust. Built directly on top of Direct3D 12 (Agility SDK), this fork introduces production-grade subsystems focused on multi-vendor GPU support (Intel Arc Alchemist), deterministic system memory governance (RAM Pressure), and zero-fragmentation compressed storage (LZ4 VFS) for shader and pipeline caches.
 
 1. Intel Arc A770 (Xe-HPG / Alchemist) Native DX12 Support
 
-Rather than introducing a secondary Vulkan translation layer, vodka-ng preserves the native Windows Direct3D 12 execution backend as the single source of truth while porting and adapting Intel-specific shader, memory, and launcher policies for Intel Arc A770 (`0x8086:0x56A0`, 16 GB VRAM, Xe-HPG / Alchemist):
+Rather than introducing a secondary Vulkan translation layer, julia-ng preserves the native Windows Direct3D 12 execution backend as the single source of truth while porting and adapting Intel-specific shader, memory, and launcher policies for Intel Arc A770 (`0x8086:0x56A0`, 16 GB VRAM, Xe-HPG / Alchemist):
 • Centralized Hardware Capability Policy (`crates/larp-shader/src/caps.rs`): `#![forbid(unsafe_code)]` capability layer decoupling `GpuIdentity` (`IntelGeneration::{Alchemist, Battlemage, Other}`) and `WaveCapabilities` from `GpuCapabilities`. Battlemage-exclusive switches (`rcp_one_step`, `native_max_min`, `geometry_float_cuts`, `mesh_alloc`) are strictly gated off on Alchemist (`0x56A0`), preventing geometry corruption and driver hangs while enabling verified Xe-HPG paths (`heap_first_lane`, `table_words`, `masked_operands`, `point_loads`, `precise_fma`, `native_f16_trunc`, `offset_guard_base`).
 • RDNA2-to-SIMD16/SIMD32 Wave Lowering: Adapts console wave32/wave64 shader semantics (`emit/by_hash/narrow_waves.rs`, `emit/by_hash/rows16.rs`, `emit/bitcode/masked.rs`) to match Intel Execution Unit (EU) SIMD16/SIMD32 register pressure and occupancy constraints.
 • Strict Cache Identity & PSV0 Validation: All wave and hardware capability bits participate directly in the shader translation and pipeline cache keys (`v072_cache_compat` verified). Replacement shaders undergo strict PSV0, root-signature, and resource-binding validation, falling back safely to standard translation on mismatch.
@@ -32,7 +32,7 @@ Traditional file-per-shader caching causes severe NTFS Master File Table (MFT) o
 
 4. Engineering Standards & Methodology
 
-Development across vodka-ng adheres to strict systems-engineering invariants:
+Development across julia-ng adheres to strict systems-engineering invariants:
 • Narrowest Defensible Change: Targeted, minimal-scope modifications that preserve existing ABI/COM contracts and runtime behavior.
 • Explicit Ownership & Unsafe Discipline: Strict RAII host lifetimes separated from GPU fence completion, checked arithmetic for offsets/allocations, and zero unverified unsafe assumptions.
 • Evidence-Driven Optimization: Every architectural change is backed by deterministic profiling, cache-identity verification, and regression validation.

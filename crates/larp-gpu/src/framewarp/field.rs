@@ -1,5 +1,5 @@
 //! DLSS-G bidirectional distortion field for a rotation about the camera center.
-//! Adapted from tomk134/vodka-fw, fw4 (02792df2492a711c77b4903384f251dcb30741f6).
+//! Adapted from tomk134/julia-fw, fw4 (02792df2492a711c77b4903384f251dcb30741f6).
 //! With no translation, the two clip transforms give both mappings directly at
 //! any depth. There is no depth SRV, inverse search or per-frame descriptor edit.
 

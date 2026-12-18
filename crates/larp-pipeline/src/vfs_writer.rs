@@ -1025,7 +1025,7 @@ mod tests {
 
     fn temp_pak(name: &str) -> PathBuf {
         let mut dir = std::env::temp_dir();
-        dir.push(format!("vodka-vfs-{}-{name}", std::process::id()));
+        dir.push(format!("julia-vfs-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("cache.pak")

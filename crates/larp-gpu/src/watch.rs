@@ -620,7 +620,7 @@ fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(u
 }
 
 /// Append successful singletons for one final merge (victorportelada,
-/// VODKA #1019). Both inputs are ordered by start: `ask_run` visits the
+/// JULIA-NG #1019). Both inputs are ordered by start: `ask_run` visits the
 /// left half first. An earlier singleton can cover a later piece by
 /// reaching into a batch that starts *after* that piece's start.
 fn ask_singletons(

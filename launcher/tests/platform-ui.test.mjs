@@ -24,7 +24,7 @@ function fixture() {
     linux: { runner: 'proton', wine: '', pins: { frame_generation: 'off' } },
   }
   const platform = {
-    updateMode: 'manual', archive: 'vodka-linux-x86_64.tar.gz', agility: false,
+    updateMode: 'manual', archive: 'julia-linux-x86_64.tar.gz', agility: false,
     defaultPins: { frame_generation: 'off' }, requiredChecks: ['setup'], runnerChoices: ['proton', 'wine'], actions: ['checkSetup', 'installCompiler'],
     pickers: [['gameDir', 'fileOrDirectory'], ['wine', 'file'], ['proton', 'directory']],
     runtimeDir: '/install', core: config.paths.larpExe, messages: [],
@@ -60,7 +60,7 @@ test('System opens the selected component or root by ID and never asks for a dir
 
 test('manual releases exclude updater calls and Agility even with a stale catalog', async () => {
   const s = fixture()
-  assert.match(s.updateMenu(), /vodka-linux-x86_64\.tar\.gz[^]*data-link="releases"/)
+  assert.match(s.updateMenu(), /julia-linux-x86_64\.tar\.gz[^]*data-link="releases"/)
   assert.doesNotMatch(s.updateMenu(), /check-update|previous-versions/)
   await s.checkForUpdates(false)
   await s.checkForUpdates(true)
@@ -128,7 +128,7 @@ test('releasing a pin restores the previous value without a title settings write
 
 test('cancelling both import choices leaves the prior settings pending', async () => {
   const s = fixture()
-  s.boot.platform.importPath = '/config/vodka/launcher.json'
+  s.boot.platform.importPath = '/config/julia/launcher.json'
   s.confirmAction = async () => false
   await s.reviewLauncherImport()
   assert.equal(s.calls.length, 0)

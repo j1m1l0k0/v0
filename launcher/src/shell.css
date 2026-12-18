@@ -1,5 +1,5 @@
 /* ============================================================================
- * VODKA launcher shell: Downhill Revived's layout on VODKA's ember palette.
+ * JULIA-NG launcher shell: Downhill Revived's layout on JULIA-NG's ember palette.
  *
  * Loaded after style.css and layered over it. Every colour below comes from
  * the 14 theme tokens (theme.css / Palette Studio), so all presets, light ones
@@ -33,8 +33,8 @@
 :root {
   --font-sans: Archivo, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --font-display: Archivo, "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
-  --r: 8px;
-  --r-in: 6px;
+  --r: 12px;
+  --r-in: 8px;
   --radius-xs: var(--r-in);
   --radius-sm: var(--r);
   --radius-md: 10px;
@@ -1979,3 +1979,237 @@ html[dir="rtl"] .quick-pair .select-wrap:has(#quick-upscaler-mode) { width: 280p
   margin: 0;
   background: var(--raise);
 }
+
+/* -------------------------------------------------------------------------
+ * Windows-style shell: Start menu + taskbar (Lovable visual language)
+ * ---------------------------------------------------------------------- */
+
+.app-frame { position: relative; }
+
+.start-menu {
+  position: absolute;
+  inset: 0 0 56px;
+  z-index: 60;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 0 16px 12px;
+}
+
+.start-menu[hidden] { display: none; }
+
+.start-menu-panel {
+  width: min(760px, calc(100vw - 48px));
+  max-height: min(660px, calc(100vh - 150px));
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
+  backdrop-filter: blur(24px);
+  box-shadow: 0 24px 60px -24px rgb(28 15 5 / 0.35), 0 2px 10px rgb(28 15 5 / 0.08);
+  overflow: hidden;
+  animation: start-in 140ms var(--ease);
+}
+
+@keyframes start-in {
+  from { opacity: 0; transform: translateY(10px) scale(0.985); }
+}
+
+.start-search {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 16px 16px 8px;
+  padding: 0 14px;
+  height: 44px;
+  flex: none;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--fg-subtle);
+}
+
+.start-search svg { width: 16px; height: 16px; flex: none; }
+
+.start-search input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font-size: 14px;
+}
+
+.start-search input:focus { outline: none; }
+
+.start-menu-body {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 8px 16px 16px;
+  overflow-y: auto;
+}
+
+.start-group-title {
+  margin: 6px 4px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--fg-subtle);
+}
+
+.start-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px;
+}
+
+.start-grid-settings { grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); }
+
+.start-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 52px;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--fg);
+  text-align: start;
+}
+
+.start-item:hover:not(:disabled) {
+  background: var(--surface);
+  border-color: var(--border);
+}
+
+.start-item[aria-selected="true"] {
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
+}
+
+.start-item-icon {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  flex: none;
+  color: var(--accent);
+}
+
+.start-item-icon svg { width: 18px; height: 18px; }
+
+.start-item-label { font-size: 13.5px; font-weight: 600; }
+
+.start-item-meta {
+  margin-inline-start: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.start-subitem {
+  min-height: 34px;
+  padding: 4px 12px;
+  font-size: 13px;
+  color: var(--fg-muted);
+}
+
+.start-menu-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface) 45%, transparent);
+}
+
+.start-user { display: flex; align-items: center; gap: 10px; }
+
+.start-avatar {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #f43f5e, #8b5cf6);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.start-user-text { display: flex; flex-direction: column; line-height: 1.2; }
+.start-user-text small { font-size: 11px; color: var(--fg-subtle); }
+
+.taskbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 56px;
+  padding: 0 14px;
+  z-index: 70;
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-elevated) 88%, transparent);
+  backdrop-filter: blur(24px);
+}
+
+.taskbar-start {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  height: 40px;
+  padding: 0 16px 0 8px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--fg);
+  font-weight: 700;
+}
+
+.taskbar-start:hover { background: var(--surface); }
+
+.taskbar-start[aria-expanded="true"] {
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
+}
+
+.taskbar-start-logo {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  background: linear-gradient(135deg, #f43f5e, #8b5cf6);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 900;
+}
+
+.taskbar-start-label { font-size: 13.5px; }
+
+.taskbar-tray { display: flex; align-items: center; gap: 12px; }
+
+.taskbar-clock {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* the tray keeps the update button compact instead of a full-width card */
+.taskbar-tray .rail-update-btn {
+  min-height: 34px;
+  padding: 0 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.taskbar-tray .rail-update-label { white-space: nowrap; }

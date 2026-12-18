@@ -15734,9 +15734,9 @@ mod pr3145_tests {
             .collect()
     }
 
-    // Adapted from hodenbaer's ped_searches fixture in skuza-oss/vodka#1489
+    // Adapted from hodenbaer's ped_searches fixture in skuza-oss/julia#1489
     // (44b30536e3cb58bc90af7e2ae3f7816ff3a7c020). AMD skinning issue:
-    // LeagueRaINi (larp-amd#1026) and VGLALALA (vodka#1162).
+    // LeagueRaINi (larp-amd#1026) and VGLALALA (julia#1162).
     const PED_VELOCITY: u64 = 0xdd24_ff46_af3a_e6ee;
 
     // The loop and the later write request identical non-uniform handles.

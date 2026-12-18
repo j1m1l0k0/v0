@@ -12,7 +12,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: VODKA version
+      label: JULIA-NG version
       description: Include the release tag or build ID. On Windows, check the bottom of the launcher sidebar.
       placeholder: v0.6.3
     validations:
@@ -109,8 +109,8 @@ body:
       description: |
         **Drag and drop the files into this box** (zip them if GitHub refuses a file):
         - Windows: `launcher.log` from **Console → Open Logs Folder**
-        - Linux: choose **Log → Save log** in the Linux launcher. For the full terminal output, append `> vodka.log 2>&1` to the `linux/run.sh` command.
-        - For crashes, attach `7952987A/crashes.log` from your data folder. See Game & Paths on Windows. On Linux the default is `~/.local/share/vodka/data`.
+        - Linux: choose **Log → Save log** in the Linux launcher. For the full terminal output, append `> julia.log 2>&1` to the `linux/run.sh` command.
+        - For crashes, attach `7952987A/crashes.log` from your data folder. See Game & Paths on Windows. On Linux the default is `~/.local/share/julia/data`.
       placeholder: Drop launcher.log and crashes.log here
     validations:
       required: true
@@ -120,7 +120,7 @@ body:
     attributes:
       label: Checks
       options:
-        - label: I'm on the latest VODKA version.
+        - label: I'm on the latest JULIA-NG version.
           required: true
         - label: On Windows, I reviewed PC Setup.
           required: false

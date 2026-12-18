@@ -47,7 +47,7 @@ impl Module {
 
     // Adapted from hodenbaer's #1489 (44b30536). Keep the existing AMD and shader gates.
     /// RDNA 3 can take the wrong side of a repeated count test after a
-    /// record search (LeagueRaINi, larp-amd#1026, VGLALALA, vodka#1162).
+    /// record search (LeagueRaINi, larp-amd#1026, VGLALALA, julia#1162).
     /// A record other than -1 proves the first search ran. Fold only the
     /// repeated branch. Keeping the skip edge into the join is important:
     /// otherwise REUSE can share a handle from inside the divergent search

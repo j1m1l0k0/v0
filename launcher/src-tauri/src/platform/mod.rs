@@ -62,7 +62,7 @@ pub(crate) fn capabilities(base: &Path, c: &Config) -> Capabilities {
         .and_then(|exe| exe.parent().map(Path::to_owned));
     let facts = Capabilities {
         update_mode: "automatic",
-        archive: "vodka-win64.zip",
+        archive: "julia-ng-win64.zip",
         agility: true,
         shortcut: true,
         required_checks: vec!["cpu", "gamefiles", "shaders"],

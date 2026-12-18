@@ -199,7 +199,7 @@ fn gdk_blocks_and_truncated_requests() {
     }
 }
 
-// Fixtures via Sergey Aksenov (@SergeAx), skuza-oss/vodka#470, f408b7d.
+// Fixtures via Sergey Aksenov (@SergeAx), j1m1l0k0/v0#470, f408b7d.
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len())
         .step_by(2)

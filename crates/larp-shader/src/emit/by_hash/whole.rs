@@ -253,7 +253,7 @@
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
 
-    // megafist-dragon, VODKA #468, via recompdev/tequila 94e3ef88; paired-lane route
+    // megafist-dragon, JULIA-NG #468, via recompdev/tequila 94e3ef88; paired-lane route
     // adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1), reversible via LARP_PAIRED_SHADOWS=0.
     // CS_RTConstantCostShadowsTileClassificationNormalCones (8 x 8 threads, one console wave): the
     // classifier of the constant-cost RT local shadows (`rt_local_shadows` medium and above), one

@@ -1,6 +1,6 @@
 [package]
 name = "xg_xs"
-description = "Stateless Xbox Series X|S xg_xs.dll compatibility shim forwarding to vodka_core.dll."
+description = "Stateless Xbox Series X|S xg_xs.dll compatibility shim forwarding to julia_core.dll."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,7 +12,7 @@ name = "xg_xs"
 crate-type = ["cdylib"]
 
 [dependencies]
-vodka-abi.workspace = true
+julia-abi.workspace = true
 
 [lints]
 workspace = true

@@ -26,14 +26,14 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
   }
   if (startupError === 'enhancedBarriers') {
     return {
-      text: 'VODKA requires Direct3D 12 enhanced barriers, which are unavailable on the selected GPU (0x887A0004).',
+      text: 'JULIA-NG requires Direct3D 12 enhanced barriers, which are unavailable on the selected GPU (0x887A0004).',
       actions: [{ ...logs, primary: true }],
     }
   }
   if (startupError && typeof startupError === 'object' && 'd3d12' in startupError) {
     const code = '0x' + startupError.d3d12.toString(16).toUpperCase().padStart(8, '0')
     return {
-      text: t('VODKA could not initialize Direct3D 12 ({0}). See launcher.log for details.', code),
+      text: t('JULIA-NG could not initialize Direct3D 12 ({0}). See launcher.log for details.', code),
       actions: [{ ...logs, primary: true }],
     }
   }
@@ -56,7 +56,7 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
   const isPagefileOom = /^Windows ran out of virtual memory \/ pagefile/i.test(raw)
   const gpuCode = /^GPU (?:failure|Driver Reset \/ Device Removed) \(0x(887a000[567])\)/i.exec(raw)?.[1]
   const isVramOom = /^Out of VRAM\b/i.test(raw)
-  if (/internal VODKA error|0xc0000409/i.test(raw) && !isVramOom) {
+  if (/internal JULIA-NG error|0xc0000409/i.test(raw) && !isVramOom) {
     return { text: raw, actions: [logs] }
   }
   if (gpuCode) {

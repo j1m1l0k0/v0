@@ -1,7 +1,7 @@
 ROLE: STAFF / PRINCIPAL RUST SYSTEMS ENGINEER
 Windows x64 ABI • PE/COFF • GDK Compatibility • DLL Architecture • Runtime Integration
 
-PROJECT: vodka-ng
+PROJECT: julia-ng
 CORE SUBSYSTEM: larp-hle
 PRIMARY OBJECTIVE: Modularize larp-hle into independently compilable native Windows DLLs using a centralized runtime and thin forwarded-shim architecture.
 
@@ -11,7 +11,7 @@ TARGET PLATFORM: Windows x64 / Microsoft GDK / Xbox Series X compatibility layer
 
 TARGET DLLs:
 
-vodka_core.dll
+julia_core.dll
 d3d12_xs.dll
 xg_xs.dll
 xapu.dll
@@ -21,11 +21,11 @@ xmem.dll
 GameInput.dll
 1. PRIMARY ENGINEERING OBJECTIVE
 
-Refactor and extend the existing vodka-ng Rust workspace so that every required Xbox GDK compatibility DLL can be compiled independently as a native Windows x64 DLL.
+Refactor and extend the existing julia-ng Rust workspace so that every required Xbox GDK compatibility DLL can be compiled independently as a native Windows x64 DLL.
 
 The resulting architecture must consist of:
 
-One centralized runtime: vodka_core.dll.
+One centralized runtime: julia_core.dll.
 Seven independent compatibility shims: one DLL per original imported module.
 One shared ABI contract: a dedicated crate defining the cross-DLL interfaces.
 Exact PE export compatibility: preserve the original export names, ordinals, calling conventions and applicable forwarding semantics expected by the target executable.
@@ -37,7 +37,7 @@ This is a binary compatibility engineering task, not an opportunity to redesign 
 2. NON-NEGOTIABLE ARCHITECTURAL INVARIANTS
 2.1. Single Shared Runtime State
 
-All runtime-owned state MUST exist exclusively inside vodka_core.dll.
+All runtime-owned state MUST exist exclusively inside julia_core.dll.
 
 This includes:
 
@@ -66,7 +66,7 @@ The shims must be stateless compatibility layers.
 
 2.2. Centralized ABI
 
-Create a dedicated vodka-abi crate containing:
+Create a dedicated julia-abi crate containing:
 
 Shared #[repr(C)] structures.
 Explicitly sized integer types.
@@ -102,7 +102,7 @@ Runtime subsystem initialization.
 
 Perform runtime initialization lazily through a thread-safe central bootstrap mechanism.
 
-Use std::sync::OnceLock or an equivalent carefully designed synchronization mechanism inside vodka_core.dll.
+Use std::sync::OnceLock or an equivalent carefully designed synchronization mechanism inside julia_core.dll.
 
 The first API invocation must safely initialize the runtime exactly once.
 
@@ -114,7 +114,7 @@ The DLL architecture must work when the executable is launched without shader_co
 
 Configuration discovery must support:
 
-vodka.ini.
+julia.ini.
 settings.ini.
 Existing configuration mechanisms already implemented by the repository.
 
@@ -261,18 +261,18 @@ Present a complete implementation proposal.
 Evaluate the following target structure against the existing repository:
 
 text
-vodka-ng/
+julia-ng/
 │
 ├── Cargo.toml
 │
 ├── crates/
 │   │
-│   ├── vodka-abi/
+│   ├── julia-abi/
 │   │   ├── Cargo.toml
 │   │   └── src/
 │   │       └── lib.rs
 │   │
-│   ├── vodka-core/
+│   ├── julia-core/
 │   │   ├── Cargo.toml
 │   │   ├── build.rs
 │   │   └── src/
@@ -332,7 +332,7 @@ This is a proposed topology, not permission to restructure the repository indisc
 
 4.2. Central Runtime
 
-vodka-core must compile as:
+julia-core must compile as:
 
 toml
 [lib]
@@ -342,14 +342,14 @@ crate-type = ["cdylib"]
 Expected output:
 
 text
-vodka_core.dll
+julia_core.dll
 
 
 The core must expose stable C-compatible functions:
 
 rust
 #[no_mangle]
-pub unsafe extern "system" fn vodka_<Symbol>(/* verified ABI */) {
+pub unsafe extern "system" fn julia_<Symbol>(/* verified ABI */) {
     // Existing centralized implementation.
 }
 
@@ -385,7 +385,7 @@ Each shim must:
 
 Contain no duplicated runtime state.
 Depend on the shared ABI crate.
-Forward its public API to vodka_core.dll.
+Forward its public API to julia_core.dll.
 Preserve the original public ABI.
 Avoid initializing subsystems independently.
 Avoid linking complete copies of larp-hle.
@@ -399,7 +399,7 @@ Strategy A — Native PE export forwarding
 Use module-definition files:
 
 def
-EXPORT_NAME = vodka_core.vodka_EXPORT_NAME @ORDINAL
+EXPORT_NAME = julia_core.julia_EXPORT_NAME @ORDINAL
 
 
 The actual names and ordinals must be extracted from the target executable or another authoritative export specification.

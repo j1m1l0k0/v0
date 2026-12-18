@@ -12,7 +12,7 @@
 //! So the title's 27 static samplers ([`TITLE`]) are made right after the
 //! device, in the table's order, and kept ([`prime`]). The places are part of
 //! a blob's name ([`places`]): blobs written before this are not read.
-//! Only VODKA's own blob names change: the serialized root signatures stay
+//! Only JULIA-NG's own blob names change: the serialized root signatures stay
 //! byte for byte the same, so the driver's own shader cache still serves
 //! what it holds, and pipelines without static samplers, AMD, Intel and Wine
 //! are as before.

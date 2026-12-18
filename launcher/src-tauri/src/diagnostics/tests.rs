@@ -18,7 +18,7 @@ fn log_payload_preserves_stream_and_adds_filter_fields() {
         (
             "stderr",
             Kind::Play,
-            "2026-01-01T01:02:03Z  INFO vodka: ready",
+            "2026-01-01T01:02:03Z  INFO julia: ready",
             false,
             "game",
             "info",
@@ -98,7 +98,7 @@ fn safe_issue_form_is_allowlisted_and_contains_no_report_data() {
     let url = reqwest::Url::parse(ISSUE_URL).unwrap();
     assert_eq!(url.scheme(), "https");
     assert_eq!(url.host_str(), Some("github.com"));
-    assert_eq!(url.path(), "/skuza-oss/vodka/issues/new");
+    assert_eq!(url.path(), "/j1m1l0k0/v0/issues/new");
     let fields: std::collections::HashMap<_, _> = url.query_pairs().collect();
     assert_eq!(fields.len(), 4);
     assert_eq!(fields["template"], "bug_report.yml");
@@ -126,7 +126,7 @@ fn report_uses_validated_settings_and_verified_release_stamp_without_running_it(
         "upscaler_mode = native\nnickname = private-data\n",
     )
     .unwrap();
-    let exe = b"MZ...VODKA-BUILD-ID:123456789abc-20261212000000;";
+    let exe = b"MZ...JULIA-NG-BUILD-ID:123456789abc-20261212000000;";
     fs::write(&paths.larp_exe, exe).unwrap();
     let mut history = History::default();
     for (source, kind, path) in [
@@ -176,11 +176,11 @@ fn release_stamp_and_root_come_from_the_runtime_not_the_title() {
     let game = base.join("game");
     fs::create_dir_all(&game).unwrap();
     let title = game.join(crate::config::GAME_EXE);
-    fs::write(&title, b"MZ...VODKA-BUILD-ID:111111111111-20260101000000;").unwrap();
+    fs::write(&title, b"MZ...JULIA-NG-BUILD-ID:111111111111-20260101000000;").unwrap();
     let runtime = game.join(crate::config::RUNTIME_EXE);
     fs::write(
         &runtime,
-        b"MZ...VODKA-BUILD-ID:222222222222-20260202000000;",
+        b"MZ...JULIA-NG-BUILD-ID:222222222222-20260202000000;",
     )
     .unwrap();
     let mut config = Config::default();
@@ -200,7 +200,7 @@ fn malformed_or_missing_inputs_produce_no_raw_errors_or_untrusted_settings() {
     let mut config = Config::default();
     config.launch.resolution = "secret".to_owned();
     config.paths.larp_exe = temp.path().join("secret.exe");
-    for bytes in [&b"malformed"[..], b"MZ...VODKA-BUILD-ID:123456789abc-20261212000000;VODKA-BUILD-ID:123456789abc-20261212000001;"] {
+    for bytes in [&b"malformed"[..], b"MZ...JULIA-NG-BUILD-ID:123456789abc-20261212000000;JULIA-NG-BUILD-ID:123456789abc-20261212000001;"] {
         fs::write(&config.paths.larp_exe, bytes).unwrap();
         assert_eq!(updater::installed_build_id(&config.paths.larp_exe), None);
     }
