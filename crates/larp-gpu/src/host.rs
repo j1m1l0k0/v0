@@ -17653,7 +17653,10 @@ impl Host {
                 return None;
             }
         }
-        if (p.width, p.height, p.format) != (width, height, format) {
+        // A title size change while exclusive fullscreen is not the swap
+        // chain's to take: its buffers follow the display mode until the
+        // mode is left, and the next present resizes them then.
+        if !EXCLUSIVE.load(Ordering::Acquire) && (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // Advance the target-view epoch strictly before `ResizeBuffers`
