@@ -75,6 +75,9 @@ const DEFAULT: u32 = u32::MAX;
 /// output size (an `f32`'s bits).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
 static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
+/// The player's own render scale ([`ask_scale`]); the dynamic controller
+/// never goes above it and never changes it ([`ask_dynamic_scale`]).
+static PLAYER_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
 
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
@@ -210,15 +213,40 @@ pub fn missing(upscaler: u32, why: &str) {
 
 /// Asks for a render size of `scale` of the output size (see
 /// [`render_size`]); from any thread, taken at the title's frame
-/// reset.
+/// reset. This is the player's choice: it is also the dynamic controller's
+/// ceiling.
 pub fn ask_scale(scale: f64) {
+    let bits = (scale as f32).to_bits();
+    PLAYER_SCALE.store(bits, Relaxed);
+    ASKED_SCALE.store(bits, Relaxed);
+}
+
+/// Moves the render size for the dynamic performance controller
+/// ([`crate::dynperf`]) without changing the player's own choice.
+pub fn ask_dynamic_scale(scale: f64) {
     ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
 }
 
-/// The render scale asked for now: the player's choice, or the dynamic
-/// performance controller's last step ([`crate::dynperf`]).
+/// The render scale in effect now (the player's, or the controller's step),
+/// after the console's own limits.
 pub fn asked_scale() -> f32 {
-    f32::from_bits(ASKED_SCALE.load(Relaxed))
+    resolved(f32::from_bits(ASKED_SCALE.load(Relaxed)))
+}
+
+/// The player's own render scale: what the controller may restore up to.
+pub fn player_scale() -> f32 {
+    resolved(f32::from_bits(PLAYER_SCALE.load(Relaxed)))
+}
+
+/// What the title is really given for `scale` with the upscaler and output in
+/// force (Series S caps near-native scales at Quality).
+fn resolved(scale: f32) -> f32 {
+    resolved_scale(
+        scale,
+        crate::console::current(),
+        asked_upscaler(),
+        BUDGETED_OUTPUT.get().copied(),
+    )
 }
 
 /// The title's frame reset is hooked ([`resetting`] is called from it) and

@@ -6,11 +6,11 @@
 //! detail, long draw distance) fail by exhausting memory, not by being a few
 //! percent slower.
 //!
-//! The numbers are budgets, not benchmarks: a 1080p deferred frame with the
-//! full texture set is taken to need ~4 GiB of video memory for the title
-//! plus ~1 GiB for the desktop and ~1 GiB of targets/streaming slack, which
-//! is what makes 7 and 11 GiB the texture boundaries. They are reviewed when
-//! the measured VRAM row of the overlay says they are wrong.
+//! The 7 and 11 GiB texture boundaries are the ones the Setup check already
+//! recommends: under 7 the full texture set does not fit beside the desktop,
+//! under 11 it fits without headroom for the title's targets and streaming.
+//! They are reviewed when the measured VRAM row of the overlay says they are
+//! wrong.
 
 use serde::Serialize;
 
@@ -50,6 +50,9 @@ pub fn recommend(
     // lowest tier, never the benefit of the doubt.
     let vram_gib = (vram_bytes.unwrap_or(0) as u64 / GIB) as u32;
     let ram_gib = (ram_bytes.unwrap_or(0) as u64 / GIB) as u32;
+    // Logical cores (threads): the launcher has no physical-core or topology
+    // query, and threads are what the title's CPU work is spread over, so
+    // the tiers are read on that number.
     let cores = logical_cores.max(1) as u32;
     let vendor = match vendor_id {
         Some(0x10de) => "nvidia",

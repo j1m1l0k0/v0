@@ -1093,13 +1093,42 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
     result == 0
 }
 
-/// The DLSS-G options last given: 0 for none yet, else 1 + mode * 8 +
-/// frames generated.
+/// The DLSS-G options last given: 0 for none yet, else the mode in the high
+/// byte and the frames generated in the low one.
 static GIVEN: AtomicU32 = AtomicU32::new(0);
+/// DLSS-G Dynamic MFG support as the driver reported it: 0 unknown,
+/// 1 unsupported, 2 supported (`bIsDynamicMFGSupported`).
+static DYNAMIC_MFG: AtomicU32 = AtomicU32::new(0);
 /// If Streamline rejected a higher requested `num_frames_to_generate` (e.g.
 /// 3x/4x on a card whose driver caps DLSS-G at 2x), remember the stepped-down
 /// maximum so we don't churn `slDLSSGSetOptions` on every present.
 static STEPPED_DOWN_MAX: AtomicU32 = AtomicU32::new(0);
+
+/// The SDK's `DLSSGMode` number: `eOff` 0, `eOn` 1, `eDynamic` 3 (the header
+/// also has `eAuto` 2 between them; never used here).
+fn dlssg_mode(on: bool, dynamic: bool) -> u32 {
+    match (on, dynamic) {
+        (false, _) => 0,
+        (true, true) => 3,
+        (true, false) => 1,
+    }
+}
+
+fn dynamic_mfg_allowed() -> bool {
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        std::env::var("LARP_FG_DYNAMIC").map_or(true, |value| {
+            !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")
+        })
+    })
+}
+
+/// Dynamic MFG is used where the driver reported support and the user did
+/// not turn it off (`LARP_FG_DYNAMIC=0`): the driver then picks the
+/// multiplier up to the asked one to meet the display's refresh rate.
+fn dynamic_mfg_wanted() -> bool {
+    DYNAMIC_MFG.load(Relaxed) == 2 && dynamic_mfg_allowed()
+}
 
 /// Hard ceiling recorded if `slDLSSGSetOptions` explicitly refused a higher
 /// requested frame count on this card/driver.
@@ -1122,16 +1151,19 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
     } else {
         requested
     };
-    let key = 1 + u32::from(on) * 8 + effective;
-    if GIVEN.load(Relaxed) == key {
-        return Some(effective);
-    }
     let viewport = viewport();
     let mut try_count = effective;
+    let mut dynamic = on && dynamic_mfg_wanted();
     loop {
+        let mode = dlssg_mode(on, dynamic);
+        debug_assert!(try_count < 256, "the count shares the key's low byte");
+        let key = (mode << 8) | try_count;
+        if GIVEN.load(Relaxed) == key {
+            return Some(try_count);
+        }
         let options = DlssgOptions {
             base: Base::new(Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]), 5),
-            mode: u32::from(on),
+            mode,
             num_frames_to_generate: try_count,
             flags: RETAIN_RESOURCES_WHEN_OFF,
             dynamic_res_width: 0,
@@ -1150,6 +1182,7 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
             reserved15: 2,
             queue_parallelism_mode: 0,
             enable_user_interface_recomposition: 0,
+            // 0: the display's own refresh rate is the dynamic target.
             dynamic_target_frame_rate: 0.0,
         };
         // SAFETY: options of the SDK's layout, alive for the call.
@@ -1163,9 +1196,23 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
                     "Streamline: stepped DLSS-G generated frame count down to what this card supports"
                 );
             }
-            GIVEN.store(1 + u32::from(on) * 8 + try_count, Relaxed);
-            tracing::debug!(on, count = try_count, result, "Streamline: DLSS-G options given");
+            GIVEN.store(key, Relaxed);
+            if dynamic {
+                tracing::info!(
+                    max = try_count,
+                    "Streamline: DLSS-G dynamic MFG on: the driver picks the multiplier up to the asked one for the display's refresh"
+                );
+            }
+            tracing::debug!(on, count = try_count, mode, result, "Streamline: DLSS-G options given");
             return Some(try_count);
+        }
+        if dynamic {
+            // The state query said supported, but the mode was refused:
+            // remember it and fall back to the fixed multiplier once.
+            DYNAMIC_MFG.store(1, Relaxed);
+            dynamic = false;
+            tracing::warn!(result, "Streamline: DLSS-G refused dynamic MFG; using the fixed multiplier");
+            continue;
         }
         if on && try_count > 1 {
             try_count -= 1;
@@ -1260,6 +1307,13 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
                 "Streamline: DLSS-G VSync support reported"
             );
         }
+        let dynamic = if state.is_dynamic_mfg_supported != 0 { 2 } else { 1 };
+        if DYNAMIC_MFG.swap(dynamic, Relaxed) != dynamic {
+            tracing::info!(
+                supported = dynamic == 2,
+                "Streamline: DLSS-G dynamic MFG support reported"
+            );
+        }
         Some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
     } else {
         said("slDLSSGGetState", result);
@@ -1323,6 +1377,23 @@ mod tests {
             })
             .is_ok()
         );
+    }
+
+    #[test]
+    fn dlssg_mode_matches_the_sdk_enum_and_the_given_key_is_unique() {
+        // sl_dlss_g.h: eOff 0, eOn 1, eAuto 2, eDynamic 3. eAuto is never given.
+        assert_eq!(super::dlssg_mode(false, false), 0);
+        assert_eq!(super::dlssg_mode(false, true), 0);
+        assert_eq!(super::dlssg_mode(true, false), 1);
+        assert_eq!(super::dlssg_mode(true, true), 3);
+        let mut keys = std::collections::HashSet::new();
+        for (on, dynamic) in [(false, false), (true, false), (true, true)] {
+            for count in 1..=8 {
+                let key = (super::dlssg_mode(on, dynamic) << 8) | count;
+                assert_ne!(key, 0);
+                assert!(keys.insert(key), "{on} {dynamic} {count}");
+            }
+        }
     }
 
     #[test]

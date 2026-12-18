@@ -17632,6 +17632,15 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
+        // Display-mode work is DXGI work on this thread (the swap chain's
+        // owner) and must run before every present path, including frame
+        // generation's own presenting below. It precedes the size check:
+        // entering fullscreen changes the back buffer size, not the title's.
+        #[cfg(windows)]
+        {
+            apply_fullscreen(&p.swap_chain, p.hwnd, [width, height], format);
+            leave_dxgi_fullscreen(&p.swap_chain);
+        }
         // Issue #96: if the HWND was destroyed under the swap chain (session change, a close
         // that reached the title's own procedure), end the run instead of running on as a
         // headless zombie process; #267: through the title's ending, not `process::exit`.
@@ -17852,11 +17861,6 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                #[cfg(windows)]
-                {
-                    apply_fullscreen(&p.swap_chain, p.hwnd);
-                    leave_dxgi_fullscreen(&p.swap_chain);
-                }
                 if xefg {
                     crate::xefg::before_present();
                 }
@@ -18231,11 +18235,20 @@ fn exclusive_after_event(pending: &AtomicBool, query: impl FnOnce() -> Option<bo
 
 #[cfg(windows)]
 fn leave_dxgi_fullscreen(swap_chain: &IDXGISwapChain3) {
-    // A fullscreen entered by our own display mode is left only when asked
-    // (`apply_fullscreen`): this recovery is for one the title or DXGI
-    // switched to by itself (its Alt+Enter).
+    // Fullscreen entered by our own display mode is kept, but the system can
+    // leave it behind us (Alt+Tab, minimize, the title's own call): notice
+    // that so `present_flags` and the status line stop lying.
     if EXCLUSIVE.load(Ordering::Acquire) {
-        CHECK_FULLSCREEN.store(false, Ordering::Relaxed);
+        if CHECK_FULLSCREEN.swap(false, Ordering::Relaxed) {
+            let mut full = windows::core::BOOL(0);
+            // SAFETY: a live swap chain and a writable BOOL.
+            if unsafe { swap_chain.GetFullscreenState(Some(&mut full), None) }.is_ok()
+                && !full.as_bool()
+            {
+                EXCLUSIVE.store(false, Ordering::Release);
+                tracing::info!("display mode: exclusive fullscreen was left by the system");
+            }
+        }
         return;
     }
     let exclusive = exclusive_after_event(&CHECK_FULLSCREEN, || {
@@ -19364,8 +19377,8 @@ static SWAPCHAIN_SIZE: AtomicU64 = AtomicU64::new(0);
 static BACKDROP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// `WM_APP_BORDERLESS` parameter: fit an already borderless window again
-/// ([`refit_borderless`]).
-const REFIT: usize = 3;
+/// ([`refit_borderless`]). Must not collide with the `ASKED_*` mode numbers.
+const REFIT: usize = 0xFF;
 
 /// Fits `(sw, sh)` inside `(mw, mh)` preserving aspect ratio; returns `(ox, oy, w, h)`.
 /// Bars of at most 1% of the monitor's side are not kept: stretching that
@@ -19582,56 +19595,64 @@ fn switch_borderless(hwnd: HWND) {
     }
 }
 
-/// Exclusive-fullscreen request made on the window thread: 0 none, 1 enter,
-/// 2 leave, 3 leave and then go borderless.
+/// Exclusive-fullscreen desire from the window thread: 0 none, 1 enter,
+/// 2 leave, 3 leave and then go borderless. A latch, not a queue: a later
+/// choice overwrites it, so the present thread always reconciles toward the
+/// last thing the player picked.
 static FULLSCREEN_WANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// Whether the swap chain is in exclusive fullscreen because of
-/// [`apply_display_mode`] (not switched by the title itself).
+/// [`apply_display_mode`] (not switched by the title itself). Written by the
+/// present thread, which owns the swap chain; read everywhere else.
 static EXCLUSIVE: AtomicBool = AtomicBool::new(false);
+/// A DXGI fullscreen transition is running on the present thread: the window
+/// thread must not restyle the window until it ends.
+static TRANSITION: AtomicBool = AtomicBool::new(false);
 const WANT_NONE: u8 = 0;
 const WANT_ENTER: u8 = 1;
 const WANT_LEAVE: u8 = 2;
 const WANT_LEAVE_BORDERLESS: u8 = 3;
 
+fn in_transition() -> bool {
+    TRANSITION.load(Ordering::Acquire)
+}
+
 /// Applies one requested display mode on the window's thread. Exclusive
 /// fullscreen is entered and left by the present thread
-/// ([`apply_fullscreen`]), which owns the swap chain.
+/// ([`apply_fullscreen`]), which owns the swap chain, so this only records
+/// the desire and does the borderless restyle when no transition is running.
 fn apply_display_mode(hwnd: HWND, asked: u8) {
     let Some(mode) = DisplayMode::from_asked(asked) else { return };
     let exclusive = EXCLUSIVE.load(Ordering::Acquire);
     let borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     match mode {
         DisplayMode::Windowed => {
-            if exclusive {
-                FULLSCREEN_WANT.store(WANT_LEAVE, Ordering::Release);
-            } else if borderless {
+            // Stored even when not exclusive: it cancels a pending enter.
+            FULLSCREEN_WANT.store(WANT_LEAVE, Ordering::Release);
+            if !exclusive && borderless && !in_transition() {
                 switch_borderless(hwnd);
             }
         }
         DisplayMode::Borderless => {
-            if exclusive {
-                FULLSCREEN_WANT.store(WANT_LEAVE_BORDERLESS, Ordering::Release);
-            } else if !borderless {
+            FULLSCREEN_WANT.store(WANT_LEAVE_BORDERLESS, Ordering::Release);
+            if !exclusive && !borderless && !in_transition() {
                 switch_borderless(hwnd);
             }
         }
         DisplayMode::Fullscreen => {
             // Exclusive fullscreen needs the plain window back first.
-            if borderless {
+            if borderless && !in_transition() {
                 switch_borderless(hwnd);
             }
-            if !exclusive {
-                FULLSCREEN_WANT.store(WANT_ENTER, Ordering::Release);
-            }
+            FULLSCREEN_WANT.store(WANT_ENTER, Ordering::Release);
         }
     }
 }
 
-/// Enters or leaves DXGI exclusive fullscreen when the window thread asked
-/// (`FULLSCREEN_WANT`), on the thread that owns the swap chain. A present in
-/// exclusive fullscreen must not name the tearing flag ([`present_flags`]).
+/// Enters or leaves DXGI exclusive fullscreen toward `FULLSCREEN_WANT`, on
+/// the thread that owns the swap chain. A present in exclusive fullscreen
+/// must not name the tearing flag ([`present_flags`]).
 #[cfg(windows)]
-fn apply_fullscreen(swap_chain: &IDXGISwapChain3, hwnd: HWND) {
+fn apply_fullscreen(swap_chain: &IDXGISwapChain3, hwnd: HWND, size: [u32; 2], format: DXGI_FORMAT) {
     let want = FULLSCREEN_WANT.swap(WANT_NONE, Ordering::AcqRel);
     if want == WANT_NONE {
         return;
@@ -19639,35 +19660,52 @@ fn apply_fullscreen(swap_chain: &IDXGISwapChain3, hwnd: HWND) {
     let exclusive = EXCLUSIVE.load(Ordering::Acquire);
     let enter = want == WANT_ENTER;
     if enter == exclusive {
-        // Already in (or out of) exclusive fullscreen: only the borderless
-        // switch a leave was paired with may remain.
-        if want == WANT_LEAVE_BORDERLESS && !exclusive {
+        return;
+    }
+    // Fullscreen restyles and resizes the window, and DXGI waits for the
+    // window's thread to handle those messages: keep that thread out of the
+    // window's style for the duration.
+    TRANSITION.store(true, Ordering::Release);
+    // SAFETY: the presenter owns the swap chain; a leave names no target and
+    // an entry takes the chain's output.
+    let switched = unsafe { swap_chain.SetFullscreenState(enter, None) };
+    if let Err(e) = &switched {
+        TRANSITION.store(false, Ordering::Release);
+        tracing::warn!(error = %e, "display mode: could not switch exclusive fullscreen; staying as is");
+        // A failed entry keeps the borderless default rather than a
+        // half-switched window.
+        if enter {
             post_display_mode(hwnd, ASKED_BORDERLESS);
         }
         return;
     }
-    // SAFETY: the presenter owns the swap chain; a leave names no target and
-    // an entry takes the chain's output.
-    match unsafe { swap_chain.SetFullscreenState(enter, None) } {
-        Ok(()) => {
-            EXCLUSIVE.store(enter, Ordering::Release);
-            if enter {
-                tracing::info!("display mode: exclusive fullscreen");
-            } else {
-                tracing::info!("display mode: left exclusive fullscreen");
-                if want == WANT_LEAVE_BORDERLESS {
-                    post_display_mode(hwnd, ASKED_BORDERLESS);
-                }
-            }
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "display mode: could not switch exclusive fullscreen; staying as is");
-            // A failed entry keeps the borderless default instead of a
-            // half-switched window.
-            if enter {
-                post_display_mode(hwnd, ASKED_BORDERLESS);
-            }
-        }
+    EXCLUSIVE.store(enter, Ordering::Release);
+    tracing::info!(exclusive = enter, "display mode: exclusive fullscreen switched");
+    // Flip-model swap chains must have their buffers made again after a
+    // fullscreen transition, or the next Present fails (DXGI docs). On
+    // entry the client area is the display mode; on exit, the title's size.
+    // The presenter's own size fields keep the title's, so the normal resize
+    // path does not undo this.
+    let (width, height) = if enter {
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        // SAFETY: a plain query of our window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect) };
+        ((rect.right - rect.left) as u32, (rect.bottom - rect.top) as u32)
+    } else {
+        (size[0], size[1])
+    };
+    settle_now(WHY_SYNC);
+    invalidate_target_views();
+    crate::dlssfg::before_resize();
+    crate::framewarp::before_resize();
+    // SAFETY: no back buffer is held; every submission was waited for.
+    match unsafe { swap_chain.ResizeBuffers(buffers(), width, height, format, swap_chain_flags()) } {
+        Ok(()) => tracing::info!(width, height, exclusive = enter, "display mode: swap chain buffers made again"),
+        Err(e) => tracing::warn!(error = %e, "display mode: swap chain buffers not made again"),
+    }
+    TRANSITION.store(false, Ordering::Release);
+    if !enter && want == WANT_LEAVE_BORDERLESS {
+        post_display_mode(hwnd, ASKED_BORDERLESS);
     }
 }
 

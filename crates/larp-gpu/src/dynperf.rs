@@ -42,9 +42,11 @@ const GPU_BOUND_SHARE: f64 = 0.5;
 
 /// What the controller sees once a second.
 pub struct Input {
-    /// The player's scale now ([`crate::dlss::asked_scale`]); a value that is
-    /// not the one the controller last applied means the player changed it.
+    /// The render scale in effect now ([`crate::dlss::asked_scale`]), after
+    /// the console's limits.
     pub asked_scale: f32,
+    /// The player's own scale ([`crate::dlss::player_scale`]): the ceiling.
+    pub player_scale: f32,
     /// Average frame time over the last second, milliseconds.
     pub ms: f64,
     /// Of `ms`, the part the CPU spent waiting for the GPU, milliseconds.
@@ -73,8 +75,8 @@ pub struct Controller {
 }
 
 impl Controller {
-    pub fn new(target_fps: u32, floor: f32, asked_scale: f32) -> Self {
-        let ceiling = asked_scale.clamp(STEPS[0], STEPS[STEPS.len() - 1]);
+    pub fn new(target_fps: u32, floor: f32, player_scale: f32) -> Self {
+        let ceiling = player_scale.clamp(STEPS[0], STEPS[STEPS.len() - 1]);
         Self {
             target_us: 1_000_000.0 / f64::from(target_fps.max(1)),
             ceiling,
@@ -102,15 +104,18 @@ impl Controller {
         if !(input.ms.is_finite() && input.ms > 0.0) {
             return Decision::Hold;
         }
-        // The player changing the scale sets a new ceiling; our own changes
-        // are already `current`, so this only fires for a real edit.
-        if (input.asked_scale - self.current).abs() > 1e-3 {
-            self.ceiling = input.asked_scale.clamp(STEPS[0], STEPS[STEPS.len() - 1]);
+        // A change of the player's own scale is the only thing that moves the
+        // ceiling: our own steps change `asked`, never the player's value.
+        if (input.player_scale - self.ceiling).abs() > 1e-3 {
+            self.ceiling = input.player_scale.clamp(STEPS[0], STEPS[STEPS.len() - 1]);
             self.current = self.ceiling;
             self.floor = self.floor.min(self.ceiling);
             self.over = 0;
             self.under = 0;
             self.hold = HOLD_TICKS;
+            // The samples before belonged to another render size.
+            self.ewma_us = 0.0;
+            self.warm = 0;
             return Decision::Hold;
         }
         // A 0.7/0.3 average: one second of noise may not move a decision,
@@ -168,6 +173,8 @@ impl Controller {
             .iter()
             .copied()
             .find(|&step| step > self.current + 1e-4 && step <= self.ceiling + 1e-4)
+            // A ceiling between two presets is restored exactly.
+            .or_else(|| (self.current < self.ceiling - 1e-4).then_some(self.ceiling))
     }
 
     fn commit(&mut self, scale: f32) {
@@ -188,11 +195,15 @@ fn enabled() -> bool {
 
 /// The lowest scale the controller may choose (`LARP_DYN_PERF_MIN`, default
 /// 1/2: never below the "performance" preset on its own).
-fn floor() -> f32 {
-    std::env::var("LARP_DYN_PERF_MIN")
-        .ok()
+fn floor_from(value: Option<&str>) -> f32 {
+    value
         .and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite())
         .map_or(0.5, |value| value.clamp(STEPS[0], 1.0))
+}
+
+fn floor() -> f32 {
+    floor_from(std::env::var("LARP_DYN_PERF_MIN").ok().as_deref())
 }
 
 /// The frame rate to keep: `LARP_DYN_PERF_TARGET`, else the title's own cap,
@@ -202,7 +213,8 @@ fn target_fps() -> u32 {
         .ok()
         .and_then(|value| value.trim().parse::<u32>().ok())
         .filter(|fps| (10..=480).contains(fps))
-        .or_else(crate::frame::configured_fps)
+        // 0 in the cap means "no cap", as it does for the title's clock.
+        .or_else(|| crate::frame::configured_fps().filter(|fps| (10..=480).contains(fps)))
         .unwrap_or(60)
 }
 
@@ -214,11 +226,12 @@ pub fn tick(ms: f64, gpu_wait_ms: f64) {
         return;
     }
     let asked = crate::dlss::asked_scale();
+    let player = crate::dlss::player_scale();
     let target = target_fps();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let controller = state.get_or_insert_with(|| Controller::new(target, floor(), asked));
+    let controller = state.get_or_insert_with(|| Controller::new(target, floor(), player));
     controller.set_target(target);
-    match controller.tick(&Input { asked_scale: asked, ms, gpu_wait_ms }) {
+    match controller.tick(&Input { asked_scale: asked, player_scale: player, ms, gpu_wait_ms }) {
         Decision::Hold => {}
         Decision::Down(scale) | Decision::Up(scale) => {
             tracing::info!(
@@ -229,17 +242,21 @@ pub fn tick(ms: f64, gpu_wait_ms: f64) {
                 target_fps = target,
                 "dynamic scale: moving the upscaler render scale"
             );
-            crate::dlss::ask_scale(f64::from(scale));
+            crate::dlss::ask_dynamic_scale(f64::from(scale));
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Controller, Decision, Input};
+    use super::{Controller, Decision, Input, floor_from};
 
     fn input(asked: f32, ms: f64, gpu: f64) -> Input {
-        Input { asked_scale: asked, ms, gpu_wait_ms: gpu }
+        input_at(asked, asked, ms, gpu)
+    }
+
+    fn input_at(asked: f32, player: f32, ms: f64, gpu: f64) -> Input {
+        Input { asked_scale: asked, player_scale: player, ms, gpu_wait_ms: gpu }
     }
 
     /// Feeds `seconds` ticks of the same measurement, returning the decisions.
@@ -300,7 +317,9 @@ mod tests {
         // Drop to the floor under load first.
         run_moving(&mut controller, 100, input(1.0, 40.0, 35.0));
         // Then plenty of headroom: one step up every 6 ticks plus 3 hold.
-        let decisions = run_moving(&mut controller, 200, input(0.5, 8.0, 4.0));
+        // `asked` starts at the floor from the phase above, the player's own
+        // scale is still 1.0.
+        let decisions = run_moving(&mut controller, 200, input_at(0.5, 1.0, 8.0, 4.0));
         let ups: Vec<f32> = changes(&decisions)
             .into_iter()
             .filter_map(|d| match d {
@@ -330,20 +349,26 @@ mod tests {
 
     #[test]
     fn a_player_change_becomes_the_new_ceiling() {
-        let mut controller = Controller::new(60, 0.5, 0.5);
-        // The player raises the scale to balanced while we run at 0.5.
+        let mut controller = Controller::new(60, 0.5, 1.0);
+        // The player picks balanced: adopted at once, and the old samples
+        // (measured at another size) are dropped.
         assert_eq!(controller.tick(&input(0.58, 16.0, 10.0)), Decision::Hold);
-        run(&mut controller, 20, &input(0.58, 16.0, 10.0));
-        // Headroom now raises toward 0.58, never past it.
+        assert!((controller.ceiling - 0.58).abs() < 1e-6);
+        assert_eq!(controller.current, controller.ceiling);
+        assert_eq!(controller.warm, 0);
+        // Headroom cannot raise above the player's choice.
         let decisions = run(&mut controller, 200, &input(0.58, 8.0, 4.0));
-        let ups: Vec<f32> = decisions
-            .iter()
-            .filter_map(|d| match d {
-                Decision::Up(scale) => Some(*scale),
-                _ => None,
-            })
-            .collect();
-        assert!(ups.iter().all(|&scale| scale <= 0.58 + 1e-6), "{ups:?}");
+        assert!(changes(&decisions).iter().all(|d| !matches!(d, Decision::Up(_))));
+    }
+
+    #[test]
+    fn the_floor_ignores_values_that_are_not_numbers_in_range() {
+        assert_eq!(floor_from(None), 0.5);
+        assert_eq!(floor_from(Some("NaN")), 0.5);
+        assert_eq!(floor_from(Some("inf")), 0.5);
+        assert_eq!(floor_from(Some("0.1")), 1.0 / 3.0);
+        assert_eq!(floor_from(Some("2")), 1.0);
+        assert_eq!(floor_from(Some("0.6")), 0.6);
     }
 
     #[test]
