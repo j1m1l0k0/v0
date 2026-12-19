@@ -550,7 +550,7 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
         }
         SetupFix::Shaders => crate::pcsetup::shaders::clean_shaders(config, root),
         SetupFix::Runtime => {
-            let copied = crate::runtime_files::deploy(root, &config.paths.game_dir)?;
+            let copied = crate::runtime_files::deploy(&[root], &config.paths.game_dir)?;
             Ok(if copied.is_empty() {
                 "The runtime DLLs are already next to the game.".into()
             } else {

@@ -418,7 +418,7 @@ pub(crate) fn check_runtime(root: &Path, game_dir: &Path) -> Check {
             ),
         );
     }
-    let stale = match crate::runtime_files::stale(root, game_dir) {
+    let stale = match crate::runtime_files::stale(&[root], game_dir) {
         Ok(stale) => stale,
         Err(error) => return Check::new("runtime", title, Status::Warn, format!("{error:#}")),
     };
@@ -867,7 +867,7 @@ mod shared_tests {
         let check = check_runtime(root.path(), game.path());
         assert_eq!(check.status, Status::Warn);
         assert_eq!(check.fix, Some("Copy next to the game"));
-        crate::runtime_files::deploy(root.path(), game.path()).unwrap();
+        crate::runtime_files::deploy(&[root.path()], game.path()).unwrap();
         assert_eq!(check_runtime(root.path(), game.path()).status, Status::Ok);
         // No game folder chosen: the install folder is what is checked.
         assert_eq!(check_runtime(root.path(), Path::new("")).status, Status::Ok);

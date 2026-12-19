@@ -104,7 +104,7 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
 pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
     if id == "runtime" {
         let _installation = crate::instance::lock_setup(id, root, config)?;
-        let copied = crate::runtime_files::deploy(root, &config.paths.game_dir)?;
+        let copied = crate::runtime_files::deploy(&[root], &config.paths.game_dir)?;
         return Ok(if copied.is_empty() {
             "The runtime DLLs are already next to the game.".into()
         } else {

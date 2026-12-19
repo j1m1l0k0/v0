@@ -113,6 +113,19 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
         Ok(config) => (config, None),
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
+    // An update installed while the launcher was closed must reach the
+    // title's folder without waiting for Play. The copies are serialized and
+    // never fail a launch, so a running game only makes this log a failure.
+    let root = runtime_root(state, &config);
+    let game_dir = config.paths.game_dir.clone();
+    if !game_dir.as_os_str().is_empty() {
+        let base = state.base.clone();
+        std::thread::spawn(move || {
+            if let Some(note) = crate::runtime_files::update_from(&[&root, &base], &game_dir) {
+                eprintln!("{note}");
+            }
+        });
+    }
     let mut default_launch = LaunchOptions::default();
     if hardware::intel() {
         config.launch.disable_mfg_unlocker();

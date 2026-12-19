@@ -785,6 +785,18 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
     crate::save_import::before_update(base, &info.latest_version)
         .context("Backing up saves before installing the update")?;
     target.apply(&install_dir, package, |exe| {
+        // The update replaced the runtime DLLs in the install folder:
+        // bring the title's copies along before the launcher restarts.
+        let game_dir = crate::config::Config::read_saved(base)
+            .ok()
+            .flatten()
+            .map(|config| config.paths.game_dir)
+            .unwrap_or_default();
+        if let Some(note) =
+            crate::runtime_files::update_from(&[install_dir.as_path(), base], &game_dir)
+        {
+            emit_progress(app, "installing", note, 0, None);
+        }
         emit_progress(
             app,
             "restarting",
