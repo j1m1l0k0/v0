@@ -204,13 +204,27 @@ pub(crate) fn update_from(roots: &[&Path], game_dir: &Path) -> Option<String> {
     if game_dir.as_os_str().is_empty() {
         return None;
     }
+    // One folder can be both the install root and the launcher's folder.
+    let mut unique: Vec<&Path> = Vec::new();
+    for root in roots {
+        if !unique.iter().any(|seen| same_dir(seen, root)) {
+            unique.push(root);
+        }
+    }
+    let roots = unique.as_slice();
     if !roots
         .iter()
         .any(|root| DLLS.iter().any(|dll| root.join(dll).is_file()))
     {
+        // The release may have been installed into the game folder itself,
+        // leaving the launcher's folder without a runtime: the title already
+        // has every DLL, so there is nothing to copy and nothing to warn about.
+        if game_dir.is_dir() && missing(game_dir).is_empty() {
+            return None;
+        }
         let roots: Vec<String> = roots.iter().map(|root| root.display().to_string()).collect();
         return Some(format!(
-            "Could not update the runtime DLLs next to the game: no runtime DLLs were found in {}.",
+            "Could not update the runtime DLLs next to the game: no runtime DLLs were found in {}; extract the full julia-ng-win64 archive beside the launcher.",
             roots.join(" or ")
         ));
     }
@@ -345,5 +359,16 @@ mod tests {
             "{note}"
         );
         assert!(note.contains("no runtime DLLs were found"), "{note}");
+        // The same folder as install root and launcher folder is named once.
+        let note = update_from(&[empty.path(), empty.path()], game.path()).unwrap();
+        assert_eq!(note.matches(&empty.path().display().to_string()).count(), 1, "{note}");
+    }
+
+    #[test]
+    fn no_source_but_the_game_already_has_the_runtime_is_silent() {
+        let empty = tempfile::tempdir().unwrap();
+        let game = tempfile::tempdir().unwrap();
+        runtime(game.path());
+        assert_eq!(update_from(&[empty.path()], game.path()), None);
     }
 }
