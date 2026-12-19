@@ -663,6 +663,23 @@ async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply
 }
 
 #[tauri::command]
+async fn sync_runtime_files(state: State<'_, Launcher>, config: Config) -> Reply<String> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let (_operation, settings) =
+            begin_operation(&state, "Another launcher operation is in progress")?;
+        drop(settings);
+        let root = runtime_root(&state, &config);
+        reply(runtime_files::verify_from(
+            &[&root, &state.base],
+            &config.paths.game_dir,
+        ))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Vec<pcsetup::SaveSource> {
     pcsetup::find_saves(&data_dir, extra.as_deref())
 }
@@ -896,6 +913,7 @@ fn main() {
             open_link,
             pc_checks,
             pc_fix,
+            sync_runtime_files,
             find_saves,
             save_import::commands::import_saves,
             save_import::commands::current_saves,

@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import type { Config } from '../types'
 import type { DiagnosticStatus } from './diagnostics'
 
 // Subscribe before bootstrap can consume the hidden owner's snapshot. Keep
@@ -35,4 +36,10 @@ export function createDesktopShortcut(): Promise<CreateShortcutResult> {
 
 export function removeDesktopShortcut(): Promise<RemoveShortcutResult> {
   return invoke<RemoveShortcutResult>('remove_desktop_shortcut')
+}
+
+// Copies the runtime DLLs next to the game where they are missing or stale and
+// describes what happened ("already in place" included).
+export function syncRuntimeFiles(config: Config): Promise<string> {
+  return invoke<string>('sync_runtime_files', { config })
 }

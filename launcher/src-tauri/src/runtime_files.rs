@@ -240,6 +240,45 @@ pub(crate) fn update_from(roots: &[&Path], game_dir: &Path) -> Option<String> {
     }
 }
 
+/// A manual check from the launcher: copies what is missing or stale and
+/// always describes the outcome. Unlike [`update_from`], nothing to do is a
+/// result the player sees ("already in place").
+pub(crate) fn verify_from(roots: &[&Path], game_dir: &Path) -> Result<String> {
+    ensure!(
+        !game_dir.as_os_str().is_empty(),
+        "Choose the game folder in Settings -> Folders first."
+    );
+    ensure!(
+        game_dir.is_dir(),
+        "The game folder does not exist: {}",
+        game_dir.display()
+    );
+    // One folder can be both the install root and the launcher's folder.
+    let mut unique: Vec<&Path> = Vec::new();
+    for root in roots {
+        if !unique.iter().any(|seen| same_dir(seen, root)) {
+            unique.push(root);
+        }
+    }
+    let roots = unique.as_slice();
+    ensure!(
+        roots
+            .iter()
+            .any(|root| DLLS.iter().any(|dll| root.join(dll).is_file())),
+        "No runtime DLLs were found in {}; extract the full julia-ng-win64 archive beside the launcher.",
+        roots.iter().map(|root| root.display().to_string()).collect::<Vec<_>>().join(" or ")
+    );
+    let copied = deploy(roots, game_dir)?;
+    Ok(if copied.is_empty() {
+        format!(
+            "All {} runtime DLLs are already in place next to the game.",
+            DLLS.len()
+        )
+    } else {
+        format!("Copied next to the game: {}.", copied.join(", "))
+    })
+}
+
 /// [`update_from`] with the launcher's own folder as a second source.
 pub(crate) fn update_for_launch(root: &Path, game_dir: &Path) -> Option<String> {
     let launcher = std::env::current_exe()
@@ -370,5 +409,28 @@ mod tests {
         let game = tempfile::tempdir().unwrap();
         runtime(game.path());
         assert_eq!(update_from(&[empty.path()], game.path()), None);
+    }
+
+    #[test]
+    fn a_manual_check_reports_every_outcome() {
+        let root = tempfile::tempdir().unwrap();
+        let game = tempfile::tempdir().unwrap();
+        runtime(root.path());
+        let note = verify_from(&[root.path()], game.path()).unwrap();
+        assert!(note.starts_with("Copied next to the game:"), "{note}");
+        assert_eq!(
+            verify_from(&[root.path()], game.path()).unwrap(),
+            format!(
+                "All {} runtime DLLs are already in place next to the game.",
+                DLLS.len()
+            )
+        );
+        // An unset or absent game folder is an error the UI can show.
+        assert!(verify_from(&[root.path()], Path::new("")).is_err());
+        assert!(verify_from(&[root.path()], &root.path().join("missing")).is_err());
+        // No sources: the archive must be extracted fully.
+        let empty = tempfile::tempdir().unwrap();
+        let error = verify_from(&[empty.path()], game.path()).unwrap_err();
+        assert!(error.to_string().contains("No runtime DLLs were found"), "{error}");
     }
 }

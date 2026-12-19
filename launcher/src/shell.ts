@@ -12,6 +12,7 @@ import { logsPage, renderLogActions, runLogAction } from './pages/logs'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
 import { playHeading, playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
 import { refreshSaveSources, runSaveAction, savesPage } from './pages/saves'
+import { validateRuntimeFiles } from './pages/settings-launcher-rows'
 import { runXboxAction } from './pages/settings/account'
 import {
   applyBestPreset,
@@ -563,6 +564,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'refresh-runtimes':
       await refreshRuntimes()
+      break
+    case 'validate-runtime':
+      await validateRuntimeFiles()
       break
     case 'copy-runtime-dir': {
       const dir = larpRootDir()

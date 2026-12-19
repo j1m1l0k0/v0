@@ -1413,4 +1413,8 @@ export default {
   "Search": "Pesquisar",
   "Apps": "Aplicativos",
   "Taskbar": "Barra de tarefas",
+  "Game runtime DLLs": "DLLs de runtime do jogo",
+  "Checks the runtime DLLs next to the game and copies the missing or outdated ones.": "Verifica as DLLs de runtime na pasta do jogo e copia as que faltam ou estão desatualizadas.",
+  "Validate": "Validar",
+  "Validating…": "Validando…",
 } satisfies Record<string, string>

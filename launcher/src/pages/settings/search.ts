@@ -37,6 +37,7 @@ export function searchAliases(key: string, def?: Definition): string[] {
   if (key === 'importSaves') parts.push('Import saves')
   if (key === 'version') parts.push('Other versions', 'Previous versions')
   if (key === 'desktopShortcut') parts.push('Desktop shortcut', 'Create shortcut', 'Remove shortcut')
+  if (key === 'runtimeSync') parts.push('Runtime DLLs', 'Validate', 'game folder')
   if (key === 'rememberWindowState') parts.push('Remember window size and maximized state')
   return [key, ...parts.flatMap(part => part ? [part, t(part)] : [])]
 }

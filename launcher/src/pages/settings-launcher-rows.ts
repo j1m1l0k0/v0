@@ -1,4 +1,5 @@
-import { createDesktopShortcut, removeDesktopShortcut, type CreateShortcutResult, type RemoveShortcutResult } from '../api/launcherShell'
+import { createDesktopShortcut, removeDesktopShortcut, syncRuntimeFiles, type CreateShortcutResult, type RemoveShortcutResult } from '../api/launcherShell'
+import { icons } from '../controls'
 import { flashSaved, setNotice } from '../feedback'
 import { t } from '../i18n'
 import { saveConfig } from '../persistence'
@@ -10,6 +11,37 @@ import { views } from '../views'
 let savingWindowState: boolean | undefined
 let editingShortcut = false
 let shortcutError: typeof state.notice
+let validatingRuntime = false
+
+export function renderRuntimeSyncRow(): string {
+  const disabled = validatingRuntime || state.updateInstalling || !state.config.paths.gameDir
+  return `
+    <div class="setting-row" data-row-key="runtimeSync">
+      <div class="setting-info">
+        <span class="setting-label">${tx('Game runtime DLLs')}</span>
+        <p class="setting-desc">${tx('Checks the runtime DLLs next to the game and copies the missing or outdated ones.')}</p>
+      </div>
+      <div class="setting-control-cell">
+        <button type="button" class="btn sm" data-action="validate-runtime"${disabled ? ' disabled' : ''}>
+          ${icons.shieldCheck}<span>${validatingRuntime ? tx('Validating…') : tx('Validate')}</span>
+        </button>
+      </div>
+    </div>`
+}
+
+export async function validateRuntimeFiles(): Promise<void> {
+  if (validatingRuntime || state.updateInstalling || !state.config.paths.gameDir) return
+  validatingRuntime = true
+  views.refreshSettingsViewPreservingFocus()
+  try {
+    setNotice(await syncRuntimeFiles(state.config))
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    validatingRuntime = false
+    views.refreshSettingsViewPreservingFocus()
+  }
+}
 
 export function renderLauncherRows(): string {
   const checked = savingWindowState ?? state.config.rememberWindowState ?? true
