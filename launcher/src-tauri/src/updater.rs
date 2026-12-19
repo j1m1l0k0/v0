@@ -643,7 +643,7 @@ fn restart_with_clean_pack(
 }
 
 #[cfg(test)]
-fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u8>>, bool)> {
+fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u8>>, bool, usize)> {
     let package = install::unpack(archive_file, None)?;
     install::apply(package, install_dir, None, |_| Ok(()))
 }
@@ -726,7 +726,7 @@ impl UpdateTarget<'_> {
         original_root: &Path,
         package: install::Package,
         launch: impl FnOnce(&Path) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         // Recheck the runner and any saved rollback selection after download.
         // A junction may now resolve to a different, equally valid install.
         ensure!(
@@ -736,13 +736,14 @@ impl UpdateTarget<'_> {
         // A different user's portable launcher can share either directory.
         // Hold both locks through replacement, restart and any rollback.
         let _installation = crate::instance::lock_install_pair(original_root, self.current)?;
-        install::apply(package, original_root, Some(self.current), |_| {
-            // The journal replaces this exact executable too. Relaunch it so
-            // portable paths and renamed launchers retain their .old cleanup.
-            // Only its bootstrap may migrate legacy settings.
-            launch(self.current)
-        })?;
-        Ok(())
+        let (_, _, unchanged) =
+            install::apply(package, original_root, Some(self.current), |_| {
+                // The journal replaces this exact executable too. Relaunch it so
+                // portable paths and renamed launchers retain their .old cleanup.
+                // Only its bootstrap may migrate legacy settings.
+                launch(self.current)
+            })?;
+        Ok(unchanged)
     }
 }
 
@@ -784,7 +785,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
     );
     crate::save_import::before_update(base, &info.latest_version)
         .context("Backing up saves before installing the update")?;
-    target.apply(&install_dir, package, |exe| {
+    let unchanged = target.apply(&install_dir, package, |exe| {
         // The update replaced the runtime DLLs in the install folder:
         // bring the title's copies along before the launcher restarts.
         let game_dir = crate::config::Config::read_saved(base)
@@ -806,6 +807,15 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         );
         restart_with_clean_pack(&install_dir, &shaders, || crate::instance::restart(app, exe))
     })?;
+    if unchanged > 0 {
+        emit_progress(
+            app,
+            "installing",
+            format!("{unchanged} files were already up to date."),
+            1,
+            None,
+        );
+    }
     drop(transaction);
     app.exit(0);
     Ok(info)
@@ -1237,7 +1247,7 @@ mod tests {
         let mut writer = zip::ZipWriter::new(tempfile::tempfile().unwrap());
         writer.start_file("larp.exe", SimpleFileOptions::default()).unwrap();
         writer.write_all(b"legacy").unwrap();
-        let (launcher, migrated) = apply_archive(writer.finish().unwrap(), dir.path()).unwrap();
+        let (launcher, migrated, _) = apply_archive(writer.finish().unwrap(), dir.path()).unwrap();
         assert!(launcher.is_none() && !migrated);
         assert_eq!(fs::read(dir.path().join("larp.exe")).unwrap(), b"legacy");
     }
@@ -1459,7 +1469,7 @@ mod tests {
             zw.finish().unwrap();
         }
 
-        let (launcher, installed_julia) =
+        let (launcher, installed_julia, _) =
             apply_archive(File::open(&zip_path).unwrap(), dir.path()).unwrap();
         assert!(installed_julia);
         assert_eq!(launcher.as_deref(), Some(b"NEW-LAUNCHER".as_slice()));

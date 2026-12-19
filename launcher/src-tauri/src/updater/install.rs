@@ -462,12 +462,34 @@ pub(super) fn rollback_root(base: &Path, current: &Path, selected: &Path) -> Res
     Ok(core.parent().context("Missing JULIA-NG directory")?.to_owned())
 }
 
+fn digest(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+fn file_digest(path: &Path) -> Result<[u8; 32]> {
+    let mut file = File::open(path).with_context(|| format!("Reading {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .with_context(|| format!("Reading {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize().into())
+}
+
 pub(super) fn apply(
     package: Package,
     root: &Path,
     current: Option<&Path>,
     launch: impl FnOnce(&Path) -> Result<()>,
-) -> Result<(Option<Vec<u8>>, bool)> {
+) -> Result<(Option<Vec<u8>>, bool, usize)> {
     let mut journal = Journal {
         backups: tempfile::Builder::new()
             .prefix(".julia-restore-")
@@ -483,13 +505,23 @@ pub(super) fn apply(
                 && rel.file_name().is_some_and(crate::config::is_runtime_exe)
         })
         .map(|(rel, _)| rel.clone());
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<usize> {
         // Finish every fallible write (including a separate launcher volume)
         // before moving any original. Only the renames need rolling back.
         let mut staged = Vec::with_capacity(package.entries.len());
+        let mut unchanged = 0usize;
         for (rel, bytes) in &package.entries {
             journal.ensure_parent(root, rel)?;
             let dest = root.join(rel);
+            // Hash the old file against the incoming one: the installed copy
+            // is only rewritten when it actually differs.
+            if let Some(meta) = metadata(&dest)? {
+                ensure!(meta.is_file(), "Not a regular file: {}", dest.display());
+                if meta.len() == bytes.len() as u64 && file_digest(&dest)? == digest(bytes) {
+                    unchanged += 1;
+                    continue;
+                }
+            }
             staged.push((stage(&dest, bytes)?, dest, bytes));
         }
         let canonical = root.join("julia-launcher.exe");
@@ -506,7 +538,15 @@ pub(super) fn apply(
         }
 
         for (file, dest, bytes) in staged {
+            let expected = digest(bytes);
             journal.replace(&dest, file, bytes, false)?;
+            // Read back what the journal published: a truncated write or a
+            // bad disk must roll the update back, not be installed.
+            ensure!(
+                file_digest(&dest)? == expected,
+                "Installed file failed its integrity check: {}",
+                dest.display()
+            );
         }
         // Keep one runtime executable: an update (or rollback) that installs
         // the other name must not leave the old one to be detected first.
@@ -529,12 +569,13 @@ pub(super) fn apply(
         if let Some(target) = target {
             launch(target)?;
         }
-        Ok(())
+        Ok(unchanged)
     })();
-    if let Err(error) = result {
-        return Err(journal.restore(error));
-    }
-    Ok((package.launcher, package.core))
+    let unchanged = match result {
+        Ok(unchanged) => unchanged,
+        Err(error) => return Err(journal.restore(error)),
+    };
+    Ok((package.launcher, package.core, unchanged))
 }
 
 #[cfg(test)]
@@ -555,6 +596,47 @@ mod tests {
             launcher: Some(b"new launcher".to_vec()),
             core: true,
         }
+    }
+
+    #[test]
+    fn unchanged_files_are_kept_and_counted() {
+        let root = tempfile::tempdir().unwrap();
+        let package = || Package {
+            entries: vec![
+                ("julia_core.dll".into(), b"runtime".to_vec()),
+                (
+                    "shader-replace/0123456789abcdef.pixel.dxil".into(),
+                    b"shader".to_vec(),
+                ),
+            ],
+            launcher: None,
+            core: false,
+        };
+        let (_, _, unchanged) = apply(package(), root.path(), None, |_| Ok(())).unwrap();
+        assert_eq!(unchanged, 0);
+        let kept = fs::metadata(root.path().join("julia_core.dll"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let (_, _, unchanged) = apply(package(), root.path(), None, |_| Ok(())).unwrap();
+        assert_eq!(unchanged, 2);
+        assert_eq!(
+            fs::metadata(root.path().join("julia_core.dll"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            kept
+        );
+        // One changed entry is replaced; the other stays.
+        let mut changed = package();
+        changed.entries[0].1 = b"runtime v2".to_vec();
+        let (_, _, unchanged) = apply(changed, root.path(), None, |_| Ok(())).unwrap();
+        assert_eq!(unchanged, 1);
+        assert_eq!(
+            fs::read(root.path().join("julia_core.dll")).unwrap(),
+            b"runtime v2"
+        );
     }
 
     #[test]
