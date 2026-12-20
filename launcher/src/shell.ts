@@ -744,7 +744,7 @@ function mountShell(): void {
           </div>
           <footer class="launchpad-foot">
             <div class="start-user">
-              <span class="start-avatar" aria-hidden="true">J</span>
+              <span class="start-avatar" aria-hidden="true">${icons.skull}</span>
               <span class="start-user-text"><strong>Player</strong><small>${tx('by j1m1l0k0')}</small></span>
             </div>
           </footer>
@@ -753,7 +753,7 @@ function mountShell(): void {
 
       <div class="taskbar" role="toolbar" aria-label="${tx('Taskbar')}">
         <button type="button" class="taskbar-start" id="start-button" aria-haspopup="dialog" aria-expanded="false" aria-controls="start-menu" title="${tx('Start')}">
-          <span class="taskbar-start-logo" aria-hidden="true">J</span>
+          <span class="taskbar-start-logo" aria-hidden="true">${icons.skull}</span>
           <span class="taskbar-start-label">${tx('Start')}</span>
         </button>
         <div class="taskbar-tray">

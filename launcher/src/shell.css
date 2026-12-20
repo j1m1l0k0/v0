@@ -2190,6 +2190,8 @@ html[dir="rtl"] .quick-pair .select-wrap:has(#quick-upscaler-mode) { width: 280p
   font-weight: 800;
 }
 
+.start-avatar svg { width: 17px; height: 17px; }
+
 .start-user-text { display: flex; flex-direction: column; line-height: 1.2; }
 .start-user-text small { font-size: 11px; color: var(--fg-muted); }
 
@@ -2456,6 +2458,7 @@ html[dir="rtl"] .nav-item[aria-selected="true"] { box-shadow: inset -3px 0 0 var
 .taskbar-start:hover { border-color: var(--edge); }
 .taskbar-start[aria-expanded="true"] { border-color: var(--accent); }
 .taskbar-start-logo { border-radius: 3px; background: var(--accent); color: var(--accent-fg); }
+.taskbar-start-logo svg { width: 18px; height: 18px; }
 .taskbar-clock { font-family: var(--font-mono); }
 
 /* Scrollbars: flat console. */
