@@ -141,7 +141,7 @@ fn report_uses_validated_settings_and_verified_release_stamp_without_running_it(
         };
         history.record(&[LogEvent::new(&line, kind, false)], None);
     }
-    let text = report(&config, base, &history, 1, &hardware_fixture());
+    let text = report(&config, base, &history, 1, &hardware_fixture(), &hardware::Resources::default());
     for required in [
         "Launcher ",
         "Runtime ",
@@ -186,7 +186,7 @@ fn release_stamp_and_root_come_from_the_runtime_not_the_title() {
     .unwrap();
     let mut config = Config::default();
     config.paths.larp_exe = title;
-    let text = report(&config, base, &History::default(), 0, &hardware_fixture());
+    let text = report(&config, base, &History::default(), 0, &hardware_fixture(), &hardware::Resources::default());
     assert!(text.contains("222222222222-20260202000000"), "{text}");
     assert!(!text.contains("111111111111-20260101000000"), "{text}");
     assert!(
@@ -212,6 +212,7 @@ fn malformed_or_missing_inputs_produce_no_raw_errors_or_untrusted_settings() {
         &History::default(),
         100,
         &hardware_fixture(),
+        &hardware::Resources::default(),
     );
     assert!(text.contains("Runtime unknown (build unknown)"));
     assert!(text.contains("Runtime verification:\nunavailable"));
@@ -244,6 +245,7 @@ fn source_tails_are_bounded_independent_and_chronological() {
             &history,
             n,
             &hardware_fixture(),
+            &hardware::Resources::default(),
         )
     };
     let report = build(2);

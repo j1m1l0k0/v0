@@ -12,7 +12,7 @@ pub(crate) use launch::*;
 #[cfg(all(test, windows))]
 pub(crate) use profile::*;
 mod hardware;
-pub(crate) use hardware::detect;
+pub(crate) use hardware::{detect, system_resources};
 pub(crate) use paths::*;
 
 use crate::config::Config;

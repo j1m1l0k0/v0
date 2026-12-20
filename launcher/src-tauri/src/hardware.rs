@@ -27,6 +27,27 @@ pub struct Hardware {
     pub driver: Option<String>,
 }
 
+/// The CPU, memory and GPU facts the diagnostics report prints beyond the
+/// one-line [`Hardware`] summary the UI shows. Gathered on demand: a report
+/// is rare, so the probes (registry reads, DXGI enumeration) may run then.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Resources {
+    pub cpu: Option<String>,
+    pub physical_cores: Option<usize>,
+    pub arch: Option<String>,
+    pub ram_total: Option<u64>,
+    pub ram_available: Option<u64>,
+    pub commit_limit: Option<u64>,
+    pub commit_available: Option<u64>,
+    pub memory_load: Option<u32>,
+    /// The configured pagefile entries as the registry stores them.
+    pub pagefile: Option<String>,
+    pub gpu_device_id: Option<u32>,
+    pub gpu_shared_bytes: Option<u64>,
+}
+
+pub(crate) use crate::platform::system_resources;
+
 /// What `hardware_info` returns: the facts, flat as before, plus the
 /// conservative profile they justify ([`crate::profile`]).
 #[derive(Serialize)]

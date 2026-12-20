@@ -198,6 +198,39 @@ pub fn detect() -> Hardware {
     cached().0.clone()
 }
 
+/// CPU, memory and commit facts for the diagnostics report. The GPU details
+/// are already in [`detect`]'s line on Linux.
+pub fn system_resources() -> crate::hardware::Resources {
+    let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let kb = |name: &str| -> Option<u64> {
+        meminfo.lines().find_map(|line| {
+            let rest = line.strip_prefix(name)?;
+            rest.split_whitespace().next()?.parse::<u64>().ok().map(|kb| kb * 1024)
+        })
+    };
+    let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let commit_limit = kb("CommitLimit:");
+    let committed = kb("Committed_AS:");
+    crate::hardware::Resources {
+        cpu: cpuinfo.lines().find_map(|line| {
+            line.strip_prefix("model name")
+                .map(|rest| rest.trim_start_matches([':', ' ', '\t']).to_owned())
+        }),
+        physical_cores: cpuinfo.lines().find_map(|line| {
+            line.strip_prefix("cpu cores")
+                .and_then(|rest| rest.split(':').nth(1)?.trim().parse().ok())
+        }),
+        arch: Some(std::env::consts::ARCH.to_owned()),
+        ram_total: kb("MemTotal:"),
+        ram_available: kb("MemAvailable:"),
+        commit_limit,
+        commit_available: commit_limit
+            .zip(committed)
+            .map(|(limit, used)| limit.saturating_sub(used)),
+        ..Default::default()
+    }
+}
+
 #[test]
 fn vram_is_correlated_by_pci_address() {
     let t = tempfile::tempdir().unwrap();

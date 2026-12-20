@@ -177,6 +177,7 @@ pub(crate) async fn build_diagnostics(
             &history,
             lines_per_source.unwrap_or(40),
             &hardware::for_diagnostics(),
+            &hardware::system_resources(),
         )
     })
     .await
@@ -198,6 +199,7 @@ fn report(
     history: &History,
     count: usize,
     hw: &hardware::Hardware,
+    res: &hardware::Resources,
 ) -> String {
     let scrub = Redactor::new(&config.paths, base);
     let core = &config.paths.larp_exe;
@@ -223,6 +225,7 @@ fn report(
         hw.driver.as_deref().unwrap_or(UNKNOWN),
         hw.logical_cores,
     );
+    append_resources(&mut text, hw, res, &scrub);
     // Never serialize Config or free-form paths. Launch choice strings must
     // pass the same allow-lists as Play. settings::load returns known choices.
     if config.validate().is_ok() {
@@ -272,4 +275,76 @@ fn report(
     history.append_logs(&mut text, &scrub, count);
     text.truncate(text.floor_char_boundary(REPORT_BYTES));
     text
+}
+
+/// CPU, memory, pagefile and GPU-memory details after the one-line hardware
+/// summary. Paths a value may contain go through the same redaction.
+fn append_resources(
+    text: &mut String,
+    hw: &hardware::Hardware,
+    res: &hardware::Resources,
+    scrub: &Redactor,
+) {
+    let gb = |bytes: u64| format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64);
+    let cpu = res
+        .cpu
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let cores = match res.physical_cores {
+        Some(physical) => format!("{physical} cores / {} threads", hw.logical_cores),
+        None => format!("{} threads", hw.logical_cores),
+    };
+    let cpu = cpu.map_or_else(|| UNKNOWN.to_owned(), |name| scrub.line(name));
+    let _ = writeln!(
+        text,
+        "CPU: {cpu} · {cores}{}",
+        res.arch
+            .as_deref()
+            .map(|arch| format!(" · {arch}"))
+            .unwrap_or_default()
+    );
+    let mut memory = String::new();
+    if let (Some(total), Some(free)) = (res.ram_total, res.ram_available) {
+        memory = format!("{} RAM · {} free", gb(total), gb(free));
+    }
+    if let (Some(limit), Some(available)) = (res.commit_limit, res.commit_available) {
+        if !memory.is_empty() {
+            memory.push_str(" · ");
+        }
+        memory.push_str(&format!(
+            "commit {}/{}",
+            gb(limit.saturating_sub(available)),
+            gb(limit)
+        ));
+    }
+    if let Some(load) = res.memory_load {
+        if !memory.is_empty() {
+            memory.push_str(" · ");
+        }
+        memory.push_str(&format!("{load}% load"));
+    }
+    if !memory.is_empty() {
+        let _ = writeln!(text, "Memory: {memory}");
+    }
+    if let Some(pagefile) = &res.pagefile {
+        let _ = writeln!(text, "Pagefile: {}", scrub.line(&pagefile.replace("\\0", "; ")));
+    }
+    let mut gpu = Vec::new();
+    if let Some(vram) = hw.vram_bytes {
+        gpu.push(format!("{} dedicated", gb(vram as u64)));
+    }
+    if let Some(shared) = res.gpu_shared_bytes {
+        gpu.push(format!("{} shared", gb(shared)));
+    }
+    if let Some(device) = res.gpu_device_id {
+        gpu.push(format!(
+            "device {:04X}:{:04X}",
+            hw.vendor_id.unwrap_or(0),
+            device
+        ));
+    }
+    if !gpu.is_empty() {
+        let _ = writeln!(text, "GPU details: {}", gpu.join(" · "));
+    }
 }
