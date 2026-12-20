@@ -18300,13 +18300,43 @@ fn leave_dxgi_fullscreen(swap_chain: &IDXGISwapChain3) {
     }
 }
 
-/// The result of a swap chain's Present: one other than plain success is
-/// said once for each result, since a swap chain that shows nothing says
-/// why only there.
+/// Whether a Present result means the device is gone: presenting again would
+/// only pile more work on a lost device (and a driver already in trouble).
+fn device_lost(result: windows::core::HRESULT) -> bool {
+    matches!(
+        result.0 as u32,
+        0x887A_0005 // DXGI_ERROR_DEVICE_REMOVED
+            | 0x887A_0006 // DXGI_ERROR_DEVICE_HUNG
+            | 0x887A_0007 // DXGI_ERROR_DEVICE_RESET
+            | 0x887A_0020 // DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
+#[test]
+fn present_results_that_mean_a_lost_device_are_recognised() {
+    for code in [0x887A_0005u32, 0x887A_0006, 0x887A_0007, 0x887A_0020] {
+        assert!(device_lost(windows::core::HRESULT(code as i32)), "{code:#x}");
+    }
+    for code in [0u32, 0x087A_0002, 0x887A_0026] {
+        assert!(!device_lost(windows::core::HRESULT(code as i32)), "{code:#x}");
+    }
+}
+
+/// The result of a swap chain's Present: a lost device ends the run (the
+/// same path a failed submission takes, so the removal is reported once, with
+/// DRED data); any other failure is said once for each result, since a swap
+/// chain that shows nothing says why only there.
 pub(crate) fn presented(result: windows::core::HRESULT) {
     crate::overlay::perf::presented();
     if result.0 == 0 {
         return;
+    }
+    if device_lost(result) {
+        fail(format_args!(
+            "the swap chain's Present failed: {:#010x} {}",
+            result.0 as u32,
+            result.message()
+        ));
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
