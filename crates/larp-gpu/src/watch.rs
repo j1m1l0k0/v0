@@ -2900,6 +2900,26 @@ thread_local! {
     static CHANGING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+/// Whether this thread's TLS array exists. It does not while a thread starts
+/// or after it has run its last thread detach, and a `thread_local` access
+/// then faults inside the handler itself (seen under a debugger: an access
+/// violation at `CHANGING.get()` with `gs:[0x58]` null).
+fn tls_array_present() -> bool {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let array: usize;
+        // SAFETY: the thread's TLS array pointer (TEB+0x58), a plain load.
+        unsafe {
+            std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
+        };
+        array != 0
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        true
+    }
+}
+
 /// Windows cannot cut a mapped view: to change one page of a view of
 /// several, the runtime takes the whole view away and maps the rest again
 /// where it was, and for that moment the rest is not mapped either. On
@@ -2922,8 +2942,11 @@ fn install_gap() {
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        // (The thread that makes a change touches none of its bytes.)
-        if CHANGING.get() != 0 {
+        // (The thread that makes a change touches none of its bytes.) A
+        // thread without a TLS array is starting or ending: reading the
+        // thread_local would fault in the handler itself, so leave its
+        // exception to the next handler.
+        if !tls_array_present() || CHANGING.get() != 0 {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         use std::sync::atomic::Ordering::Relaxed;
