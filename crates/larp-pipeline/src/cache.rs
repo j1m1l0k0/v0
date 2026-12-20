@@ -870,19 +870,60 @@ impl VfsStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(VfsError::Io(e)),
         };
-        if file.metadata()?.len() < pak_format::FOOTER_SIZE as u64 {
-            return Ok(None);
+        let claimed = file.metadata()?.len();
+        match map_claimed(&file, claimed) {
+            Ok(Some(map)) => Ok(Some(map)),
+            Ok(None) if claimed >= pak_format::FOOTER_SIZE as u64 => {
+                // A mount can report a length it does not serve (seen on
+                // NTFS over FUSE: the size changed between reads while the
+                // file grew). Not mapping keeps the process safe; the next
+                // published batch maps again.
+                tracing::warn!(
+                    path = %self.path.display(),
+                    len = claimed,
+                    "vfs cache: the .pak's reported length cannot be read; not mapping it"
+                );
+                Ok(None)
+            }
+            Ok(None) => Ok(None),
+            Err(e) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    len = claimed,
+                    error = %e,
+                    "vfs cache: the .pak could not be read at its reported length; not mapping it"
+                );
+                Ok(None)
+            }
         }
-        // SAFETY: the mapping is read-only. The writer is the only mutator of
-        // this file: it only appends past the bytes already published or
-        // renames a freshly compacted file over the path, so bytes inside the
-        // mapped range never change. A rename leaves this mapping valid on the
-        // old file object (Rust opens files with delete sharing on Windows and
-        // a rename keeps the inode on Unix); `refresh` drops it once the
-        // writer's generation changes. No other process writes the cache.
-        let map = unsafe { Mmap::map(&file)? };
-        Ok(Some(map))
     }
+}
+
+/// Maps `file` read-only only when its first `claimed` bytes are really
+/// there: reading the footer's bytes through the handle proves the mount
+/// serves them before the mapping is trusted. A mapping over bytes the mount
+/// does not serve faults with an access violation, which Rust cannot catch.
+fn map_claimed(file: &File, claimed: u64) -> std::io::Result<Option<Mmap>> {
+    if claimed < pak_format::FOOTER_SIZE as u64 {
+        return Ok(None);
+    }
+    let mut tail = [0u8; pak_format::FOOTER_SIZE];
+    match read_exact_at(file, &mut tail, claimed - pak_format::FOOTER_SIZE as u64) {
+        Ok(()) => {}
+        // The file is shorter than it says: map nothing rather than fault.
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    // SAFETY: the mapping is read-only. The writer is the only mutator of
+    // this file: it only appends past the bytes already published or
+    // renames a freshly compacted file over the path, so bytes inside the
+    // mapped range never change. A rename leaves this mapping valid on the
+    // old file object (Rust opens files with delete sharing on Windows and
+    // a rename keeps the inode on Unix); `refresh` drops it once the
+    // writer's generation changes. No other process writes the cache.
+    let map = unsafe { Mmap::map(file)? };
+    // The mapping must cover what was just read through the handle.
+    Ok((map.len() as u64 >= claimed).then_some(map))
 }
 
 #[cfg(windows)]
@@ -2140,6 +2181,45 @@ mod vfs_cache_tests {
         let ro = VfsShaderCache::open_read_only(&pak).unwrap();
         assert_eq!(ro.get(1, ShaderFeatures::all()).unwrap(), Some(payload1));
         assert_eq!(ro.get(2, ShaderFeatures::all()).unwrap(), None);
+    }
+
+    #[test]
+    fn a_reported_length_the_file_does_not_serve_is_not_mapped() {
+        let dir = TempDir::new();
+        let pak = dir.pak();
+        let cache = VfsShaderCache::open(&pak).unwrap();
+        cache.insert(1, features(), b"payload".to_vec()).unwrap();
+        cache.flush().unwrap();
+        cache.shutdown().unwrap();
+
+        let file = std::fs::File::open(&pak).unwrap();
+        let len = file.metadata().unwrap().len();
+        // The mount claims a length it does not serve (its stat changed under
+        // a growing file): nothing is mapped, so nothing can fault.
+        assert!(map_claimed(&file, len + (1 << 20)).unwrap().is_none());
+        let map = map_claimed(&file, len).unwrap().expect("the served length maps");
+        assert_eq!(map.len() as u64, len);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_after_a_truncated_pak_keeps_running() {
+        let dir = TempDir::new();
+        let pak = dir.pak();
+        let cache = VfsShaderCache::open(&pak).unwrap();
+        cache.insert(7, features(), b"before".to_vec()).unwrap();
+        cache.flush().unwrap();
+        // Cut the footer and TOC away under the store's mapping, as an
+        // external truncation would (the writer itself never truncates).
+        // Windows refuses this while the section is mapped (os error 1224),
+        // so the case only exists where a mapping can outlive a truncation.
+        let len = std::fs::metadata(&pak).unwrap().len();
+        let file = std::fs::OpenOptions::new().write(true).open(&pak).unwrap();
+        file.set_len(len / 2).unwrap();
+        drop(file);
+        // Must not fault or panic: no intact footer, so the mapping is empty.
+        cache.refresh().unwrap();
+        cache.shutdown().unwrap();
     }
 }
 
