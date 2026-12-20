@@ -584,7 +584,7 @@ impl Config {
         ensure!(
             matches!(
                 self.theme.preset.as_str(),
-                "ember" | "obsidian" | "paper" | "zinc" | "chalk"
+                "ember" | "obsidian" | "paper" | "zinc" | "chalk" | "underground"
             ),
             "Unknown theme"
         );

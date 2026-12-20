@@ -173,6 +173,29 @@ export const PALETTE_PRESETS: PalettePreset[] = [
       danger: '#ffffff',
     },
   },
+  {
+    id: 'underground',
+    backendPreset: 'underground',
+    name: 'Underground',
+    tagline: 'Dark console map with depth-coded edges',
+    scheme: 'dark',
+    tokens: {
+      bg: '#0a111d',
+      'bg-elevated': '#0b1320',
+      surface: '#0f1a2b',
+      'surface-hover': '#15233a',
+      border: '#23324a',
+      'border-strong': '#3a4d6d',
+      fg: '#e8eef7',
+      'fg-muted': '#8b98ac',
+      'fg-subtle': '#5d6b82',
+      accent: '#3c86dd',
+      'accent-fg': '#06101f',
+      ok: '#34a777',
+      warn: '#d8ab3e',
+      danger: '#e05c5c',
+    },
+  },
 ]
 
 const HEX_RE = /^#[\da-f]{6}$/i

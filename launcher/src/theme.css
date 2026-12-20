@@ -130,3 +130,21 @@
   --warn: #b8b8b8;
   --danger: #ffffff;
 }
+
+:root[data-theme="underground"] {
+  color-scheme: dark;
+  --bg: #0a111d;
+  --bg-elevated: #0b1320;
+  --surface: #0f1a2b;
+  --surface-hover: #15233a;
+  --border: #23324a;
+  --border-strong: #3a4d6d;
+  --fg: #e8eef7;
+  --fg-muted: #8b98ac;
+  --fg-subtle: #5d6b82;
+  --accent: #3c86dd;
+  --accent-fg: #06101f;
+  --ok: #34a777;
+  --warn: #d8ab3e;
+  --danger: #e05c5c;
+}

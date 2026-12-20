@@ -706,21 +706,59 @@ function mountShell(): void {
       ${actionbar()}
 
       <div class="start-menu" id="start-menu" role="dialog" aria-label="${tx('Start menu')}" hidden>
-        <div class="start-menu-panel">
+        <div class="start-menu-panel start-map">
+          <header class="start-map-head">
+            <div class="start-map-title">
+              <h2 class="start-map-heading">${tx('Navigation map')}</h2>
+              <p class="start-map-subtitle">${tx('Menu structure & screen depth')}</p>
+            </div>
+            <div class="start-map-legends">
+              <section class="map-legend">
+                <h3>${tx('Navigation legend')}</h3>
+                <ul>
+                  <li><span class="map-line primary" aria-hidden="true"></span>${tx('Primary path')}</li>
+                  <li><span class="map-line secondary" aria-hidden="true"></span>${tx('Secondary / Optional')}</li>
+                  <li><span class="map-line system" aria-hidden="true"></span>${tx('System / Global access')}</li>
+                  <li><span class="map-line return" aria-hidden="true"></span>${tx('Contextual return')}</li>
+                </ul>
+              </section>
+              <section class="map-legend">
+                <h3>${tx('Screen depth')}</h3>
+                <ul class="map-depth-legend">
+                  <li><span class="map-depth-chip depth-0" aria-hidden="true"></span>${tx('Depth 0')}</li>
+                  <li><span class="map-depth-chip depth-1" aria-hidden="true"></span>${tx('Depth 1')}</li>
+                  <li><span class="map-depth-chip depth-2" aria-hidden="true"></span>${tx('Depth 2')}</li>
+                  <li><span class="map-depth-chip depth-3" aria-hidden="true"></span>${tx('Depth 3')}</li>
+                  <li><span class="map-depth-chip depth-4" aria-hidden="true"></span>${tx('Depth 4+')}</li>
+                </ul>
+              </section>
+            </div>
+          </header>
           <label class="start-search">
             ${icons.search ?? ''}
             <input id="start-search" type="search" placeholder="${tx('Search apps and settings')}" aria-label="${tx('Search')}" autocomplete="off" spellcheck="false" />
           </label>
-          <div class="start-menu-body">
-            <section class="start-group">
-              <h2 class="start-group-title">${tx('Apps')}</h2>
-              <div class="start-grid" role="tablist" aria-orientation="vertical" aria-label="${tx('Primary views')}">
+          <div class="start-menu-body start-map-body">
+            <div class="map-flow">
+              <div class="map-root-slot">
+                <div class="map-node map-node-root" data-depth="0">
+                  <span class="map-node-icon">${icons.brand}</span>
+                  <span class="map-node-text">
+                    <span class="map-node-label">${tx('Main menu')}</span>
+                    <span class="map-node-depth">${tx('Depth 0')}</span>
+                  </span>
+                </div>
+              </div>
+              <div class="map-row map-row-1" role="tablist" aria-orientation="horizontal" aria-label="${tx('Primary views')}">
                 ${Object.entries(pages).map(
                   ([id, item]) => `
-                  <button type="button" class="start-item" id="tab-${id}" role="tab"
+                  <button type="button" class="start-item map-node" data-depth="1" id="tab-${id}" role="tab"
                     data-tab="${id}" data-label="${tx(item.label)}" title="${tx(item.label)}" aria-controls="pane" aria-selected="${id === state.tab}">
                     <span class="start-item-icon">${item.icon}</span>
-                    <span class="start-item-label">${tx(item.label)}</span>
+                    <span class="map-node-text">
+                      <span class="start-item-label">${tx(item.label)}</span>
+                      <span class="map-node-depth">${tx('Depth 1')}</span>
+                    </span>
                     <span class="start-item-meta">
                       ${id === 'System' ? '<span class="nav-pill" id="nav-badge-system" aria-hidden="true" hidden>0</span>' : ''}
                       ${id === 'Logs' ? '<span class="dot live" id="nav-dot-console" hidden></span>' : ''}
@@ -728,18 +766,28 @@ function mountShell(): void {
                   </button>`,
                 ).join('')}
               </div>
-            </section>
-            <section class="start-group">
-              <h2 class="start-group-title">${tx('Settings')}</h2>
-              <div class="start-grid start-grid-settings">
-                ${settingsTabs.map(
-                  tab => `
-                  <button type="button" class="start-item start-subitem" data-settings-tab="${tab.id}" data-label="${tx(tab.label)}">
-                    <span class="start-item-label">${tx(tab.label)}</span>
-                  </button>`,
-                ).join('')}
+              <div class="map-subtree">
+                <div class="map-node map-node-hub" data-depth="2">
+                  <span class="map-node-icon">${icons.settings}</span>
+                  <span class="map-node-text">
+                    <span class="map-node-label">${tx('Settings hub')}</span>
+                    <span class="map-node-depth">${tx('Depth 2')}</span>
+                  </span>
+                </div>
+                <div class="map-row map-row-2">
+                  ${settingsTabs.map(
+                    tab => `
+                    <button type="button" class="start-item start-subitem map-node" data-depth="2" data-settings-tab="${tab.id}" data-label="${tx(tab.label)}">
+                      <span class="map-node-dot" aria-hidden="true"></span>
+                      <span class="map-node-text">
+                        <span class="start-item-label">${tx(tab.label)}</span>
+                        <span class="map-node-depth">${tx('Depth 2')}</span>
+                      </span>
+                    </button>`,
+                  ).join('')}
+                </div>
               </div>
-            </section>
+            </div>
           </div>
           <footer class="start-menu-foot">
             <div class="start-user">
@@ -802,6 +850,7 @@ function mountShell(): void {
   }
   el<HTMLInputElement>('start-search')!.oninput = event => {
     const query = (event.target as HTMLInputElement).value.trim().toLowerCase()
+    startMenu.classList.toggle('is-searching', query !== '')
     for (const item of startMenu.querySelectorAll<HTMLElement>('[data-label]')) {
       item.hidden = query !== '' && !item.dataset.label!.toLowerCase().includes(query)
     }
