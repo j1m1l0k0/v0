@@ -796,7 +796,8 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         if let Some(note) =
             crate::runtime_files::update_from(&[install_dir.as_path(), base], &game_dir)
         {
-            emit_progress(app, "installing", note, 0, None);
+            // A variable message cannot be a translatable progress line.
+            eprintln!("{note}");
         }
         emit_progress(
             app,
@@ -808,13 +809,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         restart_with_clean_pack(&install_dir, &shaders, || crate::instance::restart(app, exe))
     })?;
     if unchanged > 0 {
-        emit_progress(
-            app,
-            "installing",
-            format!("{unchanged} files were already up to date."),
-            1,
-            None,
-        );
+        eprintln!("update: {unchanged} files already up to date");
     }
     drop(transaction);
     app.exit(0);
